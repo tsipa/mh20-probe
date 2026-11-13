@@ -23,6 +23,8 @@ A reset does not open the loop by itself. Only power-on leaves the GPIOs high im
 
 While service Wi-Fi is active, the output GPIOs stay low. After a probe is detected, Wi-Fi shuts down before the outputs can become active. During a firmware upload, both outputs remain low until restart. See [Wi-Fi updates](wifi-update.md).
 
+The station for the CC1310 probe (`firmware/station`) keeps the same output mapping, with READY high while the paired probe is linked ([probe link](probe-link.md#link-and-outputs)). Its outputs do not depend on Wi-Fi: they work the same in its service mode. They are low during a station firmware upload and after settings are saved (both until restart), while a probe bundle is written to flash, and during a probe update. See [service mode](wifi-update.md#cc1310-station-service-mode).
+
 ## 24 V output stage
 
 ESP32 GPIO and CC1101 operate at 3.3 V. **Do not connect machine 24 V to them.**

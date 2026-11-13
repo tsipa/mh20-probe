@@ -8,6 +8,8 @@ A DIY receiver for the **m&h 20.00 wireless touch probe**, built from an ESP32-W
 - **P4 carrier PCB: designed, not built.** 98 x 70 mm, 2 layers, all parts on the top side, everything hand soldered (no sockets, because the machine vibrates). It passes KiCad DRC (with schematic parity) and ERC, but has not been fabricated or assembled.
 - **P4 firmware changes** (first CONTACT frame no longer dropped, timer-based output guard, task watchdog) pass the host tests, but have not yet been compiled with arduino-cli or run on hardware.
 - **SINUMERIK 828D input side: not verified on the machine.**
+- **CC1310 probe and station: designed, host-tested only.** A new battery probe on an Ebyte E70-433MT14S CC1310 module (radio board P2) and a station sketch for the same ESP32 + CC1101 board (that board is assembled and works with the receiver firmware, see above), with a two-way 433.92 MHz link, pairing, OTA updates of the probe and a Wi-Fi service mode switched on from the probe ([probe link](docs/probe-link.md), [probe firmware](firmware/probe_cc1310/), [station](firmware/station/)). The host tests pass: the probe logic and its platform code on a model of the TI SDK, the station logic and radio task on a model of the CC1101, and a co-simulation of both firmwares over a lossy channel (trip latency, pairing, updates under loss, rollback of bad images, service mode, the probe on its internal RC clock). Neither firmware has run on hardware: the station sketch has not been compiled, and the probe firmware has not been built against the CC13x0 SDK.
+- **P2 probe radio board: designed, not built.** 20.3 x 21.8 mm, 2 layers, for the E70-433MT14S module. It passes KiCad ERC, DRC (with schematic parity) and the project's extra checks, but has not been fabricated or assembled. The small parts are meant for JLCPCB Economic PCBA; the E70 module (U1) and the through-hole MCX antenna jack (J1) are soldered by hand ([board](hardware/probe_cc1310/README.md)).
 
 Details: [testing status](docs/validation.md).
 
@@ -22,6 +24,8 @@ The white button on the mushroom-shaped top activates the probe. The black butto
 ## Wi-Fi updates
 
 The receiver can start **MH-Probe-Service**, join your router, or do both. Use the web page for status, Wi-Fi settings and firmware uploads; UART commands can change or reset the settings too. The service login is **admin**, with a password printed over USB serial. Once the probe is detected, Wi-Fi switches off until the receiver restarts. [Setup and updates](docs/wifi-update.md).
+
+The station for the CC1310 probe uses the same settings and login, but turns Wi-Fi on in **service mode**: hold the probe contact closed for 1 minute, until the probe LED blinks fast. Probing and the outputs keep working; Wi-Fi switches off 10 minutes after the last page request. The page also updates the probe over the radio. [Service mode](docs/wifi-update.md#cc1310-station-service-mode).
 
 ## Display
 
@@ -44,10 +48,12 @@ The P4 carrier uses a **non-isolated** DD4012SA 5 V buck module: machine 0 V is 
 ## Documentation
 
 - [P4 carrier PCB](hardware/pcb/README.md): KiCad project, schematic, [BOM](hardware/pcb/bom.csv), Gerbers (`hardware/pcb/fab`), 1:1 prints (`hardware/pcb/print`) and check reports.
+- [P2 probe radio board](hardware/probe_cc1310/README.md): KiCad project, schematic, [BOM](hardware/probe_cc1310/bom.md), JLCPCB Gerbers, BOM and CPL (`hardware/probe_cc1310/fab`), 1:1 prints (`hardware/probe_cc1310/print`) and check reports.
 - [ESP32, CC1101 and LCD wiring](docs/wiring.md): pin tables and diagram.
 - [Radio protocol](docs/protocol.md): FREE/CONTACT pulses, validation and acquisition.
+- [Probe link](docs/probe-link.md): the CC1310 probe and station protocol, timing, pairing and OTA.
 - [Probe behavior](docs/probe-behavior.md): battery, buttons, channel sweep, activation and contact.
-- [Wi-Fi and OTA updates](docs/wifi-update.md): service network, browser uploads and restart.
+- [Wi-Fi and OTA updates](docs/wifi-update.md): service network, browser uploads and restart, the station's service mode and probe updates.
 - [Build and upload](docs/build.md): Arduino IDE/CLI and dependency versions.
 - [24 V power](docs/power.md) and [SINUMERIK 828D outputs](docs/machine-interface.md).
 - [Testing status](docs/validation.md), [recorded test signals](fixtures/README.md).
@@ -70,6 +76,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\test.py
 ```
 
-Tests run on the computer without an ESP32 or SDR connected. The display test needs the Adafruit GFX 1.13.0 source; use `--gfx` to specify its location if it is not found automatically.
+Tests run on the computer without an ESP32 or SDR connected. The display test needs the Adafruit GFX 1.13.0 source; use `--gfx` to specify its location if it is not found automatically, or `--no-display` to skip only that test.
 
 The full radio recordings are not included. The repository contains short excerpts for testing, with checksums.

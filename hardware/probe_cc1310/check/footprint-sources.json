@@ -1,0 +1,829 @@
+{
+ "E70-433MT14S": {
+  "easyeda_pads": [
+   {
+    "number": "1",
+    "shape": "RECT",
+    "at": [
+     -4.9499,
+     -2.5399
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 0.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -5.7,
+      -2.9899
+     ],
+     [
+      -4.2,
+      -2.9899
+     ],
+     [
+      -4.2,
+      -2.09
+     ],
+     [
+      -5.7,
+      -2.09
+     ]
+    ]
+   },
+   {
+    "number": "2",
+    "shape": "RECT",
+    "at": [
+     -4.9499,
+     -1.2699
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 0.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -5.7,
+      -1.7199
+     ],
+     [
+      -4.2,
+      -1.7199
+     ],
+     [
+      -4.2,
+      -0.82
+     ],
+     [
+      -5.7,
+      -0.82
+     ]
+    ]
+   },
+   {
+    "number": "3",
+    "shape": "RECT",
+    "at": [
+     -4.9499,
+     0.0001
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 0.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -5.7,
+      -0.4499
+     ],
+     [
+      -4.2,
+      -0.4499
+     ],
+     [
+      -4.2,
+      0.45
+     ],
+     [
+      -5.7,
+      0.45
+     ]
+    ]
+   },
+   {
+    "number": "4",
+    "shape": "RECT",
+    "at": [
+     -4.9499,
+     1.2701
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 0.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -5.7,
+      0.8201
+     ],
+     [
+      -4.2,
+      0.8201
+     ],
+     [
+      -4.2,
+      1.72
+     ],
+     [
+      -5.7,
+      1.72
+     ]
+    ]
+   },
+   {
+    "number": "5",
+    "shape": "RECT",
+    "at": [
+     -4.9499,
+     2.5401
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 0.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -5.7,
+      2.0901
+     ],
+     [
+      -4.2,
+      2.0901
+     ],
+     [
+      -4.2,
+      2.99
+     ],
+     [
+      -5.7,
+      2.99
+     ]
+    ]
+   },
+   {
+    "number": "6",
+    "shape": "RECT",
+    "at": [
+     -2.5399,
+     4.95
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 90.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -2.9899,
+      5.7
+     ],
+     [
+      -2.9899,
+      4.2
+     ],
+     [
+      -2.0899,
+      4.2
+     ],
+     [
+      -2.0899,
+      5.7
+     ]
+    ]
+   },
+   {
+    "number": "7",
+    "shape": "RECT",
+    "at": [
+     -1.2699,
+     4.95
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 90.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -1.7199,
+      5.7
+     ],
+     [
+      -1.7199,
+      4.2
+     ],
+     [
+      -0.8199,
+      4.2
+     ],
+     [
+      -0.8199,
+      5.7
+     ]
+    ]
+   },
+   {
+    "number": "8",
+    "shape": "RECT",
+    "at": [
+     0.0001,
+     4.95
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 90.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -0.4499,
+      5.7
+     ],
+     [
+      -0.4499,
+      4.2
+     ],
+     [
+      0.4501,
+      4.2
+     ],
+     [
+      0.4501,
+      5.7
+     ]
+    ]
+   },
+   {
+    "number": "9",
+    "shape": "RECT",
+    "at": [
+     1.2701,
+     4.95
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 90.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      0.8201,
+      5.7
+     ],
+     [
+      0.8201,
+      4.2
+     ],
+     [
+      1.7201,
+      4.2
+     ],
+     [
+      1.7201,
+      5.7
+     ]
+    ]
+   },
+   {
+    "number": "10",
+    "shape": "RECT",
+    "at": [
+     2.5401,
+     4.95
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 90.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      2.0901,
+      5.7
+     ],
+     [
+      2.0901,
+      4.2
+     ],
+     [
+      2.9901,
+      4.2
+     ],
+     [
+      2.9901,
+      5.7
+     ]
+    ]
+   },
+   {
+    "number": "11",
+    "shape": "RECT",
+    "at": [
+     4.95,
+     2.5401
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 180.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      5.7,
+      2.9901
+     ],
+     [
+      4.2,
+      2.9901
+     ],
+     [
+      4.2,
+      2.0901
+     ],
+     [
+      5.7,
+      2.0901
+     ]
+    ]
+   },
+   {
+    "number": "12",
+    "shape": "RECT",
+    "at": [
+     4.95,
+     1.2701
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 180.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      5.7,
+      1.7201
+     ],
+     [
+      4.2,
+      1.7201
+     ],
+     [
+      4.2,
+      0.8201
+     ],
+     [
+      5.7,
+      0.8201
+     ]
+    ]
+   },
+   {
+    "number": "13",
+    "shape": "RECT",
+    "at": [
+     4.95,
+     0.0001
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 180.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      5.7,
+      0.4501
+     ],
+     [
+      4.2,
+      0.4501
+     ],
+     [
+      4.2,
+      -0.4499
+     ],
+     [
+      5.7,
+      -0.4499
+     ]
+    ]
+   },
+   {
+    "number": "14",
+    "shape": "RECT",
+    "at": [
+     4.95,
+     -1.2699
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 180.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      5.7,
+      -0.8199
+     ],
+     [
+      4.2,
+      -0.8199
+     ],
+     [
+      4.2,
+      -1.7199
+     ],
+     [
+      5.7,
+      -1.7199
+     ]
+    ]
+   },
+   {
+    "number": "15",
+    "shape": "RECT",
+    "at": [
+     4.95,
+     -2.5399
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 180.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      5.7,
+      -2.0899
+     ],
+     [
+      4.2,
+      -2.0899
+     ],
+     [
+      4.2,
+      -2.9899
+     ],
+     [
+      5.7,
+      -2.9899
+     ]
+    ]
+   },
+   {
+    "number": "16",
+    "shape": "RECT",
+    "at": [
+     2.5401,
+     -4.9499
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 270.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      2.9901,
+      -5.7
+     ],
+     [
+      2.9901,
+      -4.2
+     ],
+     [
+      2.0901,
+      -4.2
+     ],
+     [
+      2.0901,
+      -5.7
+     ]
+    ]
+   },
+   {
+    "number": "17",
+    "shape": "RECT",
+    "at": [
+     1.2701,
+     -4.9499
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 270.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      1.7201,
+      -5.7
+     ],
+     [
+      1.7201,
+      -4.2
+     ],
+     [
+      0.8201,
+      -4.2
+     ],
+     [
+      0.8201,
+      -5.7
+     ]
+    ]
+   },
+   {
+    "number": "18",
+    "shape": "RECT",
+    "at": [
+     0.0001,
+     -4.9499
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 270.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      0.4501,
+      -5.7
+     ],
+     [
+      0.4501,
+      -4.2
+     ],
+     [
+      -0.4499,
+      -4.2
+     ],
+     [
+      -0.4499,
+      -5.7
+     ]
+    ]
+   },
+   {
+    "number": "19",
+    "shape": "RECT",
+    "at": [
+     -1.2699,
+     -4.9499
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 270.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -0.8199,
+      -5.7
+     ],
+     [
+      -0.8199,
+      -4.2
+     ],
+     [
+      -1.7199,
+      -4.2
+     ],
+     [
+      -1.7199,
+      -5.7
+     ]
+    ]
+   },
+   {
+    "number": "20",
+    "shape": "RECT",
+    "at": [
+     -2.5399,
+     -4.9499
+    ],
+    "size": [
+     1.5,
+     0.9
+    ],
+    "rot": 270.0,
+    "layer": "1",
+    "drill": 0.0,
+    "slot": 0.0,
+    "plated": true,
+    "poly": [
+     [
+      -2.0899,
+      -5.7
+     ],
+     [
+      -2.0899,
+      -4.2
+     ],
+     [
+      -2.9899,
+      -4.2
+     ],
+     [
+      -2.9899,
+      -5.7
+     ]
+    ]
+   }
+  ],
+  "pads": [
+   "(pad \"1\" smd rect (at -5.1 -2.54) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"2\" smd rect (at -5.1 -1.27) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"3\" smd rect (at -5.1 0) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"4\" smd rect (at -5.1 1.27) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"5\" smd rect (at -5.1 2.54) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"6\" smd rect (at -2.54 5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"7\" smd rect (at -1.27 5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"8\" smd rect (at 0 5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"9\" smd rect (at 1.27 5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"10\" smd rect (at 2.54 5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"11\" smd rect (at 5.1 2.54) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"12\" smd rect (at 5.1 1.27) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"13\" smd rect (at 5.1 0) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"14\" smd rect (at 5.1 -1.27) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"15\" smd rect (at 5.1 -2.54) (size 1.8 0.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"16\" smd rect (at 2.54 -5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"17\" smd rect (at 1.27 -5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"18\" smd rect (at 0 -5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"19\" smd rect (at -1.27 -5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))",
+   "(pad \"20\" smd rect (at -2.54 -5.1) (size 0.8 1.8) (layers \"F.Cu\" \"F.Mask\"))"
+  ]
+ },
+ "MCX_KE_Vertical_6x6mm": {
+  "easyeda_pads": [
+   {
+    "number": "1",
+    "shape": "ELLIPSE",
+    "at": [
+     -2.54,
+     -2.54
+    ],
+    "size": [
+     2.2,
+     2.2
+    ],
+    "rot": 0.0,
+    "layer": "11",
+    "drill": 1.5,
+    "slot": 0.0,
+    "plated": true,
+    "poly": []
+   },
+   {
+    "number": "2",
+    "shape": "ELLIPSE",
+    "at": [
+     2.54,
+     -2.54
+    ],
+    "size": [
+     2.2,
+     2.2
+    ],
+    "rot": 0.0,
+    "layer": "11",
+    "drill": 1.5,
+    "slot": 0.0,
+    "plated": true,
+    "poly": []
+   },
+   {
+    "number": "4",
+    "shape": "ELLIPSE",
+    "at": [
+     -2.54,
+     2.54
+    ],
+    "size": [
+     2.2,
+     2.2
+    ],
+    "rot": 270.0,
+    "layer": "11",
+    "drill": 1.5,
+    "slot": 0.0,
+    "plated": true,
+    "poly": []
+   },
+   {
+    "number": "3",
+    "shape": "ELLIPSE",
+    "at": [
+     2.54,
+     2.54
+    ],
+    "size": [
+     2.2,
+     2.2
+    ],
+    "rot": 270.0,
+    "layer": "11",
+    "drill": 1.5,
+    "slot": 0.0,
+    "plated": true,
+    "poly": []
+   },
+   {
+    "number": "5",
+    "shape": "ELLIPSE",
+    "at": [
+     0.0,
+     0.0
+    ],
+    "size": [
+     2.0,
+     2.0
+    ],
+    "rot": 0.0,
+    "layer": "11",
+    "drill": 1.3,
+    "slot": 0.0,
+    "plated": true,
+    "poly": []
+   }
+  ],
+  "pads": [
+   "(pad \"2\" thru_hole circle (at -2.54 -2.54) (size 2.3 2.3) (drill 1.7) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers no))",
+   "(pad \"2\" thru_hole circle (at 2.54 -2.54) (size 2.3 2.3) (drill 1.7) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers no))",
+   "(pad \"2\" thru_hole circle (at -2.54 2.54) (size 2.3 2.3) (drill 1.7) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers no))",
+   "(pad \"2\" thru_hole circle (at 2.54 2.54) (size 2.3 2.3) (drill 1.7) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers no))",
+   "(pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 1.3) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers no))"
+  ]
+ }
+}

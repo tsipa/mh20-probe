@@ -1,0 +1,34 @@
+C	MPN	maker	package	footprint	files	notes
+C69860	CC1310F128RHBR	TI(德州仪器)	VQFN-32_L5.0-W5.0-P0.50-TL-EP	VQFN-32_L5.0-W5.0-P0.50-TL-EP	step pdf	
+C964804	BS-24-A1AJ001	MYOUNG(美阳)	BAT-TH_CR2477-2	BAT-TH_CR2477-2	step pdf	
+C9900173629	1.B.CR2477R.1.KY		BAT-SMD_1.B.CR2477R	BAT-SMD_1.B.CR2477R		no 3D model; no datasheet (1 links tried), see https://www.lcsc.com/product-detail/C9900173629.html
+C964816	BS-24-A1AJ009	MYOUNG(美阳)	BAT-TH_CR2477-2	BAT-TH_CR2477-2	step pdf	
+C969907	CR2477-2	QIJEY	BAT-TH_CR2477-2	BAT-TH_CR2477-2	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C969907.html
+C47121863	MCX-KE-096-L4-0	SAMZO(三佐)	SMA-TH_L6.0-W6.0-P5.05_MCX-KE-096-L4-0	SMA-TH_L6.0-W6.0-P5.05_MCX-KE-096-L4-0	 pdf	no 3D model
+C20415821	MCX-KE-7	cntitle(中戈泰斗)	ANT-TH_MCX-KE-7	ANT-TH_MCX-KE-7	step pdf	
+C2833372	KH-MCX-KE-Z	kinghelm(金航标)	ANT-TH_KH-MCX-KE-Z	ANT-TH_KH-MCX-KE-Z	step pdf	
+C7542041	KH-MCX-KE-STM	kinghelm(金航标)	MCX-SMD_KH-MCX-KE-STM	MCX-SMD_KH-MCX-KE-STM	step pdf	
+C2904906	HJ-MCX009	皇捷	ANT-TH_L6.0-W6.0_MCX-KE	ANT-TH_L6.0-W6.0_MCX-KE	step pdf	
+C41410446	HC-MCX-KE-9H-D011-01	HCTL(华灿天禄)	ANT-TH_L6.0-W6.0_MCX-KE	ANT-TH_L6.0-W6.0_MCX-KE	step pdf	
+C49118404	MCX-KE	HanElectricity(瀚源)	MCX-TH_JC3.660.113	MCX-TH_JC3.660.113	step pdf	
+C22355859	HL-MCX-KE-02	HenryTech(恒利泰)	SMA-TH_HL-MCX-KHD4	SMA-TH_HL-MCX-KHD4	step pdf	
+C46641951	DL-MCX-KWE	DreamLNK(骏晔科技)	RF-MCX-TH_DL-MCX-KWE	RF-MCX-TH_DL-MCX-KWE	step pdf	
+C5180384	DL-MCX-KWE	DEALON(德艺隆)	RF-MCX-TH_DL-MCX-KWE	RF-MCX-TH_DL-MCX-KWE	step pdf	
+C19712148	HL-MCX-KHD15	HenryTech(恒利泰)	MCX-TH_5P-P1.25_HL-MCX-KHD15	MCX-TH_5P-P1.25_HL-MCX-KHD15	step pdf	
+C9900111990	MCX-KWE		RF-MCX-TH_MCX-KWE	RF-MCX-TH_MCX-KWE	step	no datasheet (1 links tried), see https://www.lcsc.com/product-detail/C9900111990.html
+C19712147	HL-MCX-KHD4	HenryTech(恒利泰)	SMA-TH_HL-MCX-KHD4	SMA-TH_HL-MCX-KHD4	step pdf	
+C20415820	MCX-KHD	cntitle(中戈泰斗)	SMA-TH_HL-MCX-KHD4	SMA-TH_HL-MCX-KHD4	step pdf	
+C42381974	CC1310-TC-005	Silicontra(硅传科技)	WIRELM-SMD_CC1310-TC-005	WIRELM-SMD_CC1310-TC-005	step pdf	
+C3345216	DL-CC1310-B-915	DreamLNK(骏晔科技)	WIRELM-SMD_DL-CC1310-B-915	WIRELM-SMD_DL-CC1310-B-915	step pdf	
+C9900011873	CC1310-TC-008		WIRELM-SMD_CC1310-TC-008	WIRELM-SMD_CC1310-TC-008	step	no datasheet (1 links tried), see https://www.lcsc.com/product-detail/C9900011873.html
+C42381973	CC1310-TC-008	Silicontra(硅传科技)	WIRELM-SMD_CC1310-TC-008	WIRELM-SMD_CC1310-TC-008	step pdf	
+C3345215	DL-CC1310-B-868	DreamLNK(骏晔科技)	WIRELM-SMD_DL-CC1310-B-868	WIRELM-SMD_DL-CC1310-B-868	step pdf	
+C42381975	CC1310-TC-009	Silicontra(硅传科技)	WIRELM-SMD_21P-L29.6-W18.7_SX1278PATR4-GC	WIRELM-SMD_21P-L29.6-W18.7_SX1278PATR4-GC	step pdf	
+C411298	E70-433T14S	EBYTE(亿佰特)	WIRELM-SMD_E70-433T14S	WIRELM-SMD_E70-433T14S	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C411298.html
+C411299	E70-433T14S2	EBYTE(亿佰特)	WIRELM-SMD_E70-433T14S2	WIRELM-SMD_E70-433T14S2	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C411299.html
+C411296	E70-433NW14S	EBYTE(亿佰特)	WIRELM-SMD_E70-433NW14S	WIRELM-SMD_E70-433NW14S	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C411296.html
+C411297	E70-433NW30S	EBYTE(亿佰特)	WIRELM-SMD_E70-433NW30S	WIRELM-SMD_E70-433NW30S	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C411297.html
+C411300	E70-433T30S	EBYTE(亿佰特)	WIRELM-SMD_E70-433T30S	WIRELM-SMD_E70-433T30S	step	no datasheet (0 links tried), see https://www.lcsc.com/product-detail/C411300.html
+C5333979	E70-433MT14S	EBYTE(亿佰特)	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	step pdf	datasheet.pdf (Ebyte user manual) and ebyte-E70-433MT14S.PcbLib (Ebyte Altium library) added by hand; the LCSC link gave no datasheet, see https://www.lcsc.com/product-detail/C5333979.html
+C5333980	E70-900MT14S	EBYTE(亿佰特)	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	step	no datasheet (1 links tried), see https://www.lcsc.com/product-detail/C5333980.html
+C2980724	E70-900T14S	EBYTE(亿佰特)	WIRELM-SMD_E70-900T14S	WIRELM-SMD_E70-900T14S	step pdf	

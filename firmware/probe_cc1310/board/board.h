@@ -1,0 +1,123 @@
+// Board definition for the CC1310 probe, radio board P2: Ebyte E70-433MT14S module
+// (CC1310F128RSM, 10 x 10 mm, 24 MHz crystal, no 32.768 kHz crystal, antenna on a pad), battery
+// off the board. Pin map, module notes and bring-up: firmware/probe_cc1310/README.md.
+//
+// Plain C, macros only. Included by the bootloader (driverlib only) and by the application (TI
+// drivers); the driver configuration tables are in board.c and only built into the application.
+#ifndef BOARD_H
+#define BOARD_H
+
+/* ---- Pins (CC1310 DIO numbers, IOID_n in driverlib) ------------------------------------
+   E70-433MT14S pad and its factory-firmware name in brackets (Ebyte manual, section 3.4). */
+#define BOARD_CONTACT_DIO      0u   /* pad 20 (M0): switch to GND via ESD + 1 kOhm, 1 nF at the DIO, active low */
+#define BOARD_LED_DIO          1u   /* pad 19 (M1): 330 Ohm to the LED, high = on */
+#define BOARD_UART_TX_DIO      3u   /* pad 12 (TXD): debug UART TX, only with BOARD_DEBUG_UART */
+
+/* The CC1310F128RSM has DIO0..DIO9. The board leaves every other DIO unconnected: DIO2 (pad 13,
+   RXD), DIO4 (pad 11, AUX), DIO5 (pad 18, M2), DIO6 (pad 14, LNA_EN), DIO7 (pad 15, PA_EN),
+   DIO8 (on no pad) and DIO9 (pad 17). What the module connects to them inside is not documented
+   (the manual calls DIO6/DIO7 outputs for an external PA/LNA, "can be left floating"). These
+   DIOs are parked: input buffer off, pull-down, output driver off, no edge detection or
+   wake-up. Parked, a pin never drives (it cannot fight anything inside the module), it never
+   floats (an internal gate on it sees a defined low level, the factory firmware's idle level
+   for PA_EN/LNA_EN) and its input buffer cannot draw crossover current. Output low was
+   rejected: it would short anything inside the module that drives the line high. The
+   bootloader parks them first thing; the application's PIN_init table (board.c) keeps them
+   parked, nothing reconfigures them later, and standby and shutdown keep (latch) the IO
+   configuration. */
+#define BOARD_DIO_COUNT        10u
+#define BOARD_DIO_BIT(n)       (1u << (n))
+#define BOARD_UNUSED_DIOS                                                                   \
+  (((1u << BOARD_DIO_COUNT) - 1u) &                                                         \
+   ~(BOARD_DIO_BIT(BOARD_CONTACT_DIO) | BOARD_DIO_BIT(BOARD_LED_DIO) | BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
+/* The application also parks the debug TX pin when the debug UART is off. */
+#define BOARD_APP_PARKED_DIOS  (BOARD_UNUSED_DIOS | (BOARD_DEBUG_UART ? 0u : BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
+
+/* ---- Build options (override with -D on the make command line) ---------------------- */
+
+/* LF clock (SCLK_LF). 1 = the internal RC oscillator RCOSC_LF: the E70-433MT14S has no
+   32.768 kHz crystal (the CC1310's X32K_Q1/X32K_Q2 pins are on module pads 10/9, unconnected
+   on P2). The CCFG selects the source (bootloader), and the power driver measures RCOSC_LF
+   against the 24 MHz crystal each time the radio starts it and corrects the RTC rate. 0 = a
+   32.768 kHz crystal on X32K_Q1/Q2, for a board that fits one. What the RC clock does to the
+   probe's timing: README.md, "LF clock". A CCFG option: build bundles with the value of the
+   factory image. */
+#ifndef BOARD_LF_RCOSC
+#define BOARD_LF_RCOSC         1
+#endif
+
+/* DC/DC converter (CCFG DCDC_ACTIVE / DCDC_RECHARGE). 1 = use it, in active mode and to
+   recharge VDDR in standby; it needs the DC/DC inductor (DCDC_SW to VDDR) inside the module.
+   0 = global LDO only, which works on any module. The E70 manual neither shows nor mentions
+   the inductor, and its current figures (RX 9 mA, TX 32 mA at 14 dBm) are those of a CC1310
+   running from its LDO, so the default is 0 (README.md, "DC/DC"). A CCFG option: build
+   bundles with the value of the factory image. */
+#ifndef BOARD_DCDC
+#define BOARD_DCDC             0
+#endif
+
+/* RF front end, CMD_PROP_RADIO_DIV_SETUP config.frontEndMode / config.biasMode:
+   frontEndMode 0 = differential, 1 = single-ended on RF_P, 2 = single-ended on RF_N;
+   biasMode 0 = internal bias, 1 = external bias. The E70 manual does not say which network
+   the module has. The default is TI's reference front end for the CC1310 (LaunchPad and
+   SmartRF Studio default): differential, external bias. Find the right one on the bench
+   (README.md, "RF bring-up"). Application only: an update bundle can change it. */
+#ifndef BOARD_RF_FRONTEND_MODE
+#define BOARD_RF_FRONTEND_MODE 0
+#endif
+#ifndef BOARD_RF_BIAS_MODE
+#define BOARD_RF_BIAS_MODE     1
+#endif
+
+/* Probe TX power in dBm. Only the values with a PA table entry in smartrf_settings.c are
+   accepted. 10 is the design value: the E70 is rated for 14 dBm, which needs the raised VDDR
+   (CCFG) and draws about 32 mA (Ebyte) from the cell; 10 dBm is plenty for a probe a few
+   metres from the station. */
+#ifndef BOARD_TX_POWER_DBM
+#define BOARD_TX_POWER_DBM     10
+#endif
+
+/* 1 = one log line per event/action on the debug UART (115200 8N1 on DIO3, module pad 12).
+   Logging costs about 1 ms per line, keeps the MCU awake meanwhile and changes the timing:
+   use it on the bench only. */
+#ifndef BOARD_DEBUG_UART
+#define BOARD_DEBUG_UART       0
+#endif
+#define BOARD_DEBUG_UART_BAUD  115200u
+
+/* 1 = timestamp contact edges in hardware with AON RTC channel 1 in capture mode (event
+   AON_EVENT_IO). Without it the edge time is read in the interrupt callback, which is late
+   by the standby wake-up time (up to about 1 ms) when the edge wakes the MCU. */
+#ifndef BOARD_EDGE_RTC_CAPTURE
+#define BOARD_EDGE_RTC_CAPTURE 1
+#endif
+
+/* 1 = halt in the fault handlers (for a debugger): the CPU spins there with the fault state
+   intact and keeps a running watchdog fed, so the chip is not reset (bench only: a faulted
+   trial image then never rolls back). 0 = reset, so a field unit recovers and an
+   unconfirmed image uses up one bootloader trial. */
+#ifndef BOARD_FAULT_HALT
+#define BOARD_FAULT_HALT       0
+#endif
+
+/* ---- Timing constants ------------------------------------------------------------------ */
+#define BOARD_CPU_HZ           48000000u /* RCOSC_HF, trimmed by SetupTrimDevice() */
+/* CPUdelay(n) takes 3 cycles per count: counts for a delay in microseconds. */
+#define BOARD_DELAY_US(us)     ((uint32_t)(us) * (BOARD_CPU_HZ / 3000000u))
+/* Time for the internal pull-up (tens of kOhm) to charge the 1 nF filter capacitor before
+   the contact level is trusted after arming: about 5 time constants. */
+#define BOARD_CONTACT_SETTLE_US 150u
+
+/* Watchdog (board/wdt_ops.h). It counts at MCU clock / 32 and resets the chip on its second
+   time-out without a feed, so a reload value of 2 s resets a hung image 4 s after the last
+   feed. The application feeds it once per main-loop step and around flash erases. A step
+   needs at most a few hundred ms of active or idle time (radio waits end at guard timers, an
+   erase takes about 10 ms); sleeps are spent in standby, where the WDT does not count. */
+#define BOARD_WDT_HZ           (BOARD_CPU_HZ / 32u)
+#define BOARD_WDT_RELOAD       (2u * BOARD_WDT_HZ)
+
+/* ---- Memory ------------------------------------------------------------------------------ */
+#define BOARD_SRAM_BASE        0x20000000u
+#define BOARD_SRAM_SIZE        0x5000u   /* 20 KiB, CC1310F128 (Ebyte's "RAM 8 KB" matches its cache) */
+
+#endif /* BOARD_H */

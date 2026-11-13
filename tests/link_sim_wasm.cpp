@@ -1,0 +1,852 @@
+// Co-simulation of the real probe core (firmware/probe_cc1310/common/probe_core.c, linked as
+// C99) and the real station logic (firmware/station/StationLink.h) over a simulated
+// half-duplex 433 MHz channel. Driven by tests/verify_link_sim.py.
+//
+// Model. All times are true simulated microseconds (64 bit); each side only sees its own
+// 32-bit microsecond counter, base + t * (1 + drift), so the wrap and crystal drift are
+// exercised.
+//  - Channel: a frame occupies the air from its first preamble bit for link_airtime_us(L).
+//    A receiver gets it only if it was listening from at most P_PREAMBLE_MIN after the
+//    frame started until its sync word ended, was not already receiving another frame and
+//    was not transmitting. Another transmission overlapping the frame (a collision), a
+//    sender that stopped mid-frame, or a random loss (P_LOSS) corrupts it. A random loss
+//    is either a missed sync word or a frame with a bad CRC.
+//  - Probe platform, as app/main.c: TX start-up delay from sleep / with the radio on, TX->RX
+//    turnaround, RX windows with the "sync word before the window ends" rule (a reply window
+//    is measured from the TX end, so the turnaround is spent inside it), bad or foreign
+//    frames dropped by the platform with the window re-opened (>= 400 us left, at most 4
+//    times), contact edges with interrupt latency (seen only while the action arms the
+//    input; probe_event_t carries the first and the last edge since the previous event),
+//    arming the input (BOOT, contact_irq false -> true) with the contact already closed
+//    reported as an edge at the arm time, which ends an abortable action before it starts
+//    (contact_arm() in main.c), flash with NOR rules, erase/program time and the address
+//    guards of main.c, and the bootloader (pimg_select_boot, rejected / trial bits) on
+//    every reset. An image whose build id starts with "deaf" (receiver broken), "mute"
+//    (radio broken) or "txbr" (transmitter broken, receiver working) models a bad update
+//    that must never confirm.
+//  - Station platform, as station.ino and StationRadio (Cc1101Packet.h): sync() on a sync
+//    word, every packet fed with its own end time a processing delay after its end, a reply
+//    dropped (txDone()) if the radio task decides it after Action::replyBy and otherwise
+//    started a fixed turnaround after the probe frame end, txDone() at the end of our own
+//    frame, poll() at nextDeadline() (>= 20 us, at least every 10 ms) with jitter, WAKE
+//    start-up delay plus a synthesizer calibration before a WAKE every 30 s while unlinked,
+//    the linked recalibration deferred to Cc1101::CAL_DEFER_US (10 ms) after an ACK to a
+//    quiet heartbeat (at most every Cc1101::CAL_LINKED_US, skipped if a sync word arrived
+//    since, a packet is arriving, we transmit or a WAKE is due; both are the defaults of
+//    parameters), a deaf RX restart (FIFO flush) when the link drops, NVS for pairing and
+//    latency, bundle kept across power loss (the update must be re-armed).
+//  - Station loop() (station.ino) every P_ST_LOOP: the service flag of the previous pass goes
+//    to the link (setService), then StationService::Policy (ServicePolicy.h) sees the link
+//    counters: boot window, service gesture (Stats::serviceHolds), 10-minute idle timer reset
+//    by web requests (station_request()). Phase and flag are logged on every change.
+//  - Outputs: MachineOutputs::levels(enable, contact) with enable = Policy::outputsEnabled(
+//    READY, radio alive, guard running, no flash write), logged on every change.
+//  - Probe LED: the led_on level of every action (it holds through the action, sleeps too),
+//    logged on every change; off while the probe is not running an image.
+//  - Optional protocol 1 probe (P_PROBE_PROTO1): the platform clears LINK_F_RFLAGS and reports
+//    protocol 1 in HELLO in every frame it sends, and an ACK whose body is not exactly 2 bytes
+//    is rejected as protocol 1 decoding did (the core sees no reply), so an older probe image
+//    can be run against the new station.
+//  - The probe's 32-bit clock is the core's time base (RTC, LF clock): its P_PROBE_PPB scales
+//    every sleep. TX start-up, air time and RX windows are true time (the radio timer runs
+//    from the 24 MHz crystal), so a calibrated RC LF clock (+-500 ppm) is modelled by
+//    P_PROBE_PPB alone.
+//  - Optional interferer: a foreign probe sending heartbeats (collisions, foreign frames).
+#include "probe_core.h"
+#include "StationLink.h"
+#include "Cc1101Packet.h"  // the station's recalibration policy constants
+#include "MachineOutputs.h"
+#include "ServicePolicy.h"
+
+extern "C" {
+void *memset(void *d, int v, size_t n) { unsigned char *p = (unsigned char *)d; while (n--) *p++ = (unsigned char)v; return d; }
+void *memcpy(void *d, const void *s, size_t n) {
+  unsigned char *p = (unsigned char *)d; const unsigned char *q = (const unsigned char *)s;
+  while (n--) *p++ = *q++;
+  return d;
+}
+void *memmove(void *d, const void *s, size_t n) {
+  unsigned char *p = (unsigned char *)d; const unsigned char *q = (const unsigned char *)s;
+  if (p < q) while (n--) *p++ = *q++; else { p += n; q += n; while (n--) *--p = *--q; }
+  return d;
+}
+}
+
+namespace {
+typedef uint64_t T;
+constexpr T NEVER = ~0ull;
+constexpr uint32_t SYNC_US = (LINK_PREAMBLE_BYTES + LINK_SYNC_BYTES) * LINK_US_PER_BYTE;  // 1280 us
+
+// Parameter indices are mirrored in verify_link_sim.py (P).
+enum Param {
+  P_SEED, P_LOSS, P_PROBE_BASE, P_STATION_BASE, P_PROBE_PPB, P_STATION_PPB,
+  P_LEAD_COLD, P_LEAD_HOT, P_RX_LEAD, P_PROBE_TURN, P_IRQ_LAT, P_PREAMBLE_MIN,
+  P_REOPEN_MIN, P_REOPEN_MAX, P_REOPEN_US,
+  P_ST_FEED, P_ST_REPLY, P_ST_WAKE, P_ST_CAL, P_ST_TURN, P_ST_JITTER,
+  P_ERASE_US, P_BOOT_US, P_PROBE_ID, P_RSSI_PROBE, P_RSSI_STATION, P_INTF_PERIOD, P_INTF_ID,
+  P_ST_CAL_LINKED, P_ST_CAL_DEFER,  // linked recalibration: minimum interval, delay after the ACK
+  P_ST_LOOP,                        // station loop() period (us, station clock)
+  P_PROBE_PROTO1,                   // 1: the probe behaves like a protocol 1 image (see the header)
+  P_COUNT
+};
+uint32_t param[P_COUNT];
+
+enum Node : uint8_t { PROBE = 0, STATION = 1, INTF = 2 };
+enum EvType : uint8_t { E_PROBE, E_PROBE_CONTACT, E_PROBE_BOOT, E_EDGE, E_SYNC, E_FRAME_END, E_TX_END, E_ST_FEED,
+                        E_ST_POLL, E_INTF, E_ST_LOOP };
+enum ProbeEnd : uint32_t { PK_WAKE, PK_TX_END, PK_WIN_END };
+// Log records, layout mirrored in verify_link_sim.py (REC).
+enum RecKind : uint32_t { R_TX = 1, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT,
+                         R_SVC, R_LED };
+struct Rec { uint64_t t; uint32_t kind, a, b, c; uint8_t d[8]; };
+static_assert(sizeof(Rec) == 32, "Rec layout is mirrored in verify_link_sim.py");
+
+struct Tx {             // one transmission on the channel
+  T start, sync, end, cut;  // cut: sender stopped (power loss, contact abort) at this time
+  uint8_t from, len;        // len = f[0] + 1
+  uint8_t f[LINK_FRAME_MAX];
+};
+struct Event { T t; uint32_t order; uint8_t type; uint32_t a, b; };
+
+constexpr int NTX = 128, NEV = 1024, LOG_MAX = 200000;
+Tx txs[NTX];
+uint32_t ntx;
+Event evq[NEV];
+int nev;
+uint32_t ev_order;
+Rec logbuf[LOG_MAX];
+int nlog;
+bool log_full;
+T now_t;
+uint64_t rng_state;
+bool contact_level;
+
+struct Clock { uint32_t base; int32_t ppb; };
+Clock pclk, sclk;
+
+uint32_t local(const Clock &c, T t) { return c.base + (uint32_t)(t + (uint64_t)((int64_t)t * c.ppb / 1000000000)); }
+// Smallest true time >= t whose local time is at least d us after local(t).
+T after_local(const Clock &c, T t, uint32_t d) {
+  T dt = (T)((int64_t)d * 1000000000 / (1000000000 + (int64_t)c.ppb));
+  while ((int32_t)(local(c, t + dt) - local(c, t)) < (int32_t)d) ++dt;
+  return t + dt;
+}
+uint32_t plocal(T t) { return local(pclk, t); }
+uint32_t slocal(T t) { return local(sclk, t); }
+// millis() of the station: the same (64-bit) microsecond count / 1000, wrapping at 2^32 ms.
+uint32_t smillis(T t) {
+  return (uint32_t)(((uint64_t)sclk.base + t + (uint64_t)((int64_t)t * sclk.ppb / 1000000000)) / 1000u);
+}
+
+uint32_t rnd() {
+  rng_state ^= rng_state >> 12; rng_state ^= rng_state << 25; rng_state ^= rng_state >> 27;
+  return (uint32_t)((rng_state * 2685821657736338717ull) >> 32);
+}
+T later(T a, T b) { return a > b ? a : b; }
+
+void rec(T t, uint32_t kind, uint32_t a, uint32_t b = 0, uint32_t c = 0, const uint8_t *d = nullptr) {
+  if (nlog >= LOG_MAX) { log_full = true; return; }
+  Rec &r = logbuf[nlog++];
+  r.t = t; r.kind = kind; r.a = a; r.b = b; r.c = c;
+  for (int i = 0; i < 8; ++i) r.d[i] = d ? d[i] : 0;
+}
+
+void push(T t, uint8_t type, uint32_t a = 0, uint32_t b = 0) {
+  if (nev >= NEV) { log_full = true; return; }
+  evq[nev++] = {t, ev_order++, type, a, b};
+}
+bool pop(T until, Event &e) {
+  int best = -1;
+  for (int i = 0; i < nev; ++i)
+    if (evq[i].t <= until && (best < 0 || evq[i].t < evq[best].t || (evq[i].t == evq[best].t && evq[i].order < evq[best].order)))
+      best = i;
+  if (best < 0) return false;
+  e = evq[best];
+  evq[best] = evq[--nev];
+  return true;
+}
+
+Tx &tx_of(uint32_t id) { return txs[id % NTX]; }
+T tx_stop(const Tx &x) { return x.cut < x.end ? x.cut : x.end; }
+
+// Another transmission (not from the receiver) overlapping frame id: a collision.
+bool collided(uint32_t id, uint8_t receiver) {
+  const Tx &x = tx_of(id);
+  const uint32_t first = ntx > NTX ? ntx - NTX : 0;
+  for (uint32_t j = first; j < ntx; ++j) {
+    if (j == id) continue;
+    const Tx &y = tx_of(j);
+    if (y.from == receiver || y.from == x.from) continue;
+    if (y.start < x.end && tx_stop(y) > x.start && y.cut > y.start) return true;
+  }
+  return false;
+}
+
+uint32_t transmit(uint8_t from, T start, const uint8_t *f, uint32_t n);
+
+// ---- Probe -------------------------------------------------------------------------------
+enum RadioMode : uint8_t { RADIO_OK = 0, RADIO_DEAF = 1, RADIO_MUTE = 2, RADIO_TXBR = 3 };
+bool radio_rx_ok(uint8_t m) { return m == RADIO_OK || m == RADIO_TXBR; }
+bool radio_tx_ok(uint8_t m) { return m == RADIO_OK || m == RADIO_DEAF; }
+struct ProbeSim {
+  bool powered, alive;      // alive: an application image runs (not booting, not dead)
+  uint8_t radio;            // RadioMode of the running image
+  probe_core_t core;
+  probe_config_t cfg;
+  probe_platform_t plat;
+  probe_identity_t ident;
+  uint32_t gen, boot_gen;   // stale-event filters: current action, current boot
+  T issue;                  // start of the current action (after flash busy time)
+  bool contact_pending;     // a contact abort is scheduled for the current action
+  int64_t tx;               // transmission of the current action, -1 none
+  T listen_from, listen_until, win_end;
+  int64_t rx_lock; bool rx_bad;
+  uint32_t reopen;
+  bool radio_off;           // radio powered down by the last action (cold TX start)
+  T last_tx_start;
+  bool armed;               // contact input armed (pull-up + edge interrupt)
+  bool edge_seen; T edge_first_t, edge_t;  // edges since the last event: first and last
+  T busy; bool reboot_req;
+  uint8_t last_mode, last_flags;
+  bool led;                 // LED level (action led_on)
+  uint8_t rxbuf[LINK_FRAME_MAX]; uint8_t rxlen;
+  uint32_t boots, core_reboots, nor_violations, bad_ops, erases, programs, dead;
+  uint32_t proto1_rejects;  // P_PROBE_PROTO1: ACKs with reply flags the old decoder rejected
+} P;
+uint8_t flash[PIMG_FLASH_SIZE];
+
+int f_erase(void *, uint32_t addr) {
+  ++P.erases;
+  P.busy += param[P_ERASE_US];
+  const uint32_t other = pimg_slot_base(pimg_other_slot(P.ident.running_slot));
+  if ((addr & (PIMG_SECTOR_SIZE - 1)) || addr < other || addr >= other + PIMG_SLOT_SIZE) { ++P.bad_ops; return -1; }
+  memset(flash + addr, 0xFF, PIMG_SECTOR_SIZE);
+  return 0;
+}
+int f_program(void *, uint32_t addr, const uint8_t *d, uint32_t n) {
+  ++P.programs;
+  const uint32_t own = pimg_slot_base(P.ident.running_slot), other = pimg_slot_base(pimg_other_slot(P.ident.running_slot));
+  const bool in_other = addr >= other && n <= PIMG_SLOT_SIZE && addr - other <= PIMG_SLOT_SIZE - n;
+  const bool in_state = addr >= own + PIMG_OFF_SEQ && addr + n <= own + PIMG_OFF_REJECTED + 4u;
+  if (!in_other && !in_state) { ++P.bad_ops; return -1; }
+  P.busy += 10 + n / 4 * 9;  // CC13x0: roughly 9 us per 32-bit word
+  for (uint32_t i = 0; i < n; ++i) {
+    if (d[i] & ~flash[addr + i]) ++P.nor_violations;
+    flash[addr + i] &= d[i];
+  }
+  return 0;
+}
+uint16_t f_battery(void *) { return 3000; }
+void f_reboot(void *) { P.reboot_req = true; }
+
+void probe_log_mode(T t) {
+  const uint8_t mode = (uint8_t)probe_mode(&P.core);
+  const uint8_t fl = (uint8_t)(probe_linked(&P.core) | probe_trial(&P.core) << 1);
+  if (mode == P.last_mode && fl == P.last_flags) return;
+  P.last_mode = mode; P.last_flags = fl;
+  rec(t, R_MODE, mode | (uint32_t)fl << 8, probe_trig_count(&P.core));
+}
+
+void probe_radio_idle() { P.listen_from = P.listen_until = 0; P.rx_lock = -1; }
+
+void probe_led(T t, bool on) {
+  if (on == P.led) return;
+  P.led = on;
+  rec(t, R_LED, on);
+}
+
+void probe_start(T t0, const probe_action_t *a);
+
+void probe_event(T t, probe_ev_kind_t kind, bool frame) {
+  probe_event_t ev;
+  memset(&ev, 0, sizeof ev);
+  const bool armed = kind == PROBE_EV_BOOT || P.core.act.contact_irq;
+  ev.kind = kind; ev.now_us = plocal(t);
+  ev.contact_closed = armed && contact_level;
+  ev.edge_seen = P.edge_seen; ev.edge_us = plocal(P.edge_t); ev.edge_first_us = plocal(P.edge_first_t);
+  P.edge_seen = false;
+  ev.tx_start_us = plocal(P.last_tx_start);
+  ev.rssi = (int8_t)LINK_RSSI_NONE;
+  if (frame) { ev.rx = P.rxbuf; ev.rx_len = P.rxlen; ev.rssi = (int8_t)param[P_RSSI_PROBE]; }
+  probe_radio_idle();
+  P.busy = 0;
+  const probe_action_t *a = probe_step(&P.core, &ev);
+  probe_log_mode(t);
+  if (P.reboot_req) {  // SysCtrlSystemReset(): through the bootloader again
+    P.reboot_req = false; P.alive = false; ++P.gen; ++P.core_reboots;
+    rec(t, R_REBOOT, 0);
+    probe_led(t, false);
+    push(t + P.busy + param[P_BOOT_US], E_PROBE_BOOT, ++P.boot_gen);
+    return;
+  }
+  probe_start(t + P.busy, a);
+}
+
+// main.c contact_arm(true): a contact that already reads closed once the pull-up has
+// settled counts as an edge at the arm time (probe_core.h, edge_seen).
+void probe_arm_edge(T t) {
+  P.edge_seen = true; P.edge_first_t = P.edge_t = t;
+  rec(t, R_EDGE, 2u | (uint32_t)contact_level);  // b1: synthetic edge on arming
+}
+
+void probe_start(T t0, const probe_action_t *a) {
+  ++P.gen;
+  probe_led(t0, a->led_on);  // execute(): the LED is set first and holds through the action
+  P.issue = t0; P.contact_pending = false; P.tx = -1; P.reopen = 0;
+  const bool arming = a->contact_irq && !P.armed;
+  P.armed = a->contact_irq;
+  if (arming && contact_level) {
+    probe_arm_edge(t0);
+    if (a->kind == PROBE_ACT_SLEEP || a->abort_on_contact) {
+      // do_radio() / do_sleep() see the pending edge before the radio starts: CONTACT at once.
+      P.contact_pending = true;
+      push(t0, E_PROBE_CONTACT, P.gen);
+      return;
+    }
+  }
+  const bool cold = P.radio_off;
+  if (a->kind == PROBE_ACT_SLEEP) {
+    P.radio_off = true;
+    const int32_t d = (int32_t)(a->wake_at_us - plocal(t0));
+    push(d > 0 ? after_local(pclk, t0, (uint32_t)d) : t0, E_PROBE, P.gen, PK_WAKE);
+  } else if (a->kind == PROBE_ACT_TX) {
+    P.radio_off = false;
+    const T ts = t0 + param[cold ? P_LEAD_COLD : P_LEAD_HOT];
+    uint8_t f[LINK_FRAME_MAX];
+    memcpy(f, a->tx, a->tx_len);
+    if (param[P_PROBE_PROTO1] && a->tx_len > 7u) {  // what a protocol 1 image sends
+      f[7] &= (uint8_t)~LINK_F_RFLAGS;
+      if (f[1] == LINK_T_HELLO && a->tx_len > 17u) f[17] = 1u;
+      const uint16_t crc = link_crc16(f, f[0] - 1u);
+      f[f[0] - 1u] = (uint8_t)(crc >> 8); f[f[0]] = (uint8_t)crc;
+    }
+    if (radio_tx_ok(P.radio)) P.tx = transmit(PROBE, ts, f, a->tx_len);
+    P.last_tx_start = ts;  // the core reads it only from TX_DONE / RX_* events
+    push(ts + link_airtime_us(a->tx[0]), E_PROBE, P.gen, PK_TX_END);
+  } else {
+    P.radio_off = false;
+    P.listen_from = t0 + param[P_RX_LEAD];
+    P.listen_until = P.win_end = P.listen_from + a->rx_window_us;
+    push(P.listen_until, E_PROBE, P.gen, PK_WIN_END);
+  }
+}
+
+void probe_boot(T t) {
+  // Bootloader (bootloader/boot.c): validate, select, mark rejected, count the trial.
+  bool valid[2]; pimg_header_t h[2];
+  for (uint8_t s = 0; s < 2; ++s) {
+    valid[s] = pimg_image_ok(flash + pimg_slot_base(s), s);
+    pimg_parse(flash + pimg_slot_base(s), &h[s]);
+  }
+  const pimg_boot_t r = pimg_select_boot(valid, h);
+  if (r.reject_slot < 2 && h[r.reject_slot].rejected == PIMG_ERASED)
+    memset(flash + pimg_slot_base(r.reject_slot) + PIMG_OFF_REJECTED, 0, 4);
+  uint32_t fw = 0;
+  if (r.kind != PIMG_BOOT_NONE) fw = h[r.slot].fw_version;
+  rec(t, R_BOOT, (uint32_t)r.kind | (uint32_t)r.slot << 8 | (uint32_t)r.reject_slot << 16, fw);
+  ++P.boots;
+  if (r.kind == PIMG_BOOT_NONE) { P.alive = false; ++P.dead; return; }  // SOS, then shutdown
+  if (r.kind == PIMG_BOOT_TRIAL) {
+    const uint32_t tr = h[r.slot].trial;
+    uint32_t bit = 1u;
+    while (bit < (1u << PIMG_MAX_TRIALS) && !(tr & bit)) bit <<= 1;
+    uint8_t w[4]; link_put32(w, tr & ~bit);
+    memcpy(flash + pimg_slot_base(r.slot) + PIMG_OFF_TRIAL, w, 4);
+  }
+  const uint8_t *id = flash + pimg_slot_base(r.slot) + PIMG_OFF_BUILD_ID;
+  P.radio = (id[0] == 'd' && id[1] == 'e' && id[2] == 'a' && id[3] == 'f') ? RADIO_DEAF
+          : (id[0] == 'm' && id[1] == 'u' && id[2] == 't' && id[3] == 'e') ? RADIO_MUTE
+          : (id[0] == 't' && id[1] == 'x' && id[2] == 'b' && id[3] == 'r') ? RADIO_TXBR : RADIO_OK;
+  P.ident.probe_id = param[P_PROBE_ID]; P.ident.running_slot = r.slot; P.ident.reset_reason = 1;
+  probe_default_config(&P.cfg);
+  P.plat.ctx = nullptr; P.plat.flash = flash; P.plat.flash_erase = f_erase; P.plat.flash_program = f_program;
+  P.plat.battery_mv = f_battery; P.plat.reboot = f_reboot;
+  probe_init(&P.core, &P.cfg, &P.plat, &P.ident);
+  P.alive = true; P.radio_off = true; P.edge_seen = false; P.last_mode = 0xFF;
+  probe_radio_idle();
+  P.armed = true;  // app_init() arms the input before the BOOT event
+  if (contact_level) probe_arm_edge(t);
+  probe_event(t, PROBE_EV_BOOT, false);
+}
+
+void probe_power(T t, bool on) {
+  rec(t, R_POWER, PROBE | (uint32_t)on << 8);
+  if (!on) {
+    if (P.tx >= 0) { Tx &x = tx_of((uint32_t)P.tx); if (x.cut > t) { x.cut = t; rec(t, R_CUT, (uint32_t)P.tx); } }
+    P.powered = P.alive = false; P.tx = -1; ++P.gen; ++P.boot_gen;
+    probe_radio_idle();
+    probe_led(t, false);
+    return;
+  }
+  if (P.powered) return;
+  P.powered = true;
+  push(t + param[P_BOOT_US], E_PROBE_BOOT, ++P.boot_gen);
+}
+
+bool probe_listening(const Tx &x) {
+  return P.powered && P.alive && radio_rx_ok(P.radio) && P.rx_lock < 0 && P.listen_from < P.listen_until &&
+         P.listen_from <= x.start + param[P_PREAMBLE_MIN] && x.sync <= P.listen_until;
+}
+
+// app/main.c rx_entry_take(): software CRC, station frame, our id or broadcast.
+bool probe_accepts(const Tx &x) {
+  const uint8_t *d = x.f;
+  const uint8_t len = d[0];
+  if (len < LINK_HEADER_LEN + LINK_CRC_LEN || len > LINK_MAX_LEN) return false;
+  if (link_crc16(d, len - 1u) != (uint16_t)((d[len - 1u] << 8) | d[len])) return false;
+  const uint32_t id = link_get32(d + 2);
+  return !link_from_probe(d[1]) && (id == param[P_PROBE_ID] || id == LINK_BROADCAST_ID);
+}
+
+// ---- Station -------------------------------------------------------------------------------
+struct StationSim {
+  bool powered;
+  StationLink::Link link;
+  uint32_t gen, poll_gen;
+  bool transmitting, tx_reply;
+  int64_t tx;
+  T rx_since, last_cal;
+  int64_t rx_lock; bool rx_bad;
+  bool nvs_paired; uint32_t nvs_id, nvs_latency, saved_gen;
+  uint32_t out_bits;
+  uint8_t ota_state, ota_status;
+  uint32_t calibrations;
+  uint32_t syncs;           // sync words detected (GDO0 rising edges in RX)
+  bool cal_due; T cal_at; uint32_t cal_syncs;  // deferred linked recalibration
+  uint32_t cal_scheduled, cal_skipped;
+  bool was_linked, flush_due;
+  uint32_t flushes, late_replies;
+  StationService::Policy svc;  // loop(): Wi-Fi service policy
+  uint32_t svc_log, requests;
+} S;
+uint8_t bundle_mem[PBUNDLE_MAX_SIZE + 4096];
+bool bundle_ok;
+pbundle_info_t binfo;
+uint8_t scratch[256];
+
+uint32_t out_bits_now(T t) {
+  if (!S.powered) return 4;  // PhotoMOS off: READY low, loop open
+  const uint32_t now = slocal(t);
+  // driveLocked(): radio task alive and output guard running are not modelled (true), and no
+  // NVS write or bundle upload stalls the radio task here (flashBusy false).
+  const bool enable = S.svc.outputsEnabled(S.link.ready(now), true, true, false);
+  const auto o = MachineOutputs::levels(enable, S.link.contact(now));
+  return (uint32_t)o.ready | (uint32_t)o.loopClosed << 1 | (uint32_t)o.trip << 2;
+}
+
+// After every station event: outputs, OTA state and NVS (pairing) bookkeeping.
+void station_after(T t) {
+  const uint32_t bits = out_bits_now(t);
+  if (bits != S.out_bits) { S.out_bits = bits; rec(t, R_OUT, bits); }
+  if (!S.powered) return;
+  const uint32_t sv = S.svc.phase | (uint32_t)S.link.service << 8 | (uint32_t)S.svc.maintenance << 16;
+  if (sv != S.svc_log) { S.svc_log = sv; rec(t, R_SVC, sv, S.link.stats.serviceHolds); }
+  if (S.link.otaState != S.ota_state || S.link.otaStatus != S.ota_status) {
+    S.ota_state = S.link.otaState; S.ota_status = S.link.otaStatus;
+    rec(t, R_OTA, S.ota_state | (uint32_t)S.ota_status << 8, S.link.otaOffset);
+  }
+  if (S.link.pairGeneration != S.saved_gen) {
+    S.saved_gen = S.link.pairGeneration; S.nvs_paired = S.link.paired; S.nvs_id = S.link.pairedId;
+    rec(t, R_PAIR, S.nvs_paired, S.nvs_id);
+  }
+}
+
+void station_tx(T ts, const uint8_t *f, uint32_t n, bool reply) {
+  S.transmitting = true; S.tx_reply = reply;
+  if (S.rx_lock >= 0) S.rx_bad = true;  // half duplex: a frame being received is lost
+  S.tx = transmit(STATION, ts, f, n);
+}
+
+// StationRadio::serviceLink(): poll, WAKE, RX restart on link loss, deferred recalibration,
+// next radio-task wake-up.
+void station_service(T t) {
+  if (!S.powered) return;
+  const uint32_t now = slocal(t);
+  const bool rx_busy = S.rx_lock >= 0;  // GDO0 high: a packet is arriving
+  if (rx_busy) S.link.sync(now);
+  const StationLink::Action &a = S.link.poll(now);
+  uint8_t f[LINK_FRAME_MAX]; uint32_t n = 0;
+  if (a.kind == StationLink::TRANSMIT) { n = a.len; memcpy(f, a.frame, n); }
+  const bool linked = S.link.linked(now);
+  const bool quiet = S.link.lastReplyQuiet;
+  uint32_t next = S.link.nextDeadline(now);
+  station_after(t);
+  // Whatever a lost link left in the RX FIFO is flushed: through IDLE back to RX, which also
+  // recalibrates. Deaf meanwhile.
+  if (S.was_linked && !linked) S.flush_due = true;
+  S.was_linked = linked;
+  if (S.flush_due && !S.transmitting && !rx_busy && !n) {
+    S.flush_due = false; ++S.flushes;
+    S.last_cal = t; S.rx_since = later(S.rx_since, t + param[P_ST_CAL]);
+  }
+  if (S.cal_due && t >= S.cal_at) {
+    S.cal_due = false;
+    if (S.syncs == S.cal_syncs && quiet && !S.transmitting && !rx_busy && !n) {
+      S.last_cal = t; ++S.calibrations;
+      S.rx_since = later(S.rx_since, t + param[P_ST_CAL]);
+    } else {
+      ++S.cal_skipped;
+    }
+  }
+  if (n) {
+    const bool cal = !linked && t - S.last_cal >= Cc1101::CAL_UNLINKED_US;
+    if (cal) { S.last_cal = t; ++S.calibrations; }
+    station_tx(t + param[P_ST_WAKE] + (cal ? param[P_ST_CAL] : 0u), f, n, false);
+  }
+  if (S.cal_due) { const T dc = S.cal_at > t ? S.cal_at - t : 0; if (dc < next) next = (uint32_t)dc; }
+  uint32_t d = next < 10000u ? (next < 20u ? 20u : next) : 10000u;
+  if (param[P_ST_JITTER]) d += rnd() % (param[P_ST_JITTER] + 1u);
+  push(after_local(sclk, t, d), E_ST_POLL, ++S.poll_gen, S.gen);
+}
+
+// loop() in station.ino: the link gets the flags decided in the previous pass (waking paused
+// only in maintenance; the service flag for the ACKs), then the policy sees the link counters
+// (ServiceWeb::update). No upload or restart runs here (busy false).
+void station_loop(T t) {
+  if (!S.powered) return;
+  S.link.setSuspended(S.svc.maintenance);
+  S.link.setService(S.svc.serviceMode());
+  S.svc.update(S.link.stats.framesOk, S.link.stats.serviceHolds, smillis(t), false);
+  station_after(t);
+  if (param[P_ST_LOOP]) push(after_local(sclk, t, param[P_ST_LOOP]), E_ST_LOOP, S.gen);
+}
+
+void station_power(T t, bool on) {
+  rec(t, R_POWER, STATION | (uint32_t)on << 8);
+  if (!on) {
+    if (S.tx >= 0) { Tx &x = tx_of((uint32_t)S.tx); if (x.cut > t) { x.cut = t; rec(t, R_CUT, (uint32_t)S.tx); } }
+    S.powered = false; ++S.gen; S.tx = -1; S.transmitting = false; S.rx_lock = -1;
+    station_after(t);
+    return;
+  }
+  if (S.powered) return;
+  S.powered = true; ++S.gen;
+  S.link.begin();
+  S.link.setPairing(S.nvs_paired, S.nvs_id);
+  if (S.nvs_latency) S.link.setLatency(true, S.nvs_latency);
+  if (bundle_ok) S.link.setBundle(bundle_mem, binfo);
+  S.saved_gen = S.link.pairGeneration;
+  S.transmitting = false; S.tx = -1; S.rx_lock = -1;
+  S.rx_since = t; S.last_cal = t;  // setup(): SRX from IDLE has just calibrated
+  S.cal_due = S.was_linked = S.flush_due = false;
+  S.ota_state = S.link.otaState; S.ota_status = S.link.otaStatus;
+  S.svc = StationService::Policy(); S.svc_log = ~0u;  // a restart: boot window, Wi-Fi on
+  station_service(t);
+  station_loop(t);
+}
+
+bool station_listening(const Tx &x) {
+  return S.powered && !S.transmitting && S.rx_lock < 0 && S.rx_since <= x.start + param[P_PREAMBLE_MIN];
+}
+
+// ---- Channel ---------------------------------------------------------------------------------
+uint32_t transmit(uint8_t from, T start, const uint8_t *f, uint32_t n) {
+  const uint32_t id = ntx++;
+  Tx &x = tx_of(id);
+  x.start = start; x.sync = start + SYNC_US; x.end = start + link_airtime_us(f[0]); x.cut = NEVER;
+  x.from = from; x.len = (uint8_t)(n > LINK_FRAME_MAX ? LINK_FRAME_MAX : n);
+  memcpy(x.f, f, x.len);
+  if (from != PROBE) push(x.sync, E_SYNC, id, PROBE);
+  if (from != STATION) push(x.sync, E_SYNC, id, STATION);
+  if (from == STATION) push(x.end, E_TX_END, id, S.gen);
+  const uint8_t flags = x.len > 7 ? x.f[7] : 0;
+  rec(start, R_TX, from | (uint32_t)f[1] << 8 | (uint32_t)f[0] << 16 | (uint32_t)flags << 24, id, x.end - x.start,
+      x.len >= 15 ? x.f + 7 : nullptr);
+  return id;
+}
+
+void on_sync(uint32_t id, uint8_t r, T t) {
+  const Tx &x = tx_of(id);
+  if (x.cut <= x.sync) return;  // the sender stopped before its sync word
+  if (r == PROBE ? !probe_listening(x) : !station_listening(x)) return;
+  bool bad = false;
+  if (param[P_LOSS] && (rnd() & 0xFFFF) < param[P_LOSS]) {
+    if (rnd() & 1) return;  // sync word missed
+    bad = true;             // sync found, data corrupted
+  }
+  if (r == PROBE) { P.rx_lock = id; P.rx_bad = bad; }
+  else {
+    S.rx_lock = id; S.rx_bad = bad; ++S.syncs;
+    S.link.sync(slocal(t));
+  }
+  push(x.end, E_FRAME_END, id, r);
+  if (r == STATION) { station_service(t); }
+}
+
+void probe_frame_end(uint32_t id, T t, bool bad) {
+  const Tx &x = tx_of(id);
+  P.rx_lock = -1;
+  const bool good = !bad && probe_accepts(x);
+  // A protocol 1 core decoded every body at its exact length: an ACK with reply flags fails
+  // link_decode() and is ignored (the platform already ended the RX command with it).
+  const bool old_reject = good && param[P_PROBE_PROTO1] && x.f[1] == LINK_T_ACK &&
+                          x.f[0] != LINK_HEADER_LEN + LINK_BODY_ACK + LINK_CRC_LEN;
+  rec(t, R_RX, PROBE | (uint32_t)x.f[1] << 8 | (uint32_t)(bad ? 1 : old_reject ? 3 : good ? 0 : 2) << 16, id);
+  if (old_reject) { ++P.proto1_rejects; probe_event(t, PROBE_EV_RX_TIMEOUT, false); return; }
+  if (good) {
+    memcpy(P.rxbuf, x.f, x.len); P.rxlen = x.len;
+    probe_event(t, PROBE_EV_RX_FRAME, true);
+    return;
+  }
+  // The RX command ended with a frame the platform drops: re-open for the rest of the window.
+  const int32_t left = (int32_t)(P.win_end - t);
+  if (left >= (int32_t)param[P_REOPEN_MIN] && P.reopen < param[P_REOPEN_MAX]) {
+    ++P.reopen;
+    P.listen_from = t + param[P_REOPEN_US];
+    P.listen_until = P.listen_from + (uint32_t)left;
+    push(P.listen_until, E_PROBE, P.gen, PK_WIN_END);
+  } else {
+    probe_event(t, PROBE_EV_RX_TIMEOUT, false);
+  }
+}
+
+void on_frame_end(uint32_t id, uint8_t r, T t) {
+  const Tx &x = tx_of(id);
+  if (r == PROBE) {
+    if (P.rx_lock != (int64_t)id) return;
+    probe_frame_end(id, t, P.rx_bad || x.cut < x.end || collided(id, PROBE));
+  } else {
+    if (S.rx_lock != (int64_t)id) return;
+    const bool bad = S.rx_bad || x.cut < x.end || collided(id, STATION);
+    S.rx_lock = -1;
+    rec(t, R_RX, STATION | (uint32_t)x.f[1] << 8 | (uint32_t)(bad ? 1 : 0) << 16, id);
+    push(t + param[P_ST_FEED], E_ST_FEED, id, (uint32_t)bad | S.gen << 1);
+  }
+}
+
+void on_station_feed(uint32_t id, bool bad, T t) {
+  const Tx &x = tx_of(id);
+  uint8_t f[LINK_FRAME_MAX];
+  memcpy(f, x.f, x.len);
+  if (bad) f[x.len / 2] ^= 0x24;  // what readPacket() returns for a corrupted packet
+  const T end = tx_stop(x);
+  const StationLink::Action &a = S.link.feed(f, x.len, slocal(end), (int8_t)param[P_RSSI_STATION]);
+  uint8_t reply[LINK_FRAME_MAX]; uint32_t n = 0;
+  if (a.kind == StationLink::TRANSMIT) {
+    if (StationLink::since(slocal(t), a.replyBy) <= 0) { n = a.len; memcpy(reply, a.frame, n); }
+    else { ++S.late_replies; S.link.txDone(slocal(t)); }  // decided too late: dropped
+  }
+  station_after(t);
+  // P_ST_REPLY: probe frame end -> first preamble bit of the reply (SPI, STX, RX->TX).
+  if (n) station_tx(later(t, end + param[P_ST_REPLY]), reply, n, true);
+  station_service(t);
+}
+
+void on_station_tx_end(uint32_t id, T t) {
+  if (S.tx != (int64_t)id) return;
+  S.tx = -1; S.transmitting = false;
+  S.link.txDone(slocal(t));
+  S.rx_since = t + param[P_ST_TURN];
+  // StationRadio::txEnded(): after our ACK to a quiet heartbeat, at most every
+  // P_ST_CAL_LINKED, a recalibration is scheduled P_ST_CAL_DEFER later (station_service() runs it). Here the
+  // TX end is handled at its exact time, so no sync word can have come after it yet.
+  if (S.tx_reply && S.link.lastReplyQuiet && t - S.last_cal >= param[P_ST_CAL_LINKED]) {
+    S.cal_due = true; S.cal_at = t + param[P_ST_CAL_DEFER]; S.cal_syncs = S.syncs; ++S.cal_scheduled;
+  }
+  station_after(t);
+  station_service(t);
+}
+
+void handle(const Event &e) {
+  const T t = e.t;
+  switch (e.type) {
+    case E_PROBE: {
+      if (e.a != P.gen || !P.alive) return;
+      if (e.b == PK_WAKE) { probe_event(t, PROBE_EV_WAKE, false); return; }
+      if (e.b == PK_TX_END) {
+        P.tx = -1;
+        if (!P.core.act.rx_window_us) { probe_event(t, PROBE_EV_TX_DONE, false); return; }
+        // main.c: CMD_PROP_RX chained to the TX ends rx_window_us after the TX end
+        // (TRIG_REL_START), so the TX->RX turnaround is spent inside the window.
+        P.listen_from = t + param[P_PROBE_TURN];
+        P.listen_until = P.win_end = t + P.core.act.rx_window_us;
+        push(P.listen_until, E_PROBE, P.gen, PK_WIN_END);
+        return;
+      }
+      if (t != P.listen_until || P.rx_lock >= 0) return;  // re-opened, or a frame is arriving
+      probe_event(t, PROBE_EV_RX_TIMEOUT, false);
+      return;
+    }
+    case E_PROBE_CONTACT: {
+      if (e.a != P.gen || !P.alive || !P.contact_pending) return;
+      if (P.tx >= 0) { Tx &x = tx_of((uint32_t)P.tx); if (x.cut > t && x.end > t) { x.cut = t; rec(t, R_CUT, (uint32_t)P.tx); } }
+      P.tx = -1;
+      probe_event(t, PROBE_EV_CONTACT, false);
+      return;
+    }
+    case E_PROBE_BOOT:
+      if (e.a == P.boot_gen && P.powered) probe_boot(t);
+      return;
+    case E_EDGE: {
+      contact_level = !contact_level;
+      rec(t, R_EDGE, contact_level);
+      if (!P.alive || !P.armed) return;  // disarmed: the edge is not seen
+      if (!P.edge_seen) P.edge_first_t = t;
+      P.edge_seen = true; P.edge_t = t;
+      const probe_action_t &a = P.core.act;
+      if ((a.kind == PROBE_ACT_SLEEP || a.abort_on_contact) && !P.contact_pending) {
+        P.contact_pending = true;
+        push(later(t + param[P_IRQ_LAT], P.issue), E_PROBE_CONTACT, P.gen);
+      }
+      return;
+    }
+    case E_SYNC: on_sync(e.a, (uint8_t)e.b, t); return;
+    case E_FRAME_END: on_frame_end(e.a, (uint8_t)e.b, t); return;
+    case E_TX_END: if (S.powered && e.b == S.gen) on_station_tx_end(e.a, t); return;
+    case E_ST_FEED: if (S.powered && (e.b >> 1) == S.gen) on_station_feed(e.a, e.b & 1, t); return;
+    case E_ST_POLL: if (S.powered && e.b == S.gen && e.a == S.poll_gen) station_service(t); return;
+    case E_ST_LOOP: if (S.powered && e.a == S.gen) station_loop(t); return;
+    case E_INTF: {
+      if (!param[P_INTF_PERIOD]) return;
+      uint8_t f[LINK_FRAME_MAX];
+      const size_t n = link_encode_heartbeat(f, param[P_INTF_ID], (uint8_t)rnd(), LINK_F_ACKWIN, 0, 3000, -70);
+      transmit(INTF, t, f, (uint32_t)n);
+      push(t + param[P_INTF_PERIOD] + rnd() % (param[P_INTF_PERIOD] / 4u + 1u), E_INTF);
+      return;
+    }
+    default: return;
+  }
+}
+}  // namespace
+
+extern "C" {
+void reset() {
+  memset(param, 0, sizeof param);
+  param[P_SEED] = 1;
+  param[P_LEAD_COLD] = 1000; param[P_LEAD_HOT] = 200; param[P_RX_LEAD] = 1000; param[P_PROBE_TURN] = 150;
+  param[P_IRQ_LAT] = 25; param[P_PREAMBLE_MIN] = 320;
+  param[P_REOPEN_MIN] = 400; param[P_REOPEN_MAX] = 4; param[P_REOPEN_US] = 100;
+  param[P_ST_FEED] = 150; param[P_ST_REPLY] = 400; param[P_ST_WAKE] = 100; param[P_ST_CAL] = 800;
+  param[P_ST_TURN] = 50; param[P_ST_JITTER] = 50;
+  param[P_ERASE_US] = 8000; param[P_BOOT_US] = 3000; param[P_PROBE_ID] = 0x12345678u;
+  param[P_RSSI_PROBE] = (uint32_t)-62; param[P_RSSI_STATION] = (uint32_t)-58; param[P_INTF_ID] = 0x0BADF00Du;
+  param[P_ST_CAL_LINKED] = (uint32_t)Cc1101::CAL_LINKED_US; param[P_ST_CAL_DEFER] = Cc1101::CAL_DEFER_US;
+  param[P_ST_LOOP] = 1000;  // loop(): a pass plus delay(1)
+  memset(&P, 0, sizeof P);
+  P.tx = P.rx_lock = -1;
+  S.powered = false; S.gen = S.poll_gen = 0; S.tx = S.rx_lock = -1; S.transmitting = false;
+  S.nvs_paired = false; S.nvs_id = S.nvs_latency = 0; S.out_bits = 4; S.calibrations = 0;
+  S.syncs = S.cal_scheduled = S.cal_skipped = S.flushes = S.late_replies = 0;
+  S.cal_due = S.was_linked = S.flush_due = false;
+  S.svc = StationService::Policy(); S.svc_log = ~0u; S.requests = 0;
+  S.link.begin();
+  memset(flash, 0xFF, sizeof flash);
+  bundle_ok = false;
+  ntx = 0; nev = 0; ev_order = 0; nlog = 0; log_full = false; now_t = 0; contact_level = false;
+}
+void set_param(unsigned id, unsigned v) { if (id < P_COUNT) param[id] = v; }
+unsigned get_param(unsigned id) { return id < P_COUNT ? param[id] : 0; }
+// Call after the parameters are set and before the first power-up.
+void start() {
+  rng_state = 0x9E3779B97F4A7C15ull ^ ((uint64_t)param[P_SEED] << 17 | param[P_SEED]);
+  pclk = {param[P_PROBE_BASE], (int32_t)param[P_PROBE_PPB]};
+  sclk = {param[P_STATION_BASE], (int32_t)param[P_STATION_PPB]};
+  if (param[P_INTF_PERIOD]) push(now_t + rnd() % param[P_INTF_PERIOD], E_INTF);
+}
+unsigned scratch_ptr() { return (unsigned)(uintptr_t)scratch; }
+unsigned flash_ptr() { return (unsigned)(uintptr_t)flash; }
+unsigned bundle_ptr() { return (unsigned)(uintptr_t)bundle_mem; }
+unsigned bundle_size() { return sizeof bundle_mem; }
+// The bundle in bundle_mem is validated like the station does after an upload or at boot.
+unsigned set_bundle(unsigned n) {
+  bundle_ok = StationLink::validateBundle(bundle_mem, n, binfo);
+  if (S.powered) { if (bundle_ok) S.link.setBundle(bundle_mem, binfo); else S.link.clearBundle(); }
+  return bundle_ok;
+}
+unsigned station_cmd(unsigned code, unsigned arg) {
+  if (!S.powered) return 0xFF;
+  const unsigned r = S.link.apply((StationLink::Command)code, arg);
+  if (code == StationLink::CMD_LATENCY) S.nvs_latency = arg;
+  if (code == StationLink::CMD_LATENCY_OFF) S.nvs_latency = 0;
+  station_service(now_t);
+  return r;
+}
+void probe_power(unsigned on) { probe_power(now_t, on != 0); }
+// An authenticated request to the station's web page (ServiceWeb): restarts the idle timer.
+void station_request() {
+  if (!S.powered) return;
+  ++S.requests;
+  S.svc.request(smillis(now_t));
+}
+void station_power(unsigned on) { station_power(now_t, on != 0); }
+// Pairing stored in the station's NVS (used at the next station power-up).
+void station_nvs(unsigned paired, unsigned id) { S.nvs_paired = paired != 0; S.nvs_id = id; }
+// Toggles the contact level at true time t (>= now).
+unsigned contact_at(unsigned long long t) {
+  if (t < now_t) return 0;
+  push(t, E_EDGE);
+  return 1;
+}
+// Processes every event up to true time `until`. Returns 1 if a log or the event queue
+// overflowed, 2 if the simulation stopped advancing (a livelock at one instant).
+unsigned run(unsigned long long until) {
+  Event e;
+  uint32_t same = 0;
+  while (pop(until, e)) {
+    same = e.t == now_t ? same + 1 : 0;
+    if (same > 100000) return 2;
+    now_t = e.t;
+    handle(e);
+  }
+  if (until > now_t) now_t = until;
+  return log_full;
+}
+unsigned long long now() { return now_t; }
+unsigned outputs() { return out_bits_now(now_t); }
+unsigned log_ptr() { return (unsigned)(uintptr_t)logbuf; }
+unsigned log_count() { return (unsigned)nlog; }
+void log_clear() { nlog = 0; }
+unsigned local_probe(unsigned long long t) { return plocal(t); }
+unsigned local_station(unsigned long long t) { return slocal(t); }
+
+// Indices mirrored in verify_link_sim.py (PSTAT).
+unsigned probe_stat(unsigned k) {
+  const bool run = P.powered && P.alive;
+  switch (k) {
+    case 0: return P.powered;
+    case 1: return run;
+    case 2: return run ? (unsigned)probe_mode(&P.core) : 0xFF;
+    case 3: return run && probe_linked(&P.core);
+    case 4: return run && probe_trial(&P.core);
+    case 5: return run ? probe_trig_count(&P.core) : 0;
+    case 6: return P.ident.running_slot;
+    case 7: return pimg_rd32(flash + pimg_slot_base(P.ident.running_slot) + PIMG_OFF_FW_VERSION);
+    case 8: return run ? probe_ota_offset(&P.core) : 0;
+    case 9: return P.boots;
+    case 10: return P.core_reboots;
+    case 11: return P.nor_violations;
+    case 12: return P.bad_ops;
+    case 13: return P.erases;
+    case 14: return P.programs;
+    case 15: return P.radio;
+    case 16: return P.dead;
+    case 17: return run && probe_service(&P.core);
+    case 18: return P.led;
+    case 19: return P.proto1_rejects;
+    default: return 0xDEADBEEFu;
+  }
+}
+// Indices mirrored in verify_link_sim.py (SSTAT).
+unsigned station_stat(unsigned k) {
+  const auto &s = S.link.stats;
+  const auto &p = S.link.probe;
+  switch (k) {
+    case 0: return s.framesOk; case 1: return s.framesBad; case 2: return s.foreign; case 3: return s.wakes;
+    case 4: return s.acks; case 5: return s.sleeps; case 6: return s.offers; case 7: return s.otaData;
+    case 8: return s.aborts; case 9: return s.closures; case 10: return s.losses; case 11: return s.txTimeouts;
+    case 12: return s.lateTrips; case 13: return s.updatesOk; case 14: return s.updatesFailed;
+    case 20: return S.link.paired; case 21: return S.link.pairedId; case 22: return S.link.waking();
+    case 23: return S.link.otaState; case 24: return S.link.otaStatus; case 25: return S.link.otaOffset;
+    case 26: return S.link.armed; case 27: return p.versionKnown; case 28: return p.fwVersion;
+    case 29: return p.trigCount; case 30: return S.link.lastLatencyUs; case 31: return S.powered;
+    case 32: return S.calibrations; case 33: return S.link.sleepMode; case 34: return S.nvs_paired;
+    case 35: return S.nvs_id; case 36: return S.late_replies; case 37: return S.flushes;
+    case 38: return S.cal_scheduled; case 39: return S.cal_skipped; case 40: return S.link.ready(slocal(now_t));
+    case 41: return S.link.updating();
+    case 42: return S.svc.phase; case 43: return S.link.service; case 44: return s.serviceHolds;
+    case 45: return S.svc.idleLeftMs(smillis(now_t)); case 46: return S.link.serviceHeldUs();
+    case 47: return p.proto; case 48: return S.requests;
+    default: return 0xDEADBEEFu;
+  }
+}
+}

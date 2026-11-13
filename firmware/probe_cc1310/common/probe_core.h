@@ -1,0 +1,201 @@
+// Portable probe logic: link state machine, contact handling, LED pattern and OTA client.
+// No hardware access: the platform (app/main.c on the CC1310, tests/probe_*_wasm.cpp on
+// the host) feeds events and executes the returned action. See docs/probe-link.md.
+//
+// Loop on the target:
+//   probe_event_t ev = {PROBE_EV_BOOT, now, contact, ...};
+//   for (;;) { const probe_action_t *a = probe_step(&core, &ev); ev = platform_execute(a); }
+//
+// Time is a free-running 32-bit microsecond counter that wraps; all comparisons use
+// signed differences, so intervals must stay below 2^31 us (35 minutes).
+#ifndef PROBE_CORE_H
+#define PROBE_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "LinkProtocol.h"
+#include "ProbeImageFormat.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Platform services, called synchronously from probe_step ---------------------- */
+typedef struct {
+  void *ctx;
+  /* Memory-mapped view of the whole 128 KiB flash (address 0 on the target, a buffer in
+     tests). The core reads image headers and verifies the received image through it. */
+  const uint8_t *flash;
+  /* Erase one 4 KiB sector at a flash address. Returns 0 on success. */
+  int (*flash_erase)(void *ctx, uint32_t addr);
+  /* Program len bytes at a flash address (bits can only be cleared). 0 on success. */
+  int (*flash_program)(void *ctx, uint32_t addr, const uint8_t *data, uint32_t len);
+  /* Battery (VDDS) voltage in millivolts. */
+  uint16_t (*battery_mv)(void *ctx);
+  /* System reset. Does not return on the target; tests record it and stop stepping. */
+  void (*reboot)(void *ctx);
+} probe_platform_t;
+
+/* ---- Identity of the running image, filled by the platform at boot ----------------- */
+typedef struct {
+  uint32_t probe_id;      /* unique id, from the factory MAC address in FCFG1 */
+  uint8_t running_slot;   /* PIMG_SLOT_A / PIMG_SLOT_B: slot of the running image */
+  uint8_t reset_reason;   /* platform reset source code, reported in HELLO */
+} probe_identity_t;
+
+/* ---- Tunables (defaults from LinkProtocol.h via probe_default_config) -------------- */
+/* A "station reply" is a valid ACK, SLEEP, OTA_OFFER, OTA_DATA or OTA_ABORT for our id in a
+   reply window: only these link the probe, refresh the link and confirm a trial image. A
+   WAKE is sent blind, so while active it is ignored even inside a reply window. */
+typedef struct {
+  uint32_t heartbeat_period_us;
+  uint32_t ack_every_n;
+  uint32_t ack_window_us;
+  uint32_t ota_window_us;
+  uint32_t sniff_period_us;
+  uint32_t sniff_window_us;
+  uint32_t first_link_timeout_us;  /* after boot / WAKE: no station reply -> sniff */
+  uint32_t link_timeout_us;        /* once linked: no station reply -> sniff */
+  uint32_t trigger_burst_us;
+  uint32_t trigger_slow_period_us;
+  uint32_t trigger_slow_us;
+  uint32_t release_debounce_us;
+  uint32_t released_repeats;
+  uint32_t trial_confirm_us;       /* trial still unconfirmed this long after boot -> reset;
+                                      waits while the contact is closed or RELEASED /
+                                      OTA_RESULT repeats are pending */
+  uint32_t led_period_us;          /* blink period while active and the contact is open */
+  uint32_t led_period_closed_us;   /* blink period while the contact is closed */
+  uint32_t battery_period_us;      /* how often to re-read the battery */
+  uint32_t ota_retry_limit;        /* consecutive unanswered OTA_REQ before giving up */
+  uint32_t led_period_service_us;  /* fast blink while the station reports service mode
+                                      (LINK_R_SERVICE): LED on for one half of the period,
+                                      off for the other; 0 = no service blink */
+  uint32_t service_blink_us;       /* the fast blink lasts this long after the flag rises,
+                                      then the normal flashes return while it stays set (a
+                                      forgotten service page keeps the station in service
+                                      mode); 0 = as long as the flag is set */
+} probe_config_t;
+
+void probe_default_config(probe_config_t *cfg);
+
+/* ---- Events (platform -> core) ------------------------------------------------------ */
+typedef enum {
+  PROBE_EV_BOOT = 0,     /* first step after reset */
+  PROBE_EV_WAKE,         /* a SLEEP action reached wake_at_us */
+  PROBE_EV_CONTACT,      /* contact edge interrupt ended a SLEEP or aborted a TX/RX that
+                            allowed it (abort_on_contact) */
+  PROBE_EV_TX_DONE,      /* TX finished and no RX window was requested */
+  PROBE_EV_RX_FRAME,     /* a frame arrived in the RX window (raw bytes, f[0] = length) */
+  PROBE_EV_RX_TIMEOUT    /* RX window ended without a frame (CRC is checked by the core) */
+} probe_ev_kind_t;
+
+typedef struct {
+  probe_ev_kind_t kind;
+  uint32_t now_us;        /* time the event was produced */
+  bool contact_closed;    /* contact level sampled when the event was produced */
+  /* At least one contact edge since the previous event. Arming the input (BOOT, and every
+     action whose contact_irq is true after one whose contact_irq was false) counts as an
+     edge if the contact already reads closed once the pull-up has settled: the platform
+     then reports edge_seen with edge_first_us = edge_us = the arm time. A contact that
+     closed while the input was disarmed (sniff) is thus a new closure on the first armed
+     action, which aborts it if abort_on_contact. The core times a new closure (age_us, the
+     burst and repeat phases) from edge_first_us and restarts the release debounce at
+     edge_us, so bounces within one event neither shorten age_us nor end the debounce. */
+  bool edge_seen;
+  uint32_t edge_us;       /* time of the most recent contact edge (valid if edge_seen) */
+  uint32_t edge_first_us; /* time of the FIRST contact edge since the previous event (valid if edge_seen) */
+  uint32_t tx_start_us;   /* start of the last transmission (TX_DONE / RX_* after a TX) */
+  const uint8_t *rx;      /* PROBE_EV_RX_FRAME: frame bytes, rx[0] = length byte */
+  uint8_t rx_len;         /* bytes in rx (rx[0] + 1 when complete) */
+  int8_t rssi;            /* PROBE_EV_RX_FRAME: RSSI in dBm */
+} probe_event_t;
+
+/* ---- Actions (core -> platform) ----------------------------------------------------- */
+typedef enum {
+  PROBE_ACT_SLEEP = 0,   /* radio off; wake at wake_at_us, or on a contact edge if
+                            contact_irq; answers PROBE_EV_WAKE / PROBE_EV_CONTACT */
+  PROBE_ACT_TX,          /* send tx[]; then, if rx_window_us > 0, listen that long from
+                            the end of the TX; answers TX_DONE / RX_FRAME / RX_TIMEOUT /
+                            CONTACT (only when abort_on_contact) */
+  PROBE_ACT_RX           /* listen rx_window_us from now; answers RX_FRAME / RX_TIMEOUT /
+                            CONTACT (only when abort_on_contact) */
+} probe_act_kind_t;
+
+typedef struct {
+  probe_act_kind_t kind;
+  uint8_t tx[LINK_FRAME_MAX];
+  uint8_t tx_len;
+  uint32_t rx_window_us;  /* a frame whose sync word arrives before the window ends is
+                             received completely */
+  bool abort_on_contact;  /* a contact edge may cancel this TX/RX */
+  uint32_t wake_at_us;    /* SLEEP: absolute wake time */
+  bool contact_irq;       /* contact input armed: pull-up + edge interrupt (active modes).
+                             false = sniff mode: pull-down, no interrupt, input ignored.
+                             false -> true: report a contact that already reads closed as
+                             an edge at the arm time (see probe_event_t.edge_seen) */
+  bool led_on;            /* LED level while this action runs (also through a SLEEP) */
+  bool long_sleep;        /* SLEEP hint: sniff mode, the platform may power down fully */
+} probe_action_t;
+
+/* ---- Observable state (tests, debug UART) ------------------------------------------- */
+typedef enum {
+  PROBE_MODE_SNIFF = 0,  /* asleep; short RX every sniff_period_us */
+  PROBE_MODE_ACTIVE,     /* linked or linking; heartbeats */
+  PROBE_MODE_TRIGGERED,  /* contact closed: TRIGGERED burst / slow repeats / heartbeats */
+  PROBE_MODE_RELEASING,  /* contact open, debouncing or repeating RELEASED */
+  PROBE_MODE_OTA         /* receiving an image */
+} probe_mode_t;
+
+typedef struct {
+  probe_config_t cfg;
+  probe_platform_t plat;
+  probe_identity_t id;
+  probe_action_t act;     /* the action returned by the last probe_step */
+  /* Everything below is private to probe_core.c; tests read it only through the
+     accessors that follow. */
+  uint8_t seq, trig_count;
+  uint8_t burst;           /* TRIGGERED frames sent for the current closure (saturating) */
+  uint8_t released_left;   /* RELEASED frames still to send */
+  uint8_t result_left, result_status; /* OTA_RESULT frames still to send, and their status */
+  uint8_t ota_slot, confirm_tries;
+  int8_t last_rssi;        /* RSSI of the last station frame addressed to us */
+  bool sniff, linked, trial, contact, releasing, hello_pending, ota_active;
+  bool reboot_pending, rebooted, tx_cold;
+  bool trial_expired;      /* trial time is up; the reset waits for the end of a closure */
+  bool unsettled;          /* contact opened and has not been quiet and closed since */
+  bool slow_step, tx_slow; /* this step / the step that issued the TX used the flash */
+  bool service;            /* LINK_R_SERVICE from the last ACK; cleared in sniff */
+  bool svc_on;             /* service blink: current LED level */
+  bool svc_done;           /* service blink time used up for this rise of the flag (latched) */
+  uint16_t battery_mv;
+  uint16_t tx_lead_us[2];  /* learned delay from probe_step to TX start: [radio on, from sleep] */
+  uint32_t fw_version, running_seq;
+  uint32_t boot_us, link_deadline_us, issue_us;
+  uint32_t next_hb_us, hb_count, next_sniff_us, battery_at_us, led_next_us;
+  uint32_t edge_us, open_since_us, unsettled_us, edge_last_us, trig_tx_us, svc_flip_us, svc_since_us;
+  uint32_t ota_size, ota_crc, ota_version, ota_offset, ota_erased_to, ota_retries;
+} probe_core_t;
+
+/* Initialises the core. Reads the running image header (through plat->flash and
+   id->running_slot) for fw_version, seq and the trial state (pending && !confirmed). */
+void probe_init(probe_core_t *c, const probe_config_t *cfg, const probe_platform_t *plat,
+                const probe_identity_t *id);
+
+/* Handles one event and returns the next action (points into c). */
+const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev);
+
+probe_mode_t probe_mode(const probe_core_t *c);
+bool probe_linked(const probe_core_t *c);
+bool probe_trial(const probe_core_t *c);
+uint8_t probe_trig_count(const probe_core_t *c);
+uint32_t probe_ota_offset(const probe_core_t *c);
+/* The station reports its Wi-Fi service mode (LINK_R_SERVICE in the last ACK): fast blink for
+   the first service_blink_us after the flag rose. */
+bool probe_service(const probe_core_t *c);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* PROBE_CORE_H */

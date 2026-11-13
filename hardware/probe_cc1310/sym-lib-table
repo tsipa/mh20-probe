@@ -1,0 +1,1 @@
+(sym_lib_table (lib (name "Probe")(type "KiCad")(uri "${KIPRJMOD}/Probe.kicad_sym")(options "")(descr "Probe board symbols")))

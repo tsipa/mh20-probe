@@ -21,3 +21,13 @@ _tools/
 *.tar.gz
 *.zip
 !hardware/pcb/fab/*.zip
+!hardware/probe_cc1310/fab/*.zip
+
+# Probe board part data (tools/fetch_parts.sh): keep only the two parts the footprints are built from
+# (C5333979 E70-433MT14S: component.json, datasheet.pdf = Ebyte manual, model.step, Ebyte PcbLib; C2904906 MCX-KE jack)
+hardware/probe_cc1310/sources/parts/*
+!hardware/probe_cc1310/sources/parts/index.tsv
+!hardware/probe_cc1310/sources/parts/C5333979/
+!hardware/probe_cc1310/sources/parts/C2904906/
+hardware/probe_cc1310/sources/parts/*/response.json
+hardware/probe_cc1310/sources/parts/*/lcsc.json

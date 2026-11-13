@@ -1,0 +1,725 @@
+# CC1310 probe firmware
+
+Firmware for the CC1310 probe described in [docs/probe-link.md](../../docs/probe-link.md). The
+radio board P2 ([hardware/probe_cc1310](../../hardware/probe_cc1310)) carries an Ebyte
+**E70-433MT14S** module (TI CC1310F128, 433 MHz) and is powered by a CR2477 cell in the
+probe body. The probe reports a contact to the station over the probe link. The station side
+is in [firmware/station](../station). The shared formats are in
+[LinkProtocol.h](../station/LinkProtocol.h) and [ProbeImageFormat.h](../station/ProbeImageFormat.h).
+
+> **Status.** None of this firmware has run on a CC1310 yet. The platform code, bootloader,
+> linker scripts and image tools compile, link and pass `make check` (see
+> [check/README.md](check/README.md)) and the host tests; the platform code and the
+> bootloader also run in the host tests against a model of the SDK drivers. The release
+> build against the TI CC13x0 SDK has **not** been compiled. Open points for the E70 board:
+>
+> - The RF settings in [app/smartrf_settings.c](app/smartrf_settings.c) still contain values
+>   marked `VERIFY`. They must come from SmartRF Studio for 433.92 MHz.
+> - The module's RF front end (front-end mode, bias) and whether it has a DC/DC inductor are
+>   not documented by Ebyte. The defaults are reasoned guesses; see "RF bring-up" and "DC/DC".
+> - Other CC13x0 SDK calls were written from memory of the SDK (bootloader IO set-up and
+>   shutdown, RTC capture register, pin mux). They are marked `VERIFY (CC13x0 SDK)`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `common/` | `probe_core.c/.h`: the platform-independent probe state machine (host-tested) |
+| `app/main.c` | Platform loop: turns the core's actions into radio, sleep, LED and flash operations, and feeds the results back as events |
+| `app/smartrf_settings.c/.h` | RF mode, overrides and radio commands (2-GFSK 50 kbps, 433.92 MHz) |
+| `board/` | Pins, build options, TI driver configuration tables, flash helpers |
+| `bootloader/` | Boot selection and hand-off (`boot.c`), CCFG (`ccfg.c`) |
+| `linker/` | Linker scripts for the bootloader and the two application slots, startup code |
+| `tools/mkimage.py` | Slot images, station bundle, factory HEX, `info`/`verify`, and `dump` (analysis of a module read-out). Python 3, standard library only. |
+| `check/` | SDK-less build check (`make check`) and the host model for the platform tests |
+| `VERSION` | Firmware version number (`fw_version` in the image header) |
+
+Flash (128 KiB, 4 KiB sectors, see `ProbeImageFormat.h`):
+
+| Range | Contents |
+|---|---|
+| 0x00000–0x01FFF | Bootloader (sectors 0–1) |
+| 0x02000–0x0FFFF | Slot A: 256-byte header, vector table at 0x02100 |
+| 0x10000–0x1DFFF | Slot B: 256-byte header, vector table at 0x10100 |
+| 0x1E000–0x1EFFF | NV sector, reserved |
+| 0x1F000–0x1FFFF | Last sector, part of the bootloader image; CCFG in its last 88 bytes (0x1FFA8) |
+
+Every reset goes ROM → bootloader. Its reset handler runs `SetupTrimDevice` and sets up
+`.data`/`.bss`; `main()` then parks the unused IOs first (see "Pins"), checks both slots
+(header CRC, body CRC, vector table) and picks one with `pimg_select_boot`. Before a trial
+boot it records the trial and starts the watchdog. It then sets VTOR and the stack pointer and
+jumps to the image. If no image is bootable, it blinks SOS on the LED three times and shuts
+the chip down (the CC13x0 shutdown sequence of the SDK's power driver; about 0.2 µA); recover
+it over cJTAG.
+
+### Watchdog
+
+The application starts the CC13x0 watchdog first thing in `main()`, on every boot, and
+feeds it once per main-loop step and around flash erases
+([board/wdt_ops.h](board/wdt_ops.h)). The reload value is 2 s; the first time-out only sets
+the watchdog's interrupt flag, the second resets the chip, so a hang resets the probe 4 s
+after the last feed. Its registers stay locked between feeds, and it stalls while a debugger
+halts the CPU.
+
+- It catches busy hangs: a driver spinning (for example the RF driver waiting for a radio
+  core that no longer answers after a bad override or patch), an endless loop, an interrupt
+  storm, a wait in idle mode that never ends. An unconfirmed image then uses up one
+  bootloader trial per reset, so a hanging update is rolled back after three trials.
+- It does **not** count in standby: it runs from the MCU clock. Sleeps of any length (60 s
+  in sniff) need no feed, and an image that sleeps in standby forever is not caught; the
+  core's 120 s trial reset covers that case for an unconfirmed image only if its timer
+  still works. A sleep that cannot enter standby (a driver keeping a standby constraint) is
+  counted and ends in a watchdog reset.
+- The bootloader starts the watchdog before it jumps to a trial image, so a trial image
+  that hangs even before its own `main()` resets too. An image that does not feed the
+  watchdog can therefore never pass its trial. A confirmed image is started without it.
+- A watchdog reset is a warm reset, which `SetupTrimDevice` turns into a pin reset on the
+  CC13x0, so `HELLO.reset_reason` reports 1. VERIFY on hardware, together with TI's
+  statement that the watchdog keeps its configuration in standby (the firmware re-arms it
+  if it finds it stopped).
+
+### Battery reading
+
+The battery voltage in HELLO and HEARTBEAT (and `LINK_F_LOWBAT` below 2.4 V) is the lowest
+VDDS that BATMON reported at the end of a transmission since the previous reading (once a
+minute), or the idle reading if there was no transmission. The module draws an estimated
+20 mA at 10 dBm (see "Power"). A cold or worn CR2477 can sag below the brown-out region under
+that load while its idle voltage still looks fine, so the reading under load is the one that
+predicts a failure. VERIFY on hardware that BATMON (continuous measurement) updates faster
+than a frame lasts (3.5 ms or more: HEARTBEAT, TRIGGERED and RELEASED take 3.52 ms), so
+that the value read at the end of the TX was measured during it.
+
+## The E70-433MT14S board
+
+The E70-433MT14S is a 10 × 10 mm module with 20 castellated pads. It contains a
+CC1310F128RSM (4 × 4 mm package, DIO0–DIO9, 128 KiB flash, 20 KiB SRAM), a 24 MHz crystal
+and the RF network to a 50 Ω antenna pad. It has **no 32.768 kHz crystal**. Ebyte sells it
+with its own transparent-UART firmware. The facts below come from the Ebyte manual; what it
+does not document is listed as such.
+
+### Pins
+
+[board/board.h](board/board.h) has the map. Module pad and Ebyte's name for it in brackets:
+
+| Function | CC1310 pin | E70 pad | Notes |
+|---|---|---|---|
+| CONTACT (input, active low) | DIO0 | 20 (M0) | to the switch through ESD protection and 1 kΩ, 1 nF at the DIO |
+| LED (output, high = on) | DIO1 | 19 (M1) | 330 Ω to the LED |
+| Debug UART TX | DIO3 | 12 (TXD) | only with `BOARD_DEBUG_UART=1`; J2 pad TXD |
+| cJTAG TMSC / TCKC | TMS / TCK | 5 / 4 | J2 |
+| nRESET | RESET_N | 3 | J2 |
+| RF | ANT | 6 | J1 (MCX jack) |
+| Unused | DIO2, DIO4, DIO5, DIO6, DIO7, DIO9 | 13 (RXD), 11 (AUX), 18 (M2), 14 (LNA_EN), 15 (PA_EN), 17 | not connected on P2 |
+| Unused | DIO8 | none | not on a pad |
+| Unused | X32K_Q2 / X32K_Q1 | 9 / 10 | 32.768 kHz crystal pins, not connected on P2 |
+
+**Unused DIOs are parked.** The manual does not say what the module connects to DIO2 and
+DIO4–DIO9 inside. It calls DIO6/DIO7 control outputs for an external LNA/PA that "can be
+left floating", and DIO8 is on no pad at all. The firmware therefore never drives them. They
+are parked: input buffer off, pull-down, output driver off, no edge detection, no wake-up.
+In that state a pin cannot fight anything inside the module, it does not float (an internal
+gate on it sees a defined low, which is also the idle level of PA_EN/LNA_EN), and its input
+buffer draws no crossover current. Driving them low was rejected, because it would short
+anything inside the module that drives the line high.
+
+- The bootloader parks them first thing in `main()` (`ios_init()` in
+  [bootloader/boot.c](bootloader/boot.c)); only the reset handler's `SetupTrimDevice` and
+  `.data`/`.bss` setup run before it. It then releases the pad latches
+  (`PowerCtrlIOFreezeDisable()`: I/O pad sleep and the AON IO latch). Shutdown holds the pads
+  by pad sleep, and the boot ROM releases it after a power-on or pin reset but not after a
+  wake-up from shutdown by an IO edge or a debugger. No wake-up source is configured today, so
+  every exit from shutdown is a cold reset; the release keeps the SOS of the no-image path
+  visible should a contact wake-up from shutdown be added. The shutdown latches the parked
+  state again.
+- The application's `PIN_init` table ([board/board.c](board/board.c)) lists every DIO of the
+  package: LED off, CONTACT disarmed (pull-down, no interrupt), the debug TX pin high with
+  `BOARD_DEBUG_UART` or parked without it, and the unused DIOs parked again. Nothing
+  reconfigures them later. Standby and shutdown keep the IO configuration.
+- CONTACT, LED and TX keep their reset state (input buffer off, no pull, not driven) until the
+  application configures them. The no-image path drives only the LED.
+
+The host tests check the parked state after the bootloader (both paths), after `PIN_init`
+and after 10 minutes of operation.
+
+### LF clock
+
+Without a 32.768 kHz crystal, SCLK_LF comes from the internal RC oscillator RCOSC_LF
+(`BOARD_LF_RCOSC=1`, the default: CCFG `SCLK_LF_OPTION` = RCOSC_LF). TI's power driver
+calibrates RCOSC_LF (`calibrateRCOSC_LF` in [board/board.c](board/board.c)) every time
+XOSC_HF starts. Here that happens at every radio start after a sleep: before the first HELLO
+at boot, before each heartbeat (every 100 ms) and each slow TRIGGERED (every 20 ms) while
+active, and at each 60 s sniff. Between frames sent back to back the radio stays on (it is
+powered down only before a sleep), so there is no new calibration; the longest such stretches
+are the 1 s TRIGGERED burst after a closure and an update transfer. The driver measures
+RCOSC_LF against the 24 MHz crystal and corrects the RTC's sub-second increment, so the RTC
+counts real time between calibrations. What is left is temperature drift between two
+calibrations plus measurement error. TI rates an RTC run from a calibrated RCOSC_LF at
+±500 ppm worst case (the sleep-clock accuracy it specifies for BLE on this clock).
+
+On the LF clock: the RTC (the core's time base, every `*_us` time in `probe_core`), the
+ClockP timeouts (sleeps, guard timers) and the RTC capture of contact edges. Not on the LF
+clock: the RX windows (the radio timer, 4 MHz from the 24 MHz crystal), the chaining of an RX
+window to the end of a TX, air times, and CPU delays. With an LF error e:
+
+| Timing | Effect at e = ±500 ppm | Margin |
+|---|---|---|
+| Sniff period 60 s | ±30 ms | None needed. The station sends WAKE back to back for as long as it wants the probe, and the 12 ms sniff window covers a full WAKE cycle wherever it starts. |
+| Sniff window 12 ms, reply windows 3 / 6 ms | exact (radio timer) | – |
+| Heartbeats 100 ms, LED grid, slow TRIGGERED period 20 ms | ±50 / ±10 µs per period | The station's 350 ms READY timeout spans more than 3 heartbeats either way. |
+| `TRIGGERED.age_us` (edge to frame start) | e × age: ±0.5 µs at a 1 ms age (first frame), ±33 µs at the 65.5 ms saturation | The 30.5 µs RTC resolution dominates up to about 60 ms. The station times a closure from the first TRIGGERED it receives. |
+| Release debounce 2 ms | ±1 µs | RTC resolution dominates |
+| First-link 3 s, link timeout 30 s, trial confirm 120 s, battery reading 60 s | ±1.5 ms to ±60 ms | Timeouts with no counterpart on the station |
+
+Nothing in the timing code needed a change. Before the first calibration the RTC runs at
+the factory-trimmed RCOSC_LF rate; the first radio start (the HELLO at boot) calibrates it,
+so only the first milliseconds after a reset are affected. The host tests run the platform with
+the LF clock off by 0, ±500 and ±2000 ppm (`set_lf_ppm` in [check/host](check/host)). They
+check that the HELLO and sniff periods scale by 1/(1 + e), that the RX windows stay exactly
+3.000 / 12.000 ms, and that `age_us` errs by e × age within two RTC ticks.
+
+Cost: the standby current with RCOSC_LF is close to the XOSC_LF figure in the CC1310
+datasheet (VERIFY on the bench). Each calibration keeps XOSC_HF running a little longer at a
+radio start (VERIFY). For a board with a crystal on pads 9/10 (X32K_Q2/Q1, plus load
+capacitors), build with `BOARD_LF_RCOSC=0` (CCFG XOSC_LF). The protocol does not need the
+better accuracy.
+
+### DC/DC
+
+The CC1310 can supply its digital core and radio either from its global LDO or from its
+internal DC/DC converter. The converter needs an external inductor (DCDC_SW to VDDR) and
+saves about a third of the battery current while the radio or CPU runs. Two CCFG fields of
+MODE_CONF select it:
+
+- `DCDC_ACTIVE` (bit 26) covers active mode.
+- `DCDC_RECHARGE` (bit 27) covers the periodic VDDR recharge in standby.
+- 0 means "use the DC/DC"; that is TI's default.
+
+`BOARD_DCDC` maps to both. `BOARD_DCDC=1` sets both to 0 (use the DC/DC); `BOARD_DCDC=0`, the
+default, sets both to 1 (global LDO only).
+
+**Why off.** The E70 manual neither shows nor mentions the inductor. Its current figures (RX
+9 mA; TX 32 mA at 14 dBm) are about 1.5 times the CC1310 datasheet's DC/DC figures, which
+is what the same chip draws from its LDO. On a module without the inductor, an enabled DC/DC
+could not supply VDDR. `SetupTrimDevice` (bootloader) would switch to it and the chip would
+reset in a loop (VDDR loss). That is recoverable only over cJTAG with a chip erase. The LDO
+works on any module.
+
+**Current cost of the LDO** (estimates from the CC1310 datasheet and the Ebyte figures, 3 V,
+to be measured through JP1):
+
+| | DC/DC | LDO (default) |
+|---|---|---|
+| RX | about 5.5–6 mA | about 8–9 mA |
+| TX at 10 dBm | about 13 mA | about 20 mA |
+| TX at 14 dBm | about 22 mA | about 32 mA (Ebyte) |
+| Standby | about 0.7 µA | about the same (only the recharge pulses differ) |
+| SNIFF average (12 ms RX per 60 s) | about 1.8 µA | about 2.5 µA |
+| ACTIVE average (10 heartbeats/s) | about 0.6 mA | about 0.85 mA |
+
+**Finding out.**
+
+1. Read the factory CCFG before the first erase (see "Reading the factory firmware"). If
+   Ebyte's own firmware runs with the DC/DC on, the inductor is there and `BOARD_DCDC=1` is
+   safe.
+2. If the read-out is not possible, build one bench unit with `BOARD_DCDC=1`. It either runs
+   and draws about 6 mA instead of 9 mA in RX (inductor present), or it resets in a loop
+   (chip erase, back to 0).
+
+`BOARD_DCDC` is a CCFG option: build bundles with the value of the factory image. The Makefile
+decodes the CCFG of every factory HEX it builds (`make`, `make factory` and `make check`;
+`make bootloader` alone does not) with `mkimage.py verify --dcdc`, `--sclk-lf`. It fails if
+TI's `startup_files/ccfg.c` did not apply the setting, because a `SET_CCFG_` name it does not
+know would silently keep TI's default (DC/DC on).
+
+### Power
+
+The averages above follow the estimate in docs/probe-link.md, with the LDO currents: SNIFF
+about 2.5 µA (standby plus one 12 ms RX window per minute); ACTIVE about 0.85 mA (10
+heartbeats per second at 10 dBm, a 3 ms reply window on every fifth, radio start-ups, the
+LED). A CR2477 (about 1000 mAh nominal, less under 20 mA pulses) therefore gives a few weeks
+of continuous ACTIVE time. In SNIFF only, its self-discharge limits the life. Measure on the
+bench: cut JP1 (bridged solder jumper in the supply) and insert a meter or a current probe.
+
+### RF front end
+
+The CC1310 feeds its antenna network either differentially (RF_P and RF_N through a balun)
+or single-ended from RF_P or RF_N. Its LNA bias comes from inside or from the network
+outside. `CMD_PROP_RADIO_DIV_SETUP` must say which (`config.frontEndMode`,
+`config.biasMode`). A wrong setting still works at short range but loses a lot of sensitivity
+and output power. The E70 manual documents only the 50 Ω antenna pad and the LNA_EN / PA_EN
+outputs, so the setting is a board option:
+
+| Option | Default | Values |
+|---|---|---|
+| `BOARD_RF_FRONTEND_MODE` | 0 | 0 differential, 1 single-ended RF_P, 2 single-ended RF_N |
+| `BOARD_RF_BIAS_MODE` | 1 | 0 internal bias, 1 external bias |
+
+The default is TI's reference design for the CC1310 (the LaunchPad, and SmartRF Studio's
+default): differential with external bias. A compact module copies the reference design more
+often than not. The setting is application-only: a bundle can change it over the air.
+433.92 MHz, 50 kbps and the 10 dBm default stay as they are.
+
+### RF bring-up (bench)
+
+Before the first erase, try to read the factory firmware (next section): `mkimage.py dump`
+prints the front-end mode and bias that Ebyte's firmware uses, if its setup command can be
+found. Otherwise find them on the bench:
+
+1. **SmartRF Studio 7 over an XDS110 on J2.** Wire the LaunchPad XDS110 to J2 as in
+   "Programming" (cell unplugged, 3.3 V from the LaunchPad). SmartRF Studio 7 lists the
+   CC1310 behind the XDS110. Open it in proprietary mode with the "50 kbps, 2-GFSK, 25 kHz
+   deviation" setting, set 433.92 MHz, and:
+   - export the settings for the CC13x0 SDK and take the `VERIFY` values of
+     [app/smartrf_settings.c](app/smartrf_settings.c) from the export (overrides, PA table
+     entry for 10 dBm in the 433 MHz band, `rxBw`, `intFreq`);
+   - for each of frontEndMode 0/1/2 × biasMode 0/1 (in the setup command's fields), let the
+     station transmit (`probe wake` with no probe answering repeats WAKE continuously). Read
+     the RSSI in Studio's packet RX or continuous RX view at a fixed distance and
+     orientation. If a spectrum analyser or SDR is at hand, also compare the carrier level of
+     Studio's continuous TX for each mode.
+2. **Confirm with the firmware.** Build the best one or two candidates
+   (`make OPTS="-DBOARD_RF_FRONTEND_MODE=m -DBOARD_RF_BIAS_MODE=b" CC13X0_SDK=<sdk> factory`)
+   and program them. Put the probe a few metres from the station and read `probe status` on
+   the station's UART several times while the probe is active (`probe wake`). `rssi` is the
+   station's RSSI of the probe's frames (probe TX); `probe_rssi` is the probe's RSSI of the
+   station's frames (probe RX). The right setting gives the highest values in both
+   directions. A wrong front end is expected to cost 10 dB or more (VERIFY).
+3. Make the best setting the default in [board/board.h](board/board.h) and note the figures
+   in the hardware README.
+
+VERIFY list for the RF path:
+
+- [ ] `smartrf_settings.c` values from a SmartRF Studio 7 export for 433.92 MHz, 50 kbps,
+      25 kHz deviation (overrides, PA table, `rxBw`, `intFreq`).
+- [ ] frontEndMode / biasMode as found above; record the RSSI of all candidates.
+- [ ] Output power at 10 dBm (spectrum analyser or a calibrated SDR) and the TX current
+      through JP1 (expected about 20 mA with the LDO).
+- [ ] RX current (expected about 8–9 mA with the LDO); if much lower, the DC/DC may already
+      be active, so check the CCFG.
+- [ ] Range test with the station at the intended distance, then `probe status` loss
+      counters.
+- [ ] Whether DIO6/DIO7 (LNA_EN/PA_EN) or DIO8 (on no pad) do anything on this module: with
+      the parked default, RX and TX must work. The optional IOC/GPIO read-out of the factory
+      firmware shows whether Ebyte uses them. If the RSSI is far below expectations in every
+      mode, check with Ebyte whether the module needs them driven. A pin that the module
+      pulls high inside shows up as extra SNIFF current through JP1 (pull-down against it).
+
+## Building with the CC13x0 SDK
+
+You need:
+
+- the TI SimpleLink **CC13x0 SDK 4.20** (`simplelink_cc13x0_sdk_4_20_xx_xx`), with its
+  NoRTOS kernel and its prebuilt GCC libraries;
+- the Arm GNU toolchain (`arm-none-eabi-gcc` 10 or newer, with newlib-nano);
+- GNU make;
+- Python 3;
+- Git (optional; it supplies the build id and time).
+
+```sh
+cd firmware/probe_cc1310
+make CC13X0_SDK=<sdk> ARM_PREFIX=<toolchain>/bin/arm-none-eabi-
+```
+
+Leave out `ARM_PREFIX` if `arm-none-eabi-gcc` is in `PATH`. Outputs go to
+`build/probe_cc1310/release/` at the repository root (ignored by Git):
+
+| File | Use |
+|---|---|
+| `bootloader.hex`, `bootloader.elf` | Bootloader plus CCFG |
+| `app_a.elf`, `app_b.elf` | Application linked for slot A / slot B, for the debugger |
+| `probe_a.img`, `probe_b.img` | Slot images: header + body |
+| `probe_bundle.bin` | Update bundle for the station: header, image A, image B |
+| `probe_factory.hex` | First programming over cJTAG: bootloader, CCFG and image A |
+
+Single targets: `make bootloader`, `app_a`, `app_b`, `bundle`, `factory`, `sizes` (flash and
+RAM use), `check` (see below), `clean`.
+
+**SDK library names.** The Makefile links the prebuilt libraries below. They have not been
+checked against an SDK 4.20 installation:
+
+- `source/ti/drivers/rf/lib/rf_singleMode_cc13x0.am3g`
+- `source/ti/drivers/lib/drivers_cc13x0.am3g`
+- `kernel/nortos/lib/nortos_cc13x0.am3g`
+- `source/ti/devices/cc13x0/driverlib/bin/gcc/driverlib.lib`
+
+If your copy names them differently, override them:
+
+```sh
+make CC13X0_SDK=<sdk> SDK_LIBS="<rf lib> <drivers lib> <nortos lib> <driverlib>" DRIVERLIB=<driverlib>
+```
+
+The RF patches (`rf_patch_cpe_genfsk`, `rf_patch_rfe_genfsk`) are compiled from
+`source/ti/devices/cc13x0/rf_patches/*.c` if the SDK has them there. Otherwise they come
+from the patch headers through `smartrf_settings.c`.
+
+### Build options
+
+Pass them with `OPTS`, for example `make OPTS="-DBOARD_DEBUG_UART=1" ...`. They are defined
+in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `BOARD_TX_POWER_DBM` | 10 | TX power. 0, 10 or 14 dBm. 14 also sets `CCFG_FORCE_VDDR_HH` in the bootloader's CCFG (see below). |
+| `BOARD_LF_RCOSC` | 1 | 1 = SCLK_LF from the internal RC oscillator (the E70 has no 32.768 kHz crystal); 0 = a 32.768 kHz crystal on X32K_Q1/Q2. CCFG option. See "LF clock". |
+| `BOARD_DCDC` | 0 | 1 = use the DC/DC converter (needs the inductor in the module); 0 = global LDO. CCFG option. See "DC/DC". |
+| `BOARD_RF_FRONTEND_MODE` | 0 | `frontEndMode`: 0 differential, 1 single-ended RF_P, 2 single-ended RF_N. See "RF front end". |
+| `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
+| `BOARD_DEBUG_UART` | 0 | 1 = one log line per event on DIO3 (J2 pad TXD) at 115200 8N1. Bench use only: it changes the timing. |
+| `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
+| `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
+| `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
+
+**Options that live in the CCFG must match the factory image.** The CCFG is part of the
+bootloader image: only the factory (cJTAG) programming writes it, and it is write-protected
+afterwards. An update bundle carries only the application slots, so it can never change the
+CCFG, and nothing checks that a bundle was built with the same options as the factory
+image:
+
+- `BOARD_TX_POWER_DBM=14` selects the +14 dBm PA setting in the application and sets
+  `CCFG_FORCE_VDDR_HH` in the CCFG. A 14 dBm bundle sent to a probe whose factory image was
+  built for 10 dBm runs without the raised VDDR and transmits below 14 dBm (less range).
+  The reverse (a 10 dBm bundle on a 14 dBm factory image) keeps VDDR raised and costs some
+  current. To change the TX power level, reprogram the factory image over cJTAG.
+- `BOARD_LF_RCOSC` selects the SCLK_LF source in the CCFG and the RCOSC_LF calibration in
+  the application. A bundle built with the other value would leave the RTC uncalibrated
+  (RCOSC_LF without calibration) or calibrate a crystal for nothing.
+- `BOARD_DCDC` only affects the CCFG, so a bundle cannot change it.
+- `BOOT_WRITE_PROTECT` only affects the CCFG.
+
+The other options (`BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE`, `BOARD_DEBUG_UART`,
+`BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`) are application-only and may differ between
+bundles. `make bundle` and `make check` check that the application binary contains a
+`CMD_PROP_RADIO_DIV_SETUP` with the configured front end (`mkimage.py dump --rf-frontend
+--rf-bias`).
+
+Image header fields:
+
+- `FW_VERSION` defaults to the number in `VERSION`.
+- `BUILD_ID` defaults to the 12-character git hash, with `+` appended if the tree has
+  local changes.
+- `BUILD_TIME` defaults to `SOURCE_DATE_EPOCH`, then the commit time, then the current
+  time.
+
+All three can be set on the make command line. In a Git checkout, the same commit and
+toolchain give byte-identical images.
+
+## Programming (cJTAG)
+
+The CC1310 in the 4 × 4 mm package has no TDI and TDO pins, so it is programmed over
+**2-pin cJTAG** (TMSC, TCKC), with nRESET and the VDD reference. The board brings these out
+on **J2**, six pads on the back: VDD, RST, TCK, TMS, TXD (debug UART out, DIO3) and GND. The
+pad arrangement and the labels are in the board README
+([hardware/probe_cc1310/README.md](../../hardware/probe_cc1310/README.md), "Programming").
+Wire by the signal names.
+
+### CC13xx LaunchPad as the programmer (XDS110 at 3.3 V)
+
+The LaunchPad's on-board XDS110 drives TMS, TCK and RST at a fixed 3.3 V and has no VTref
+level shifting, so the probe board must run from the LaunchPad's 3.3 V:
+
+1. **Unplug the battery from J4.** Q1 (the reverse-polarity P-FET) conducts both ways, so
+   3.3 V on VDD would reach the cell and charge it. With the cell connected at 2.6–3.0 V, the
+   3.3 V signals would also drive current through the ESD diodes into the board.
+2. Remove all jumpers of the LaunchPad's isolation block, so its own CC13xx is disconnected.
+3. Wire the **XDS110 side** of the jumper block to J2:
+
+   | J2 | LaunchPad XDS110 side |
+   |---|---|
+   | VDD | 3V3 (powers the board) |
+   | GND | GND |
+   | TMS | TMS |
+   | TCK | TCK |
+   | RST | RESET |
+   | TXD | TXD >> (target TX to the XDS110 backchannel UART; optional, debug log) |
+
+   Check the jumper labels on your LaunchPad revision (VERIFY): the target's TX goes to the
+   XDS110's UART RX.
+4. In the tool, choose device **CC1310F128** and the **Texas Instruments XDS110 USB Debug
+   Probe** with **cJTAG (1149.7) 2-pin** (UniFlash and CCS default to it for this device).
+
+**Standalone XDS110** (TMDSEMU110-U, or another probe that senses VTref and follows
+1.8–3.6 V): the board may run from its cell, and J2 VDD is only the VTref sense input. Do not
+let the debug probe supply power on that pin, and never feed 3.3 V into VDD with a cell
+plugged in.
+
+### Reading the factory firmware (before the first erase)
+
+The first chip erase destroys Ebyte's firmware, which is the only place where the module's
+undocumented settings can be read. If the module's debug port is open, read it first:
+
+- the whole flash, 0x00000–0x1FFFF (128 KiB, including the CCFG at 0x1FFA8);
+- the SRAM, 0x20000000–0x20004FFF, while Ebyte's firmware runs (power the board for a few
+  seconds, then halt without a reset). Its radio setup command is often built in RAM.
+- optional, in the same halt: the IO configuration Ebyte's firmware set up, IOC `IOCFG0`–`IOCFG9`
+  (0x40081000, 10 words) and GPIO `DOUT31_0` (0x40022080) and `DOE31_0` (0x400220D0). A DIO
+  that the factory firmware muxes to a peripheral or the RF core, or drives as an output (DOE
+  bit set), shows what the module connects to it inside (DIO6/DIO7 LNA_EN/PA_EN, DIO8). J-Link:
+  `mem32 0x40081000, 10`, `mem32 0x40022080, 1`, `mem32 0x400220D0, 1`; OpenOCD: `mdw
+  0x40081000 10`, `mdw 0x40022080`, `mdw 0x400220D0`. Note the values with the bench notes.
+
+| Tool | Flash | RAM (halt first, no reset) |
+|---|---|---|
+| SEGGER J-Link (cJTAG for CC13xx) | `savebin flash.bin, 0x0, 0x20000` | `h`, then `savebin ram.bin, 0x20000000, 0x5000` |
+| OpenOCD | `dump_image flash.bin 0 0x20000` | `halt`, then `dump_image ram.bin 0x20000000 0x5000` |
+| UniFlash / Flash Programmer 2 | read flash to a file (menu names depend on the version, VERIFY) | memory view export (VERIFY) |
+
+Then:
+
+```sh
+python3 tools/mkimage.py dump flash.bin
+python3 tools/mkimage.py dump --base 0x20000000 ram.bin
+```
+
+`dump` accepts a raw binary (flash at address 0, or `--base`) or an Intel HEX. It prints:
+
+- the CCFG: SCLK_LF source, DC/DC use (active and recharge), the 24 MHz crystal cap-array
+  trim (XOSC_CAP_MOD, XOSC_CAPARRAY_DELTA), which debug TAPs are enabled, chip and bank erase
+  permission, ROM serial bootloader and backdoor, IMAGE_VALID and write protection;
+- every plausible `CMD_PROP_RADIO_DIV_SETUP`: front-end mode, bias, TX power, centre
+  frequency, LO divider, rate and deviation;
+- every plausible `CMD_FS` (frequency).
+
+`--sclk-lf`, `--dcdc`, `--rf-frontend` and `--rf-bias` turn values into requirements (exit
+status 1 if they differ). Use what it finds:
+
+- **DC/DC on** in the factory CCFG means the inductor is fitted; consider `BOARD_DCDC=1`.
+- **SCLK_LF** RCOSC_LF confirms the missing crystal.
+- **frontEndMode / biasMode** of Ebyte's 433 MHz setup are the values for
+  `BOARD_RF_FRONTEND_MODE` / `BOARD_RF_BIAS_MODE`.
+- **Crystal cap array MODIFIED** means Ebyte trimmed the load capacitance for its 24 MHz
+  crystal. Our CCFG keeps TI's default (no change), which would move the carrier by that trim.
+  Add the same values to [bootloader/ccfg.c](bootloader/ccfg.c) before its `#include`:
+  `#define SET_CCFG_MODE_CONF_XOSC_CAP_MOD 0x0` and
+  `#define SET_CCFG_MODE_CONF_XOSC_CAPARRAY_DELTA 0x..` (the byte `dump` prints; VERIFY
+  (CC13x0 SDK) names, as in the CC13x2 `startup_files/ccfg.c`). The CCFG is part of the
+  bootloader, so this goes out with the factory image only; update bundles do not change it.
+  `python3 tools/mkimage.py dump ../../build/probe_cc1310/release/probe_factory.hex` then shows the
+  value. Check the carrier against the station afterwards (`probe status` RSSI, or a
+  spectrum analyser).
+
+Keep the read-out files with the bench notes.
+
+### Ebyte's factory firmware and debug lock
+
+Ebyte does not document the CCFG of its factory image. A vendor that wants to protect its
+firmware can lock the CPU debug port (CCFG `CPU_DAP_ENABLE` not 0xC5), and it could also
+disable chip erase (`CHIP_ERASE_DIS_N` = 0). The cases:
+
+1. **Debug port open.** Read the firmware (above), then chip erase and program.
+2. **Debug port locked, chip erase allowed.** The CPU cannot be accessed and nothing can be
+   read, but the JTAG controller can still trigger a chip erase. Use Flash Programmer 2's
+   **forced mass erase** for CC13xx/CC26xx, or UniFlash's CC13xx/CC26xx mass erase (also
+   on its command line, `dslite` with a mass-erase mode such as
+   `--mode cc13xx-cc26xx-mass-erase`; VERIFY the exact flag in your UniFlash version).
+   After the erase the flash and the CCFG are blank, the ROM finds no valid image and leaves
+   the debug port open, and programming works. The front end and DC/DC must then be found on
+   the bench.
+3. **Debug port locked and chip erase disabled.** Nothing can erase or reprogram the chip;
+   the module is unusable for this firmware, and there is no recovery. Our own CCFG never
+   does this: `mkimage.py verify` refuses a bootloader or factory HEX with debug access off or
+   chip erase disabled, and `dump` prints a NOTE when it sees it in a read-out.
+
+So check the first board of a batch before having more assembled. A module that connects and
+erases once is safe from then on, because our CCFG keeps debug access and chip erase enabled.
+
+### Mass erase first
+
+Erase the whole chip (mass erase or chip erase) before the first programming, for three
+reasons:
+
+- The module comes with Ebyte's UART firmware. Its CCFG may enable the ROM serial
+  bootloader or set write protection, and stale data left in slot B or the NV sector
+  would confuse the bootloader.
+- Our CCFG write-protects sectors 0, 1 and 31 (`BOOT_WRITE_PROTECT`). After the first
+  programming, the bootloader and CCFG can only be rewritten after a **chip erase** (mass
+  erase, which the CCFG keeps allowed). Per-sector erase of those sectors fails, and so
+  does a bank erase ("erase all unprotected sectors"), which skips them.
+- `probe_factory.hex` assumes erased flash everywhere it has no data: slot B and NV.
+
+The protection takes effect at the next reset, so a single erase-then-program pass works.
+
+**Reprogramming a probe that already has this firmware** (a new bootloader or CCFG, or
+recovery) needs a real chip erase, because sectors 0, 1 and 31 are now protected. Flash
+Programmer 2's *forced mass erase* is a chip erase. Whether UniFlash's "Erase entire flash"
+or a J-Link `erase` is a chip erase or a bank erase depends on the tool version (not
+verified). A tool that implements "erase all" as a bank erase leaves the old bootloader and
+CCFG in place, and programming or verifying address 0x0000 then fails: if that happens, use
+the forced mass erase. For bench and development units, build with
+`OPTS=-DBOOT_WRITE_PROTECT=0` until the bootloader is final, so that any erase method works.
+
+### Writing the factory HEX
+
+All of the tools below program `build/probe_cc1310/release/probe_factory.hex`. None of the
+procedures has been tried with this firmware yet.
+
+**TI XDS110 + UniFlash.**
+
+1. Choose device **CC1310F128** and connection **Texas Instruments XDS110 USB Debug Probe**.
+   The default connection is 2-pin cJTAG.
+2. Under *Settings & Utilities*, set the erase method to **Erase entire flash** before
+   loading the program.
+3. Load `probe_factory.hex` and click *Load Image*.
+
+**SmartRF Flash Programmer 2** (XDS110 or other XDS probes).
+
+1. Select the device and `probe_factory.hex`. Choose the erase option that erases the whole
+   flash, not just the pages in the image or the unprotected pages. Then run *Erase*,
+   *Program* and *Verify*.
+2. If the probe cannot connect because a CCFG disabled debug access, use the tool's *forced
+   mass erase* for CC13xx/CC26xx. Its menu location depends on the version.
+
+**SEGGER J-Link** (a model with cJTAG support for TI CC13xx):
+
+```
+JLinkExe -device CC1310F128 -if cJTAG -speed 1000 -autoconnect 1
+J-Link> erase
+J-Link> loadfile probe_factory.hex
+J-Link> r
+J-Link> g
+J-Link> exit
+```
+
+**OpenOCD** (cc26xx flash driver). The adapter must handle 2-pin cJTAG for this package;
+XDS110 is the expected choice. The target script is `target/ti_cc13x0.cfg` in OpenOCD 0.11
+and 0.12, or `target/ti/cc13x0.cfg` in newer trees. Erasing all sectors of the bank makes
+the cc26xx driver erase the whole bank, but as far as known it does this with the flash
+state machine's bank erase, which skips sectors protected by the CCFG. Use this recipe only
+on a chip without our CCFG protection: a new module (after its vendor CCFG allows it), or
+one built with `BOOT_WRITE_PROTECT=0`. Otherwise do the chip erase with UniFlash or Flash
+Programmer 2 first. Not verified with OpenOCD.
+
+```sh
+openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
+  -c "init; reset halt; flash erase_sector 0 0 last; program probe_factory.hex verify; reset run; shutdown"
+```
+
+### After programming
+
+- The bootloader starts slot A, the probe goes to ACTIVE and sends HELLO with the 3 s
+  first-link timeout. With no station in range, it falls back to SNIFF.
+- **Debug log.** Build with `OPTS="-DBOARD_DEBUG_UART=1"` and read J2 TXD (DIO3) at 115200
+  8N1 with a 3.3 V UART. With the LaunchPad wiring above, it is the XDS110's backchannel UART
+  (the "Application/User UART" serial port). Each core step prints one line of hex fields.
+  A line `boot <id>` appears after reset. Logging changes the timing; do not use it for
+  timing measurements.
+- The probe id is the low 32 bits of the factory IEEE MAC address. The station shows it
+  after the first link.
+- `HELLO.reset_reason` is `SysCtrlResetSourceGet()`, with these values:
+
+  | Value | Reset source |
+  |---|---|
+  | 0 | power-on |
+  | 1 | reset pin; also a watchdog reset (converted to a pin reset, VERIFY) |
+  | 2 | VDDS loss |
+  | 3 | VDD loss |
+  | 4 | VDDR loss (also a DC/DC enabled without its inductor) |
+  | 5 | clock loss |
+  | 6 | system reset (OTA reboot, fault handler, debugger) |
+  | 7 | warm reset |
+  | 8 | wake-up from shutdown |
+
+## Factory HEX
+
+`make factory` builds `probe_factory.hex` with
+`mkimage.py factory --boot bootloader.hex --image probe_a.img`. It checks the result with
+`mkimage.py verify`, passing the CCFG settings of the build options (`--sclk-lf`, `--dcdc`).
+The file contains:
+
+- the bootloader at 0x0000;
+- the CCFG at 0x1FFA8;
+- image A at 0x2000, with its state words preset: `seq` = 1 and `confirmed` = 0 (0 means
+  set). All other state words are erased, so the bootloader boots it as a normal confirmed
+  image.
+
+Slot B and the NV sector are left out (erased).
+
+`verify` also decodes the CCFG and rejects a factory file that:
+
+- would brick or lock the chip: image-valid not 0, debug access off, chip erase disabled;
+- enables the ROM bootloader or its backdoor;
+- has a SCLK_LF source other than XOSC_LF or RCOSC_LF, or (with `--sclk-lf` / `--dcdc`)
+  differs from the build options;
+- has data where it should not.
+
+To inspect any file:
+
+```sh
+python3 tools/mkimage.py info  ../../build/probe_cc1310/release/probe_factory.hex
+python3 tools/mkimage.py verify --sclk-lf RCOSC_LF --dcdc off ../../build/probe_cc1310/release/probe_factory.hex
+```
+
+## Making an update bundle
+
+1. Bump the number in `VERSION`. The probe accepts an offer only for a version that differs
+   from the one it runs, and the station offers only to probes whose version differs from
+   the bundle's.
+2. Run `make CC13X0_SDK=<sdk> bundle` with the CCFG options of the factory image (see "Build
+   options"). This builds both slot images from the same sources and writes
+   `probe_bundle.bin`, a 64-byte bundle header followed by image A and image B. It then runs
+   `mkimage.py verify` on it and checks the front end in the application.
+3. Upload `probe_bundle.bin` on the station's service page, then arm the update with
+   `probe update` (UART) or on the service page. The page runs after the station's power-up
+   until the probe is heard, and in service mode: hold the probe contact closed for 1 minute
+   ([docs/wifi-update.md](../../docs/wifi-update.md#cc1310-station-service-mode)). The station
+   sends the probe the image for its **inactive** slot.
+4. After the transfer, the probe reboots into the new image as a trial. The new image
+   confirms itself on the first station reply addressed to the probe (ACK, SLEEP or an OTA
+   frame). A WAKE does not count: the station sends WAKE blind, so an image whose
+   transmissions the station cannot hear must not confirm itself. If it is still
+   unconfirmed 120 s after boot, it resets; if it hangs, the watchdog resets it after 4 s.
+   After three failed trials, the bootloader marks it rejected and the previous image runs
+   again. See "OTA" in [docs/probe-link.md](../../docs/probe-link.md).
+
+The application may erase and program only the inactive slot. In its own header, it may
+write only the state words. The bootloader, CCFG and running image cannot be overwritten
+over the air. A bundle that changes the RF front end needs a link to arrive, so change the
+front end with the probe close to the station. If a trial image cannot be heard, the trial
+rolls it back.
+
+## Tests and checks
+
+- **Image tool tests.** `tests/verify_mkimage.py` builds `tests/probe_bundle_wasm.cpp` (the C
+  header validators and `pimg_select_boot` from `ProbeImageFormat.h`) to WebAssembly with
+  `zig`. It cross-checks `mkimage.py` against it: constants, CRCs, header fields, bundle
+  parsing and corruptions, the factory HEX and refusals, and 3000 random boot-selection
+  cases. It also covers the CCFG requirements of `verify` (`--sclk-lf`, `--dcdc`: on, off,
+  recharge only) and `dump` on synthetic read-outs (raw flash, HEX, RAM): a locked debug
+  port, chip erase disabled, the RF setup fields, and no false hits in random data. It needs
+  Python 3 with `wasmtime` and `zig`, as for `scripts/test.py`.
+- **Platform tests on a host model.** The same script compiles `app/main.c`,
+  `bootloader/boot.c`, `bootloader/ccfg.c`, `board/board.c`, the fault handler of
+  `linker/startup_gcc.c` and `common/probe_core.c` to WebAssembly against a model of the
+  CC13x0 SDK drivers ([check/host](check/host)) and runs them:
+  - board defaults: E70 pins, RCOSC_LF with calibration, DC/DC off, front end 0/1, and the
+    CCFG values `ccfg.c` sets for them (also for `BOARD_LF_RCOSC=0 BOARD_DCDC=1`);
+  - IO parking: by the bootloader (pad sleep and IO latch released before the SOS, as after a
+    wake-up from shutdown) and by the
+    application's `PIN_init` table, still parked after 10 minutes;
+  - an LF clock off by up to ±2000 ppm;
+  - watchdog start, feeding and reset timing (not counting in standby);
+  - the fault handler (reset, or with `BOARD_FAULT_HALT` a halt that keeps a running
+    watchdog fed);
+  - the bootloader's trial boot with the watchdog, and its shutdown sequence without an
+    image;
+  - contact edge times from the RTC capture register, the first and last edge of a bouncing
+    closure, a closed contact reported as an edge when the input is armed;
+  - the battery reading under TX load;
+  - the debug UART pin idling high.
+
+  These tests check the platform logic against the model, not the TI drivers or the chip.
+- **`make check`.** This is the SDK-less compile, link and image check. It also checks the
+  CCFG settings of the build options, an `LF_RCOSC=0 DCDC=1` CCFG variant, and the RF front
+  end found in the application binary. See [check/README.md](check/README.md) for what it
+  proves and what it does not.
+
+## History
+
+Radio board P1 used a Silicontra CC1310-TC-005 module (14 × 20 mm, with a 32.768 kHz crystal
+and a u.FL connector), with CONTACT on DIO8, the LED on DIO9 and the debug UART TX on DIO2.
+P2 replaced it with the smaller Ebyte E70-433MT14S (10 × 10 mm, no LF crystal). The pin map,
+the default LF clock (RCOSC_LF instead of the crystal), the DC/DC option and the front-end
+options changed with it. The link protocol and the image format did not change, so a
+station talks to and updates probes of both boards. The image header has no board field,
+however: a P1 image runs on a P2 board (and the reverse) with the wrong pins and LF clock
+set-up, and it may still link and confirm itself. Never program or send an image built for
+one board to the other.

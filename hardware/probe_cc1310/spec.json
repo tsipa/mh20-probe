@@ -1,0 +1,1131 @@
+{
+ "name": "probe",
+ "title": "MH probe radio board (E70-433MT14S)",
+ "revision": "P2",
+ "comments": [
+  "Coordinates in this spec: mm, origin at the U1 (E70) centre, x right, y down, seen from the front (module side)",
+  "Front: U1 and J1 (soldered by the user), J3, J4, Q1, C1-C3, R1, R2, D1, D2 (JLCPCB), JP1. Back: J2 pads only",
+  "2-layer FR4 1.6 mm, 1 oz. CR2477 cell in its own holder in the probe body, plugged into J4. No mounting holes"
+ ],
+ "page_offset": [
+  110,
+  90
+ ],
+ "seed": 2477,
+ "netlist": "netlist.json",
+ "outline": {
+  "rect": [
+   -13.5,
+   -6.8,
+   6.8,
+   15.0
+  ],
+  "radius": 0.3,
+  "limits": {
+   "left": "J3 (JST GH 4-pin) body depth: its fixing tabs end 0.3 mm from the edge, J3 sits beside J1",
+   "right": "J4 (JST GH 2-pin) fixing tabs 0.3 mm from the edge; the TXD lane past U1 pads 13-15",
+   "top": "the DIO1 lane past U1 pad 20, the C3 and R2 pads (0.3 mm from the edge) and the J2 labels between the pads and the edge",
+   "bottom": "J1 (MCX) legs 0.3 mm from the edge; J1 just clears the U1 iron access strip above it",
+   "width": "J3 + J1 + J4 courtyards side by side (6.4 + 7.9 + 6.4 mm) along the bottom edge",
+   "height": "U1 with its pad rows and iron access strips (14 mm) above J1 (7.9 mm)"
+  }
+ },
+ "rules": {
+  "clearance": 0.2,
+  "edge_clearance": 0.3,
+  "hole_to_hole": 0.5,
+  "annular_ring": 0.15,
+  "track_width": {
+   "Default": 0.25,
+   "Power": 0.4,
+   "RF": 1.1
+  },
+  "class_clearance": {
+   "Default": 0.2,
+   "Power": 0.2,
+   "RF": 0.25
+  },
+  "via": {
+   "size": 0.6,
+   "drill": 0.3
+  },
+  "silk": {
+   "min_height": 1.0,
+   "min_thickness": 0.18,
+   "text_height": 1.0,
+   "text_thickness": 0.18,
+   "edge_mm": 0.15,
+   "pad_mm": 0.15
+  },
+  "zone": {
+   "clearance": 0.25,
+   "min_width": 0.2,
+   "thermal_gap": 0.3,
+   "thermal_spoke": 0.4
+  }
+ },
+ "jlc_rotation": [
+  {
+   "match": "^SOT-23",
+   "offset": 180,
+   "why": "JLCPCB/EasyEDA SOT-23 zero orientation has pin 1 at the bottom (KiCad: pin 1 top left, pin 3 right); the usual +180 correction for KiCad SOT-23"
+  },
+  {
+   "match": "^(R|C)_0603",
+   "offset": 0,
+   "why": "two-terminal chip: KiCad and JLCPCB both have pad 1 on the left at 0 degrees"
+  },
+  {
+   "match": "^C_1206",
+   "offset": 0,
+   "why": "two-terminal chip, as 0603 (C1 is not polarised)"
+  },
+  {
+   "match": "^D_SOD-882",
+   "offset": 0,
+   "why": "DFN1006-2L: pad 1 (cathode) left at 0 degrees in both; H5VL10B is bidirectional, so a 180 degree error is harmless"
+  },
+  {
+   "match": "^JST_GH_SM0[24]B",
+   "offset": 180,
+   "why": "JLCPCB/EasyEDA JST GH right-angle footprints have the pins at the bottom and the mating face at the top (KiCad: pins at the top, face at the bottom); NOT verified for this part: check pins and fixing tabs in the JLCPCB placement preview"
+  }
+ ],
+ "parts": [
+  {
+   "ref": "U1",
+   "at": [
+    0,
+    0
+   ],
+   "rot": 0,
+   "ref_text": {
+    "at": [
+     0,
+     0
+    ],
+    "layer": "F.Fab"
+   }
+  },
+  {
+   "ref": "J1",
+   "at": [
+    -3.35,
+    11.0
+   ],
+   "rot": 0,
+   "ref_text": {
+    "at": [
+     -3.35,
+     11.0
+    ],
+    "layer": "F.Fab"
+   }
+  },
+  {
+   "ref": "J2",
+   "at": [
+    0,
+    -3.23
+   ],
+   "rot": 180,
+   "side": "back",
+   "ref_text": {
+    "at": [
+     0,
+     -3.23
+    ],
+    "layer": "B.Fab"
+   }
+  },
+  {
+   "ref": "J3",
+   "at": [
+    -10.5,
+    10.45
+   ],
+   "rot": 270,
+   "ref_text": {
+    "at": [
+     -10.5,
+     10.45
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "JST_GH_SM04B_box",
+    "rect": [
+     -4.125,
+     -1.6,
+     4.125,
+     2.45
+    ],
+    "height": 4.25,
+    "face": "+y"
+   }
+  },
+  {
+   "ref": "J4",
+   "at": [
+    3.8,
+    11.7
+   ],
+   "rot": 90,
+   "ref_text": {
+    "at": [
+     3.8,
+     11.7
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "JST_GH_SM02B_box",
+    "rect": [
+     -2.875,
+     -1.6,
+     2.875,
+     2.45
+    ],
+    "height": 4.25,
+    "face": "+y"
+   }
+  },
+  {
+   "ref": "Q1",
+   "at": [
+    -10.6,
+    2.3
+   ],
+   "rot": 0,
+   "ref_text": {
+    "at": [
+     -10.6,
+     2.3
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "SOT-23_box",
+    "rect": [
+     -0.65,
+     -1.45,
+     0.65,
+     1.45
+    ],
+    "height": 1.0
+   }
+  },
+  {
+   "ref": "JP1",
+   "at": [
+    -11.75,
+    -0.7
+   ],
+   "rot": 0,
+   "ref_text": {
+    "at": [
+     -11.75,
+     -0.7
+    ],
+    "layer": "F.Fab"
+   }
+  },
+  {
+   "ref": "C1",
+   "at": [
+    -12.3,
+    -4.3
+   ],
+   "rot": 90,
+   "ref_text": {
+    "at": [
+     -12.3,
+     -4.3
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "C_1206_box",
+    "rect": [
+     -1.6,
+     -0.8,
+     1.6,
+     0.8
+    ],
+    "height": 1.6
+   }
+  },
+  {
+   "ref": "C2",
+   "at": [
+    -8.6,
+    -2.54
+   ],
+   "rot": 180,
+   "ref_text": {
+    "at": [
+     -8.6,
+     -2.54
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "C_0603_box",
+    "rect": [
+     -0.8,
+     -0.4,
+     0.8,
+     0.4
+    ],
+    "height": 0.8
+   }
+  },
+  {
+   "ref": "C3",
+   "at": [
+    -6.0,
+    -5.25
+   ],
+   "rot": 270,
+   "ref_text": {
+    "at": [
+     -6.0,
+     -5.25
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "C_0603_box",
+    "rect": [
+     -0.8,
+     -0.4,
+     0.8,
+     0.4
+    ],
+    "height": 0.8
+   }
+  },
+  {
+   "ref": "R1",
+   "at": [
+    -8.5,
+    -4.4
+   ],
+   "rot": 0,
+   "ref_text": {
+    "at": [
+     -8.5,
+     -4.4
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "R_0603_box",
+    "rect": [
+     -0.8,
+     -0.4,
+     0.8,
+     0.4
+    ],
+    "height": 0.45
+   }
+  },
+  {
+   "ref": "R2",
+   "at": [
+    -9.3,
+    -6.0
+   ],
+   "rot": 180,
+   "ref_text": {
+    "at": [
+     -9.3,
+     -6.0
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "R_0603_box",
+    "rect": [
+     -0.8,
+     -0.4,
+     0.8,
+     0.4
+    ],
+    "height": 0.45
+   }
+  },
+  {
+   "ref": "D1",
+   "at": [
+    -6.5,
+    4.6
+   ],
+   "rot": 90,
+   "ref_text": {
+    "at": [
+     -6.5,
+     4.6
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "D_SOD-882_box",
+    "rect": [
+     -0.5,
+     -0.3,
+     0.5,
+     0.3
+    ],
+    "height": 0.5
+   }
+  },
+  {
+   "ref": "D2",
+   "at": [
+    -8.65,
+    4.85
+   ],
+   "rot": 90,
+   "ref_text": {
+    "at": [
+     -8.65,
+     4.85
+    ],
+    "layer": "F.Fab"
+   },
+   "box_model": {
+    "name": "D_SOD-882_box",
+    "rect": [
+     -0.5,
+     -0.3,
+     0.5,
+     0.3
+    ],
+    "height": 0.5
+   }
+  }
+ ],
+ "routes": [
+  {
+   "net": "/RF",
+   "layer": "F.Cu",
+   "points": [
+    "U1.6",
+    [
+     -3.35,
+     5.91
+    ],
+    [
+     -3.35,
+     7.35
+    ]
+   ]
+  },
+  {
+   "net": "/RF",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -3.35,
+     7.35
+    ],
+    "J1.1"
+   ]
+  },
+  {
+   "net": "/DIO0",
+   "layer": "F.Cu",
+   "points": [
+    "U1.20",
+    [
+     -2.54,
+     -5.4
+    ],
+    [
+     -5.375,
+     -5.4
+    ],
+    "C3.1"
+   ]
+  },
+  {
+   "net": "/DIO0",
+   "layer": "F.Cu",
+   "points": [
+    "C3.1",
+    "R1.2"
+   ]
+  },
+  {
+   "net": "/DIO1",
+   "layer": "F.Cu",
+   "points": [
+    "U1.19",
+    [
+     -1.27,
+     -6.35
+    ],
+    [
+     -4.0,
+     -6.35
+    ],
+    [
+     -4.3,
+     -6.05
+    ]
+   ]
+  },
+  {
+   "net": "/DIO1",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -4.3,
+     -6.05
+    ],
+    [
+     -7.5,
+     -6.05
+    ]
+   ]
+  },
+  {
+   "net": "/DIO1",
+   "layer": "F.Cu",
+   "points": [
+    [
+     -7.5,
+     -6.05
+    ],
+    "R2.1"
+   ]
+  },
+  {
+   "net": "/LED",
+   "layer": "F.Cu",
+   "points": [
+    "R2.2",
+    [
+     -10.3,
+     -5.0
+    ]
+   ]
+  },
+  {
+   "net": "/LED",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -10.3,
+     -5.0
+    ],
+    [
+     -11.6,
+     -5.0
+    ],
+    [
+     -11.6,
+     5.2
+    ],
+    [
+     -9.9,
+     5.2
+    ]
+   ]
+  },
+  {
+   "net": "/LED",
+   "layer": "F.Cu",
+   "points": [
+    [
+     -9.9,
+     5.2
+    ],
+    "D2.1",
+    "J3.1"
+   ]
+  },
+  {
+   "net": "/CONTACT",
+   "layer": "F.Cu",
+   "points": [
+    "R1.1",
+    [
+     -9.825,
+     -3.9
+    ],
+    [
+     -10.5,
+     -3.9
+    ],
+    [
+     -10.9,
+     -4.3
+    ]
+   ]
+  },
+  {
+   "net": "/CONTACT",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -10.9,
+     -4.3
+    ],
+    [
+     -10.9,
+     4.3
+    ],
+    [
+     -8.4,
+     4.3
+    ],
+    [
+     -7.45,
+     5.25
+    ]
+   ]
+  },
+  {
+   "net": "/CONTACT",
+   "layer": "F.Cu",
+   "points": [
+    "D1.1",
+    [
+     -6.5,
+     5.25
+    ],
+    [
+     -7.45,
+     5.25
+    ],
+    [
+     -7.45,
+     12.325
+    ],
+    "J3.4"
+   ]
+  },
+  {
+   "net": "/VDD",
+   "layer": "F.Cu",
+   "points": [
+    "U1.1",
+    "C2.1"
+   ]
+  },
+  {
+   "net": "/VDD",
+   "layer": "F.Cu",
+   "points": [
+    "C2.1",
+    [
+     -7.825,
+     -1.6
+    ],
+    [
+     -10.95,
+     -1.6
+    ],
+    "JP1.2"
+   ]
+  },
+  {
+   "net": "/VDD",
+   "layer": "F.Cu",
+   "points": [
+    "C1.1",
+    [
+     -10.95,
+     -2.825
+    ],
+    [
+     -10.95,
+     -1.6
+    ]
+   ]
+  },
+  {
+   "net": "/VDD",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -7.825,
+     -1.6
+    ],
+    [
+     -4.9,
+     -4.5
+    ],
+    "J2.1"
+   ]
+  },
+  {
+   "net": "/RST",
+   "layer": "F.Cu",
+   "points": [
+    "U1.3",
+    [
+     -7.45,
+     0
+    ]
+   ]
+  },
+  {
+   "net": "/RST",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -7.45,
+     0
+    ],
+    [
+     -4.5,
+     0
+    ],
+    "J2.2"
+   ]
+  },
+  {
+   "net": "/TCK",
+   "layer": "F.Cu",
+   "points": [
+    "U1.4",
+    [
+     -7.45,
+     1.27
+    ]
+   ]
+  },
+  {
+   "net": "/TCK",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -7.45,
+     1.27
+    ],
+    [
+     0,
+     1.27
+    ],
+    "J2.3"
+   ]
+  },
+  {
+   "net": "/TMS",
+   "layer": "F.Cu",
+   "points": [
+    "U1.5",
+    [
+     -7.45,
+     2.54
+    ]
+   ]
+  },
+  {
+   "net": "/TMS",
+   "layer": "B.Cu",
+   "points": [
+    [
+     -7.45,
+     2.54
+    ],
+    [
+     2.54,
+     2.54
+    ],
+    "J2.4"
+   ]
+  },
+  {
+   "net": "/TXD",
+   "layer": "F.Cu",
+   "points": [
+    "U1.12",
+    [
+     6.35,
+     1.27
+    ],
+    [
+     6.35,
+     -5.55
+    ],
+    [
+     6.0,
+     -5.9
+    ]
+   ]
+  },
+  {
+   "net": "/TXD",
+   "layer": "B.Cu",
+   "points": [
+    [
+     6.0,
+     -5.9
+    ],
+    [
+     4.6,
+     -4.5
+    ],
+    "J2.5"
+   ]
+  },
+  {
+   "net": "/BAT+",
+   "layer": "F.Cu",
+   "points": [
+    "J4.1",
+    [
+     3.35,
+     12.325
+    ]
+   ]
+  },
+  {
+   "net": "/BAT+",
+   "layer": "B.Cu",
+   "points": [
+    [
+     3.35,
+     12.325
+    ],
+    [
+     3.35,
+     3.4
+    ],
+    [
+     -8.5,
+     3.4
+    ]
+   ]
+  },
+  {
+   "net": "/BAT+",
+   "layer": "F.Cu",
+   "points": [
+    [
+     -8.5,
+     3.4
+    ],
+    [
+     -8.5,
+     2.3
+    ],
+    "Q1.3"
+   ]
+  },
+  {
+   "net": "/VBAT",
+   "layer": "F.Cu",
+   "points": [
+    "Q1.2",
+    [
+     -12.75,
+     3.25
+    ],
+    [
+     -12.75,
+     -0.7
+    ],
+    "JP1.1"
+   ]
+  }
+ ],
+ "vias": [
+  {
+   "net": "/DIO1",
+   "at": [
+    -4.3,
+    -6.05
+   ]
+  },
+  {
+   "net": "/DIO1",
+   "at": [
+    -7.5,
+    -6.05
+   ]
+  },
+  {
+   "net": "/LED",
+   "at": [
+    -10.3,
+    -5.0
+   ]
+  },
+  {
+   "net": "/LED",
+   "at": [
+    -9.9,
+    5.2
+   ]
+  },
+  {
+   "net": "/CONTACT",
+   "at": [
+    -10.9,
+    -4.3
+   ]
+  },
+  {
+   "net": "/CONTACT",
+   "at": [
+    -7.45,
+    5.25
+   ]
+  },
+  {
+   "net": "/VDD",
+   "at": [
+    -7.825,
+    -1.6
+   ]
+  },
+  {
+   "net": "/RST",
+   "at": [
+    -7.45,
+    0
+   ]
+  },
+  {
+   "net": "/TCK",
+   "at": [
+    -7.45,
+    1.27
+   ]
+  },
+  {
+   "net": "/TMS",
+   "at": [
+    -7.45,
+    2.54
+   ]
+  },
+  {
+   "net": "/TXD",
+   "at": [
+    6.0,
+    -5.9
+   ]
+  },
+  {
+   "net": "/BAT+",
+   "at": [
+    3.35,
+    12.325
+   ]
+  },
+  {
+   "net": "/BAT+",
+   "at": [
+    -8.5,
+    3.4
+   ]
+  },
+  {
+   "net": "/RF",
+   "at": [
+    -3.35,
+    7.35
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -12.3,
+    -4.3
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -4.6,
+    7.55
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -4.65,
+    6.4
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -2.05,
+    7.5
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -4.65,
+    9.81
+   ]
+  },
+  {
+   "net": "/GND",
+   "at": [
+    -2.05,
+    9.81
+   ]
+  }
+ ],
+ "silk": [
+  {
+   "text": "+",
+   "at": [
+    1.15,
+    13.9
+   ]
+  },
+  {
+   "text": "-",
+   "at": [
+    1.15,
+    9.5
+   ]
+  },
+  {
+   "text": "BAT",
+   "at": [
+    5.0,
+    6.75
+   ]
+  },
+  {
+   "text": "1",
+   "at": [
+    -7.95,
+    6.6
+   ]
+  },
+  {
+   "text": "PROBE",
+   "at": [
+    -10.6,
+    10.45
+   ],
+   "rot": 90,
+   "layer": "B.SilkS"
+  },
+  {
+   "text": "BAT",
+   "at": [
+    4.6,
+    11.7
+   ],
+   "rot": 90,
+   "layer": "B.SilkS"
+  },
+  {
+   "text": "MH PROBE P2",
+   "at": [
+    -1.0,
+    4.6
+   ],
+   "layer": "B.SilkS"
+  }
+ ],
+ "zones": [
+  {
+   "net": "/GND",
+   "layer": "F.Cu",
+   "name": "GND front"
+  },
+  {
+   "net": "/GND",
+   "layer": "B.Cu",
+   "name": "GND back"
+  }
+ ],
+ "allow_pth_under": {},
+ "stitching": {
+  "grid": 1.27,
+  "margin": 0.15,
+  "exclude": [
+   {
+    "rect": [
+     -5.6,
+     -5.6,
+     5.6,
+     5.6
+    ],
+    "why": "under the U1 module (no vias under its bottom)"
+   },
+   {
+    "rect": [
+     -7.35,
+     -3.5,
+     7.35,
+     3.5
+    ],
+    "why": "U1 left and right pad rows and their iron access strips (+ via radius)"
+   },
+   {
+    "rect": [
+     -3.5,
+     -7.35,
+     3.5,
+     7.35
+    ],
+    "why": "U1 top and bottom pad rows and their iron access strips (+ via radius)"
+   }
+  ],
+  "rf_fence": {
+   "pitch": 0.9,
+   "offset_extra": 0.2
+  }
+ },
+ "checks": {
+  "tall_parts": {
+   "refs": [
+    "C1",
+    "J3",
+    "J4"
+   ],
+   "min_mm": 2.0,
+   "why": "tall JLCPCB parts (C1 1.6 mm, J3/J4 4.25 mm) at least 2 mm from every U1 pad, so the iron reaches the castellations"
+  },
+  "iron_access": {
+   "pad_mm": 1.0,
+   "courtyard_mm": 0.75,
+   "why": "every JLCPCB part: pads >= 1.0 mm and courtyard >= 0.75 mm from the exposed part (outside the 10 x 10 mm module body) of every U1 pad, so the iron reaches every castellation without touching or reflowing a neighbour; the U1 courtyard (a cross) does not cover the module corners, this check does"
+  },
+  "edge_faces": {
+   "J3": "left",
+   "J4": "right"
+  },
+  "clamp": {
+   "edge": "top",
+   "depth": 8.0,
+   "why": "2 x 3 pogo clamp over the top edge (J2): no through-hole leg tails within 8 mm of that edge"
+  },
+  "rf": {
+   "fence_vias_min": 5,
+   "fence_vias_per_layer_min": 2,
+   "fence_radius_mm": 1.6,
+   "max_length_mm": 8.0,
+   "max_vias": 1,
+   "body_keepout": [
+    {
+     "ref": "J1",
+     "half": [
+      3.0,
+      3.0
+     ],
+     "layers": [
+      "F.Cu"
+     ],
+     "why": "J1's grounded 6 x 6 mm metal base sits on the front solder mask: RF copper on F.Cu under it (other than the centre-pin pad) is a shunt capacitance of about 1-3.5 pF"
+    }
+   ],
+   "why": "RF line U1 pad 6 -> F.Cu -> via just above J1 -> B.Cu under J1 -> J1 centre pin, 6.24 mm (0.015 wavelength at 434 MHz in the board; max_length_mm keeps it electrically short). Fence: vias are not allowed in the U1 iron access strip at pads 6/7 and must keep the hole-to-hole and RF clearances to the J1 legs and centre pin; the two ground vias at the layer-change via carry the return current between the planes"
+  }
+ }
+}

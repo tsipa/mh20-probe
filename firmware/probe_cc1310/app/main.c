@@ -1,0 +1,632 @@
+// CC1310 probe application: the platform layer that runs the portable probe logic
+// (common/probe_core.h) on the hardware. TI CC13x0 SDK, NoRTOS, GCC.
+//
+// Loop: probe_step() returns an action (SLEEP, TX, RX); execute() runs it to completion and
+// produces the next event. Everything runs in main(); interrupt callbacks only set flags and
+// timestamps:
+//   - contact edge (PIN driver callback): edge_pending, edge_first_us, edge_last_us;
+//   - radio (RF driver callback): rf_done, rf_tx_done, rf_tx_end_us, tx_vdds_min;
+//   - timer (ClockP callback): clk_fired.
+// The watchdog (board/wdt_ops.h) is fed once per loop step and around flash erases, so a
+// hang anywhere in a step (a driver spinning, a wait that never ends) resets the chip; an
+// unconfirmed image then uses up one bootloader trial.
+// The wait loops check their flags with interrupts masked and call the power policy, which
+// executes WFI (or enters standby) with the mask still set, so a flag set just before the
+// sleep cannot be missed: the pending interrupt ends the WFI immediately.
+//
+// Time is a free-running 32-bit microsecond count derived from the AON RTC (resolution
+// 30.5 us), wrapping every 71.6 minutes; all comparisons use signed differences. The RTC runs
+// from SCLK_LF: on the E70 board the RC oscillator RCOSC_LF, whose rate the power driver
+// corrects at every radio start-up (board.c). Radio windows and air times are timed by the
+// radio timer (24 MHz crystal), not by the RTC. Error budget: README.md, "LF clock".
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <NoRTOS.h>
+#include <ti/devices/DeviceFamily.h>
+#include DeviceFamily_constructPath(inc/hw_types.h)
+#include DeviceFamily_constructPath(inc/hw_memmap.h)
+#include DeviceFamily_constructPath(inc/hw_aon_rtc.h)
+#include DeviceFamily_constructPath(inc/hw_fcfg1.h)
+#include DeviceFamily_constructPath(driverlib/aon_batmon.h)
+#include DeviceFamily_constructPath(driverlib/aon_event.h)
+#include DeviceFamily_constructPath(driverlib/aon_rtc.h)
+#include DeviceFamily_constructPath(driverlib/cpu.h)
+#include DeviceFamily_constructPath(driverlib/rf_data_entry.h)
+#include DeviceFamily_constructPath(driverlib/rf_mailbox.h)
+#include DeviceFamily_constructPath(driverlib/sys_ctrl.h)
+#if BOARD_DEBUG_UART
+#include DeviceFamily_constructPath(driverlib/ioc.h)
+#include DeviceFamily_constructPath(driverlib/uart.h)
+#endif
+#include <ti/drivers/dpl/ClockP.h>
+#include <ti/drivers/dpl/HwiP.h>
+#include <ti/drivers/PIN.h>
+#include <ti/drivers/pin/PINCC26XX.h>
+#include <ti/drivers/Power.h>
+#include <ti/drivers/power/PowerCC26XX.h>
+#include <ti/drivers/rf/RF.h>
+
+#include "board.h"
+#include "flash_ops.h"
+#include "probe_core.h"
+#include "smartrf_settings.h"
+#include "wdt_ops.h"
+
+/* PIN_init table: every DIO of the package, unused ones parked (board/board.c). */
+extern const PIN_Config *board_pin_init_table(void);
+/* Slot base of this link (linker/app_slot_a.ld or app_slot_b.ld). */
+extern const uint8_t __slot_base[];
+
+/* Radio guard: an RF operation that has not finished this long after its expected end is
+   flushed (driver or radio fault), so the loop can never hang in a wait. */
+#define RF_GUARD_US        20000u
+/* Worst-case radio power-up + XOSC_HF start + CMD_FS before a command starts. */
+#define RF_STARTUP_US      2000u
+/* An invalid frame (bad CRC, not for us) ends the radio's RX command early. The window is
+   re-opened for the rest of its time if at least this much is left. */
+#define RX_REOPEN_MIN_US   400u
+#define RX_REOPEN_MAX      4u
+/* RAT ticks per microsecond (radio timer runs at 4 MHz). */
+#define RAT_PER_US         4u
+
+/* Command status codes (rf_mailbox.h / rf_prop_mailbox.h): 0x08xx and 0x38xx are errors. */
+static inline bool rf_status_error(uint16_t st) {
+  return (st & 0xFF00u) == 0x0800u || (st & 0xFF00u) == 0x3800u;
+}
+
+/* ---- Time ---------------------------------------------------------------------------------- */
+
+/* AON RTC: SEC in the upper 32 bits, SUBSEC (binary fraction) in the lower 32 bits. The
+   result is floor(t * 1e6) mod 2^32: SEC * 1e6 wraps modulo 2^32 consistently. */
+static inline uint32_t rtc_to_us(uint64_t v) {
+  return (uint32_t)(v >> 32) * 1000000u + (uint32_t)(((uint64_t)(uint32_t)v * 1000000u) >> 32);
+}
+static uint32_t now_us(void) { return rtc_to_us(AONRTCCurrent64BitValueGet()); }
+
+/* ---- Contact input ----------------------------------------------------------------------- */
+static PIN_State pin_state;
+static PIN_Handle pins;
+static bool contact_armed;
+/* Edges since the last event (make_event): the first edge time is kept for the closure time
+   of a new closure (probe_event_t.edge_first_us), the latest for the release debounce
+   (edge_us). A bouncing closure thus keeps the time of its first edge. */
+static volatile bool edge_pending;
+static volatile uint32_t edge_first_us, edge_last_us;
+
+static const PIN_Config pin_list[] = {
+  PIN_ID(BOARD_LED_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_LOW | PIN_PUSHPULL | PIN_DRVSTR_MIN,
+  PIN_ID(BOARD_CONTACT_DIO) | PIN_INPUT_EN | PIN_PULLDOWN | PIN_HYSTERESIS | PIN_IRQ_DIS,
+#if BOARD_DEBUG_UART
+  /* Debug TX idles as a GPIO driven high; muxed to UART0 only while a line is sent. */
+  PIN_ID(BOARD_UART_TX_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_HIGH | PIN_PUSHPULL,
+#endif
+  PIN_TERMINATE
+};
+
+/* Edge time. With BOARD_EDGE_RTC_CAPTURE, AON RTC channel 1 (capture mode) latched the RTC
+   in its CH1CAPT register (SEC[15:0].SUBSEC[31:16], 16.16 seconds) on the IO edge event, in
+   hardware, also while the MCU was in standby, and set its event flag. The capture is used
+   only if the flag is set (it belongs to an edge since the last clear) and it is less than
+   1 s old; otherwise the callback time is used. The capture fires on the rising edge of
+   AON_EVENT_IO, which stays high until the PIN driver clears the edge flag, so bounces
+   within one interrupt keep the time of the first edge. The capture register is read
+   before the RTC, so a capture of a newer edge in between cannot give a negative age.
+   (The compare register CH1CMP, which AONRTCCompareValueGet() reads, is not written by a
+   capture.) VERIFY (CC13x0 SDK): AON_RTC_O_CH1CAPT and AONRTCEventGet() as in the CC13x2
+   driverlib; the CC13x0 TRM documents the same CH1CAPT register. */
+static uint32_t edge_timestamp(void) {
+#if BOARD_EDGE_RTC_CAPTURE
+  const bool captured = AONRTCEventGet(AON_RTC_CH1);
+  const uint32_t capt = HWREG(AON_RTC_BASE + AON_RTC_O_CH1CAPT);
+  if (captured) AONRTCEventClear(AON_RTC_CH1);
+  const uint64_t v = AONRTCCurrent64BitValueGet();
+  const uint32_t now = rtc_to_us(v);
+  const uint32_t age = (uint32_t)(v >> 16) - capt;  /* 1/65536 s, modulo 2^32 */
+  if (captured && age < 0x10000u) return now - (uint32_t)(((uint64_t)age * 1000000u) >> 16);
+  return now;
+#else
+  return now_us();
+#endif
+}
+
+static void contact_cb(PIN_Handle h, PIN_Id id) {
+  (void)h; (void)id;
+  const uint32_t t = edge_timestamp();
+  if (!edge_pending) edge_first_us = t;
+  edge_last_us = t;
+  edge_pending = true;
+}
+
+/* Arms (pull-up + both-edge interrupt) or disarms (pull-down, no interrupt) the input. When
+   arming, the pull-up first charges the filter capacitor; the edge this causes (and its RTC
+   capture) is cleared before the interrupt is enabled. A contact that already reads closed
+   then counts as an edge at the arm time (probe_core.h, edge_seen): it may have closed while
+   the input was disarmed (sniff), and a closed contact gives no edge once armed. The level
+   is sampled after the interrupt is enabled, so an edge in between is never lost. */
+static void contact_arm(bool on) {
+  if (on == contact_armed) return;
+  const PIN_Id id = PIN_ID(BOARD_CONTACT_DIO);
+  if (on) {
+    PIN_setConfig(pins, PIN_BM_PULLING | PIN_BM_IRQ, id | PIN_PULLUP | PIN_IRQ_DIS);
+    CPUdelay(BOARD_DELAY_US(BOARD_CONTACT_SETTLE_US));
+    PIN_clrPendInterrupt(pins, id);
+#if BOARD_EDGE_RTC_CAPTURE
+    AONRTCEventClear(AON_RTC_CH1);
+#endif
+  } else {
+    PIN_setInterrupt(pins, id | PIN_IRQ_DIS);
+    PIN_setConfig(pins, PIN_BM_PULLING, id | PIN_PULLDOWN);
+  }
+  uintptr_t key = HwiP_disable();
+  edge_pending = false;
+  HwiP_restore(key);
+  contact_armed = on;
+  if (!on) return;
+  PIN_setInterrupt(pins, id | PIN_IRQ_BOTHEDGES);
+  key = HwiP_disable();
+  if (!edge_pending && PIN_getInputValue(id) == 0) {
+    edge_first_us = edge_last_us = now_us();
+    edge_pending = true;
+  }
+  HwiP_restore(key);
+}
+
+/* Disarmed, the pin reads low through the pull-down: that is not a closed contact. */
+static bool contact_closed(void) {
+  return contact_armed && PIN_getInputValue(PIN_ID(BOARD_CONTACT_DIO)) == 0;
+}
+
+static bool contact_abort_pending(bool abortable) { return abortable && edge_pending; }
+
+/* ---- Timer ------------------------------------------------------------------------------- */
+static ClockP_Struct clk_struct;
+static ClockP_Handle clk;
+static volatile bool clk_fired;
+
+static void clk_fxn(uintptr_t arg) { (void)arg; clk_fired = true; }
+
+static void timer_start(uint32_t us) {
+  uint32_t ticks = us / ClockP_getSystemTickPeriod();
+  if (ticks == 0) ticks = 1;
+  ClockP_stop(clk);
+  clk_fired = false;
+  ClockP_setTimeout(clk, ticks);
+  ClockP_start(clk);
+}
+
+/* Waits with the power policy (WFI or standby) while cond is true. See the file comment. */
+#define IDLE_WHILE(cond)                                                             \
+  for (;;) {                                                                         \
+    const uintptr_t key_ = HwiP_disable();                                           \
+    if (!(cond)) { HwiP_restore(key_); break; }                                      \
+    Power_idleFunc();                                                                \
+    HwiP_restore(key_);                                                              \
+  }
+
+/* ---- Debug UART ---------------------------------------------------------------------------- */
+#if BOARD_DEBUG_UART
+/* Polled TX with driverlib. The UART is powered (SERIAL domain + clock through the power
+   driver) only while a line is sent, and the line is drained before returning, so standby
+   never cuts a transmission. Between lines the TX pin is a GPIO driven high (the UART idle
+   level): left muxed to the powered-down UART, it would fall low and the receiver would see
+   a break (TI's UARTCC26XX driver parks TX as a high GPIO for the same reason). It is muxed
+   to the UART only after the UART is enabled and back to the GPIO before the UART is
+   disabled. VERIFY (CC13x0 SDK): PINCC26XX_setMux() and PINCC26XX_MUX_GPIO in
+   ti/drivers/pin/PINCC26XX.h. */
+static void log_begin(void) {
+  Power_setDependency(PowerCC26XX_PERIPH_UART0);
+  UARTConfigSetExpClk(UART0_BASE, BOARD_CPU_HZ, BOARD_DEBUG_UART_BAUD,
+                      UART_CONFIG_WLEN_8 | UART_CONFIG_STOP_ONE | UART_CONFIG_PAR_NONE);
+  UARTEnable(UART0_BASE);
+  PINCC26XX_setMux(pins, PIN_ID(BOARD_UART_TX_DIO), IOC_PORT_MCU_UART0_TX);
+}
+static void log_end(void) {
+  while (UARTBusy(UART0_BASE)) {}
+  PINCC26XX_setMux(pins, PIN_ID(BOARD_UART_TX_DIO), PINCC26XX_MUX_GPIO);
+  UARTDisable(UART0_BASE);
+  Power_releaseDependency(PowerCC26XX_PERIPH_UART0);
+}
+static void log_str(const char *s) { while (*s) UARTCharPut(UART0_BASE, (uint8_t)*s++); }
+static void log_hex(uint32_t v, unsigned digits) {
+  while (digits--) UARTCharPut(UART0_BASE, (uint8_t)"0123456789abcdef"[(v >> (4u * digits)) & 15u]);
+}
+static void log_kv(const char *k, uint32_t v, unsigned digits) { log_str(k); log_hex(v, digits); }
+
+/* One line per step: time, event (kind, contact, edge, rx length), action (kind, length,
+   window or wake time, flags), core mode. */
+static void log_step(const probe_event_t *ev, const probe_action_t *a, const probe_core_t *c) {
+  log_begin();
+  log_kv("t", ev->now_us, 8); log_kv(" e", (uint32_t)ev->kind, 1);
+  log_kv(" c", ev->contact_closed, 1); log_kv(" g", ev->edge_seen, 1);
+  if (ev->kind == PROBE_EV_RX_FRAME) { log_kv(" r", ev->rx_len, 2); log_kv(" s", (uint8_t)ev->rssi, 2); }
+  log_kv(" | a", (uint32_t)a->kind, 1);
+  if (a->kind == PROBE_ACT_SLEEP) log_kv(" w", a->wake_at_us, 8);
+  else { log_kv(" l", a->tx_len, 2); log_kv(" x", a->rx_window_us, 5); }
+  log_kv(" f", (uint32_t)a->contact_irq | (uint32_t)a->abort_on_contact << 1 | (uint32_t)a->led_on << 2, 1);
+  log_kv(" m", (uint32_t)probe_mode(c), 1);
+  log_str("\r\n");
+  log_end();
+}
+static void log_msg(const char *s, uint32_t v) {
+  log_begin(); log_str(s); log_kv(" ", v, 8); log_str("\r\n"); log_end();
+}
+#define LOG_STEP(ev, a, c) log_step(ev, a, c)
+#define LOG_MSG(s, v) log_msg(s, v)
+#else
+#define LOG_STEP(ev, a, c) ((void)0)
+#define LOG_MSG(s, v) ((void)0)
+#endif
+
+/* ---- Radio ------------------------------------------------------------------------------- */
+static RF_Object rf_obj;
+static RF_Handle rf;
+static bool rf_need_fs = true;   /* radio powered down (or failed) since the last CMD_FS */
+static volatile bool rf_done, rf_tx_done;
+static volatile uint32_t rf_tx_end_us;
+/* Lowest BATMON reading (raw, 3.8 V fixed point) taken at the end of a TX since the last
+   plat_battery_mv() call; VDDS_NONE = no TX since then. */
+#define VDDS_NONE 0xFFFFu
+static volatile uint16_t tx_vdds_min = VDDS_NONE;
+static uint32_t last_tx_start_us;
+static uint32_t probe_id;
+
+static uint8_t tx_buf[LINK_FRAME_MAX] __attribute__((aligned(4)));
+/* One general data entry: length byte + up to LINK_MAX_LEN bytes + appended RSSI byte. */
+#define RX_ENTRY_DATA (1u + LINK_MAX_LEN + 1u)
+static uint8_t rx_entry[sizeof(rfc_dataEntryGeneral_t) + RX_ENTRY_DATA] __attribute__((aligned(4)));
+static dataQueue_t rx_queue;
+static uint8_t rx_frame[LINK_FRAME_MAX];
+static int8_t rx_rssi;
+
+static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
+  (void)h; (void)ch;
+  if (e & RF_EventTxDone) {
+    rf_tx_end_us = now_us();
+    rf_tx_done = true;
+    /* VDDS under load: BATMON measures continuously, so the value read right at the end of
+       the TX comes from a measurement taken while the PA drew its current (an estimated
+       20 mA at 10 dBm with the global LDO, see README.md "Power"), when a cold or worn cell
+       sags most. VERIFY on hardware that the BATMON update interval is shorter than a frame
+       (3.5 ms or more) and the reading shows the sag. */
+    const uint32_t v = AONBatMonBatteryVoltageGet();
+    if (v < tx_vdds_min) tx_vdds_min = (uint16_t)v;
+  }
+  if (e & (RF_EventLastCmdDone | RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled)) rf_done = true;
+}
+
+static void rx_entry_reset(void) {
+  rfc_dataEntryGeneral_t *e = (rfc_dataEntryGeneral_t *)rx_entry;
+  e->pNextEntry = rx_entry;           /* circular single entry */
+  e->status = DATA_ENTRY_PENDING;
+  e->config.type = DATA_ENTRY_TYPE_GEN;
+  e->config.lenSz = 0;                /* no length prefix: the frame's own length byte is kept */
+  e->config.irqIntv = 0;
+  e->length = RX_ENTRY_DATA;
+  rx_queue.pCurrEntry = rx_entry;
+  rx_queue.pLastEntry = NULL;
+}
+
+/* Checks the received entry. A frame is delivered to the core only if its software CRC is
+   valid and it is a station frame for this probe (or broadcast); anything else (noise that
+   matched the sync word, another probe's frame) lets the window continue. */
+static bool rx_entry_take(void) {
+  const rfc_dataEntryGeneral_t *e = (const rfc_dataEntryGeneral_t *)rx_entry;
+  if (e->status != DATA_ENTRY_FINISHED) return false;
+  const uint8_t *d = &e->data;
+  const uint8_t len = d[0];
+  if (len < LINK_HEADER_LEN + LINK_CRC_LEN || len > LINK_MAX_LEN) return false;
+  if (link_crc16(d, len - 1u) != (uint16_t)((d[len - 1u] << 8) | d[len])) return false;
+  const uint32_t id = link_get32(d + 2);
+  if (link_from_probe(d[1]) || (id != probe_id && id != LINK_BROADCAST_ID)) return false;
+  for (unsigned i = 0; i <= len; ++i) rx_frame[i] = d[i];
+  rx_rssi = (int8_t)d[len + 1u];
+  return true;
+}
+
+/* Posts op (chained after CMD_FS when the synthesizer must be programmed) and waits for the
+   end, a contact edge (if abortable) or the guard time. Returns true if the operation ran to
+   its end; on false the radio queue was flushed. *aborted = stopped by a contact edge. */
+static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborted) {
+  *aborted = false;
+  bool with_fs = rf_need_fs;
+  if (with_fs) {
+    RF_cmdFs.status = IDLE;
+    RF_cmdFs.pNextOp = (rfc_radioOp_t *)op;
+    RF_cmdFs.condition.rule = COND_ALWAYS;
+    op = (RF_Op *)&RF_cmdFs;
+  }
+  rf_done = rf_tx_done = false;
+  const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
+                                     RF_EventLastCmdDone | RF_EventTxDone | RF_EventRxEntryDone |
+                                     RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
+  if (ch < 0) { rf_need_fs = true; LOG_MSG("rf post", (uint32_t)ch); return false; }
+  rf_need_fs = false;
+  timer_start(expected_us + RF_STARTUP_US + RF_GUARD_US);
+  IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
+  ClockP_stop(clk);
+  if (rf_done) {
+    if (with_fs && rf_status_error(RF_cmdFs.status)) rf_need_fs = true;
+    return true;
+  }
+  *aborted = contact_abort_pending(abortable);
+  /* Hard abort of everything queued; the callback reports the abort. The synthesizer stays
+     programmed after an abort, so no CMD_FS is forced (a failed next command retries with
+     one, see do_radio). */
+  RF_flushCmd(rf, RF_CMDHANDLE_FLUSH_ALL, 0);
+  const uint32_t t0 = now_us();
+  while (!rf_done && now_us() - t0 < 3000u) {}
+  if (!*aborted) { rf_need_fs = true; LOG_MSG("rf guard", expected_us); }
+  return false;
+}
+
+/* Executes a TX (with optional reply window) or an RX action. */
+static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
+  const bool tx = a->kind == PROBE_ACT_TX;
+  const bool rx = !tx || a->rx_window_us > 0;
+  const bool abortable = a->abort_on_contact && contact_armed;
+  const bool cold = rf_need_fs;
+  bool aborted = false;
+  *got_frame = false;
+  if (contact_abort_pending(abortable)) return PROBE_EV_CONTACT;
+
+  uint8_t len = 0;
+  uint32_t expected = 0;
+  if (tx) {
+    len = a->tx[0];
+    if (len > LINK_MAX_LEN || (uint32_t)len + 1u > a->tx_len) len = 0;  /* malformed: send nothing useful */
+    for (unsigned i = 0; i < len; ++i) tx_buf[i] = a->tx[1 + i];
+    RF_cmdPropTx.status = IDLE;
+    RF_cmdPropTx.pktLen = len;
+    RF_cmdPropTx.pPkt = tx_buf;
+    RF_cmdPropTx.pNextOp = rx ? (rfc_radioOp_t *)&RF_cmdPropRx : NULL;
+    RF_cmdPropTx.condition.rule = rx ? COND_ALWAYS : COND_NEVER;
+    expected += link_airtime_us(len);
+  }
+  if (rx) {
+    rx_entry_reset();
+    RF_cmdPropRx.status = IDLE;
+    RF_cmdPropRx.pQueue = &rx_queue;
+    RF_cmdPropRx.pNextOp = NULL;
+    RF_cmdPropRx.condition.rule = COND_NEVER;
+    RF_cmdPropRx.endTrigger.triggerType = TRIG_REL_START;
+    RF_cmdPropRx.endTime = a->rx_window_us * RAT_PER_US;
+    /* + the longest frame whose sync word arrives at the very end of the window */
+    expected += a->rx_window_us + link_airtime_us(LINK_MAX_LEN);
+  }
+  RF_Op *op = tx ? (RF_Op *)&RF_cmdPropTx : (RF_Op *)&RF_cmdPropRx;
+  const uint32_t t_post = now_us();
+  bool ok = rf_run(op, expected, abortable, &aborted);
+  if (ok && !rf_need_fs && rf_status_error(tx ? RF_cmdPropTx.status : RF_cmdPropRx.status)) {
+    /* The command failed although the synthesizer was assumed programmed: retry once with
+       CMD_FS in front. */
+    LOG_MSG("rf retry", tx ? RF_cmdPropTx.status : RF_cmdPropRx.status);
+    rf_need_fs = true;
+    if (rx) rx_entry_reset();
+    RF_cmdPropTx.status = RF_cmdPropRx.status = IDLE;
+    ok = rf_run(op, expected, abortable, &aborted);
+  }
+  if (rf_tx_done) last_tx_start_us = rf_tx_end_us - link_airtime_us(len);
+  if (aborted) return PROBE_EV_CONTACT;
+  if (!rx) return PROBE_EV_TX_DONE;
+  if (!ok) return PROBE_EV_RX_TIMEOUT;
+
+  /* Window end in local time: from the end of the TX, or from the post time plus the radio
+     start-up when the radio was off (a re-opened window may then run slightly long). */
+  const uint32_t win_end = (tx && rf_tx_done ? rf_tx_end_us : t_post + (cold ? RF_STARTUP_US : 0u)) + a->rx_window_us;
+  for (unsigned n = 0;; ++n) {
+    if (rx_entry_take()) { *got_frame = true; return PROBE_EV_RX_FRAME; }
+    const int32_t left = (int32_t)(win_end - now_us());
+    if (((rfc_dataEntryGeneral_t *)rx_entry)->status != DATA_ENTRY_FINISHED ||
+        left < (int32_t)RX_REOPEN_MIN_US || n >= RX_REOPEN_MAX) return PROBE_EV_RX_TIMEOUT;
+    rx_entry_reset();
+    RF_cmdPropRx.status = IDLE;
+    RF_cmdPropRx.endTime = (uint32_t)left * RAT_PER_US;
+    if (!rf_run((RF_Op *)&RF_cmdPropRx, (uint32_t)left + link_airtime_us(LINK_MAX_LEN), abortable, &aborted))
+      return aborted ? PROBE_EV_CONTACT : PROBE_EV_RX_TIMEOUT;
+  }
+}
+
+/* Lets the RF driver power the radio down (and release XOSC_HF) before sleeping. */
+static void rf_sleep(void) {
+  RF_yield(rf);
+  rf_need_fs = true;
+}
+
+/* ---- Sleep ------------------------------------------------------------------------------- */
+/* With the radio powered down the power policy enters standby, where the watchdog does not
+   count, so sleeps of any length (60 s in sniff) need no feed. A sleep that stays in idle
+   because a driver keeps a standby constraint is counted: if it lasts longer than the
+   watchdog time-out, the watchdog resets the chip, which also ends the idle current drain. */
+static probe_ev_kind_t do_sleep(const probe_action_t *a) {
+  rf_sleep();
+  for (;;) {
+    if (contact_armed && edge_pending) return PROBE_EV_CONTACT;
+    const int32_t left = (int32_t)(a->wake_at_us - now_us());
+    if (left <= 0) return PROBE_EV_WAKE;
+    timer_start((uint32_t)left);
+    IDLE_WHILE(!clk_fired && !(contact_armed && edge_pending));
+    ClockP_stop(clk);
+  }
+}
+
+/* ---- Platform services for the core ------------------------------------------------------ */
+static uint8_t running_slot;
+
+static bool in_range(uint32_t addr, uint32_t len, uint32_t base, uint32_t size) {
+  return addr >= base && len <= size && addr - base <= size - len;
+}
+
+/* Only the inactive slot may be erased. An erase (about 10 ms with interrupts masked) is the
+   longest single operation in a step, and an OTA_DATA step may erase a sector and program:
+   the watchdog is fed around it. */
+static int plat_flash_erase(void *ctx, uint32_t addr) {
+  (void)ctx;
+  const uint32_t other = pimg_slot_base(pimg_other_slot(running_slot));
+  if ((addr & (PIMG_SECTOR_SIZE - 1u)) || !in_range(addr, PIMG_SECTOR_SIZE, other, PIMG_SLOT_SIZE)) return -1;
+  wdt_kick();
+  const uint32_t st = flash_ops_erase(addr);
+  wdt_kick();
+  return st == FAPI_STATUS_SUCCESS ? 0 : -2;
+}
+
+/* The inactive slot, and the state words of the running image's own header (confirmed). */
+static int plat_flash_program(void *ctx, uint32_t addr, const uint8_t *data, uint32_t len) {
+  (void)ctx;
+  if (len == 0) return 0;
+  const uint32_t own = pimg_slot_base(running_slot);
+  const uint32_t other = pimg_slot_base(pimg_other_slot(running_slot));
+  if (!in_range(addr, len, other, PIMG_SLOT_SIZE) &&
+      !in_range(addr, len, own + PIMG_OFF_SEQ, PIMG_OFF_REJECTED + 4u - PIMG_OFF_SEQ)) return -1;
+  return flash_ops_program(addr, data, len) == 0 ? 0 : -2;
+}
+
+/* Battery voltage for the core (HELLO / HEARTBEAT battery_mv, LINK_F_LOWBAT): the lowest
+   VDDS under TX load since the previous call (tx_vdds_min, see rf_cb), or the idle BATMON
+   reading if there was no TX since then. A CR2477 that is cold or nearly empty can read
+   well above LINK_LOWBAT_MV at idle while it sags below it during every transmission. The
+   core calls this at boot / WAKE (before the first TX) and then once a minute. BATMON
+   reports VDDS in volts, 3.8 fixed point. */
+static uint16_t plat_battery_mv(void *ctx) {
+  (void)ctx;
+  const uintptr_t key = HwiP_disable();
+  uint32_t v = tx_vdds_min;
+  tx_vdds_min = VDDS_NONE;
+  HwiP_restore(key);
+  if (v == VDDS_NONE) v = AONBatMonBatteryVoltageGet();
+  return (uint16_t)((v * 1000u) >> 8);
+}
+
+static void plat_reboot(void *ctx) {
+  (void)ctx;
+  LOG_MSG("reboot", 0);
+  SysCtrlSystemReset();
+  for (;;) {}
+}
+
+/* 32 low bits of the factory IEEE 802.15.4 MAC address (FCFG1), BLE address as a fallback
+   for an unprogrammed field. */
+static uint32_t read_probe_id(void) {
+  uint32_t id = HWREG(FCFG1_BASE + FCFG1_O_MAC_15_4_0);
+  if (id == 0xFFFFFFFFu || id == 0u) id = HWREG(FCFG1_BASE + FCFG1_O_MAC_BLE_0);
+  return id;
+}
+
+/* ---- Main loop ---------------------------------------------------------------------------- */
+static probe_core_t core;
+static probe_config_t core_cfg;
+
+static void make_event(probe_event_t *ev, probe_ev_kind_t kind, bool frame) {
+  ev->kind = kind;
+  const uintptr_t key = HwiP_disable();
+  ev->edge_seen = edge_pending;
+  ev->edge_first_us = edge_first_us;
+  ev->edge_us = edge_last_us;
+  edge_pending = false;
+  HwiP_restore(key);
+  ev->now_us = now_us();
+  ev->contact_closed = contact_closed();
+  ev->tx_start_us = last_tx_start_us;
+  ev->rx = frame ? rx_frame : NULL;
+  ev->rx_len = frame ? (uint8_t)(rx_frame[0] + 1u) : 0u;
+  ev->rssi = frame ? rx_rssi : (int8_t)LINK_RSSI_NONE;
+}
+
+static void execute(const probe_action_t *a, probe_event_t *ev) {
+  contact_arm(a->contact_irq);
+  PIN_setOutputValue(pins, PIN_ID(BOARD_LED_DIO), a->led_on ? 1u : 0u);
+  bool frame = false;
+  probe_ev_kind_t kind;
+  switch (a->kind) {
+    case PROBE_ACT_TX:
+    case PROBE_ACT_RX: kind = do_radio(a, &frame); break;
+    case PROBE_ACT_SLEEP:
+    default: kind = do_sleep(a); break;
+  }
+  make_event(ev, kind, frame);
+}
+
+static void platform_init(void) {
+  pins = PIN_open(&pin_state, pin_list);
+  if (!pins) SysCtrlSystemReset();
+  PIN_registerIntCb(pins, contact_cb);
+
+  if (!AONRTCActive()) AONRTCEnable();
+#if BOARD_EDGE_RTC_CAPTURE
+  /* RTC channel 1 captures the RTC on any IO edge event. Keep channel 1 out of the RTC
+     combined event used by ClockP, so captures never raise the RTC interrupt. */
+  HWREG(AON_RTC_BASE + AON_RTC_O_CTL) &= ~AON_RTC_CTL_COMB_EV_MASK_CH1;
+  AONEventRtcSet(AON_EVENT_IO);
+  AONRTCModeCh1Set(AON_RTC_MODE_CH1_CAPTURE);
+  AONRTCChannelEnable(AON_RTC_CH1);
+#endif
+  AONBatMonEnable();
+
+  ClockP_Params cp;
+  ClockP_Params_init(&cp);
+  cp.startFlag = false;
+  cp.period = 0;
+  clk = ClockP_construct(&clk_struct, clk_fxn, 1, &cp);
+
+  RF_Params rp;
+  RF_Params_init(&rp);
+  rp.nInactivityTimeout = 0xFFFFFFFFu;  /* power down only on RF_yield() */
+  rf = RF_open(&rf_obj, &RF_prop, (RF_RadioSetup *)&RF_cmdPropRadioDivSetup, &rp);
+  if (!rf) SysCtrlSystemReset();
+}
+
+/* Everything up to the BOOT event. */
+static void app_init(probe_event_t *ev) {
+  /* The watchdog first, so a hang in the driver initialisation below resets the chip too
+     (the bootloader may already have started it for a trial boot; this reloads it). */
+  wdt_start();
+  /* SetupTrimDevice() already ran in the bootloader (see bootloader/boot.c): every reset
+     goes through ROM -> bootloader -> application, so it is not repeated here. */
+  Power_init();
+  if (PIN_init(board_pin_init_table()) != PIN_SUCCESS) SysCtrlSystemReset();
+  NoRTOS_start();
+  platform_init();
+
+  running_slot = (uint32_t)(uintptr_t)__slot_base == PIMG_SLOT_B_BASE ? PIMG_SLOT_B : PIMG_SLOT_A;
+  probe_id = read_probe_id();
+  const probe_platform_t plat = {
+    .ctx = NULL,
+    /* Flash is mapped at address 0: the core indexes this pointer with flash addresses.
+       The build uses -fno-delete-null-pointer-checks for this reason. */
+    .flash = (const uint8_t *)(uintptr_t)0u,
+    .flash_erase = plat_flash_erase,
+    .flash_program = plat_flash_program,
+    .battery_mv = plat_battery_mv,
+    .reboot = plat_reboot,
+  };
+  const probe_identity_t id = {
+    .probe_id = probe_id,
+    .running_slot = running_slot,
+    .reset_reason = (uint8_t)SysCtrlResetSourceGet(),
+  };
+  probe_default_config(&core_cfg);
+  probe_init(&core, &core_cfg, &plat, &id);
+  LOG_MSG("boot", probe_id);
+
+  /* The core treats the BOOT event's contact level as valid (it starts ACTIVE), so the
+     input is armed before the first sample; a contact that is already closed is reported
+     as an edge at the arm time (contact_arm). */
+  contact_arm(true);
+  make_event(ev, PROBE_EV_BOOT, false);
+}
+
+/* One loop step: the watchdog is fed, the core maps the event to an action, the action runs
+   and produces the next event. */
+static void app_step(probe_event_t *ev) {
+  wdt_kick();
+  const probe_action_t *a = probe_step(&core, ev);
+  LOG_STEP(ev, a, &core);
+  execute(a, ev);
+}
+
+int main(void) {
+  probe_event_t ev;
+  app_init(&ev);
+  for (;;) app_step(&ev);
+}
