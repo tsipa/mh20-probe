@@ -17,9 +17,9 @@
 // therefore linked twice (once per slot) and the station sends the copy that matches
 // the probe's inactive slot.
 //
-// Header words 0x40-0x5F are state words. They are 0xFFFFFFFF in the image file and on
-// the air, and are programmed later on the probe (each word at most a few times, only
-// clearing bits):
+// Header words 0x40-0x53 (five words at 0x40..0x50) are state words. They are 0xFFFFFFFF
+// in the image file and on the air, and are programmed later on the probe (each word at
+// most a few times, only clearing bits):
 //   seq        boot preference, written once when the image is accepted (OTA or factory)
 //   pending    0 = "try this image": written once when an OTA image has been verified
 //   trial      one bit cleared by the bootloader per trial boot (bits 0,1,2)
@@ -160,7 +160,7 @@ typedef enum {
   PIMG_BOOT_NONE = 0,  /* no bootable image: stay in the bootloader */
   PIMG_BOOT_NORMAL,    /* boot a confirmed image */
   PIMG_BOOT_TRIAL,     /* clear one trial bit of the image, then boot it */
-  PIMG_BOOT_FALLBACK   /* no confirmed image left: boot any valid, non-rejected image */
+  PIMG_BOOT_FALLBACK   /* no confirmed image left: boot any valid image (non-rejected ones first) */
 } pimg_boot_kind_t;
 
 typedef struct {

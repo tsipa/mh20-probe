@@ -180,7 +180,8 @@ def gesture_timing(bu, bm):
     assert all(r == ACK2 for _, r in replies) and st.out(t1 + HOLD_US - 1) == 5
     st.frame(HEARTBEAT, CONTACT, t1 + HOLD_US)
     assert st.holds() == 1 and st.stat(7) == 0
-    assert st.loop(t1 + HOLD_US) == EV_SERVICE_ON and st.phase() == SERVICE and st.wanted() and st.flag()
+    assert st.loop(t1 + HOLD_US) == EV_SERVICE_ON and st.phase() == SERVICE and st.wanted() and not st.flag()
+    assert st.loop(t1 + HOLD_US + MS) == 0 and st.flag()    # the flag follows one pass later (station.ino)
     assert st.idle_left(t1 + HOLD_US) == IDLE_MS
     # From now on every ACK carries the service flag (3-byte body); the probe keeps working:
     # the outputs still follow the contact.
@@ -224,7 +225,8 @@ def rehold_and_idle(bu, bm):
     entered = t2 + HOLD_US
     # No request: off exactly 10 minutes after the last gesture.
     assert st.loop(entered + IDLE_MS * 1000 - 1000) == 0 and st.phase() == SERVICE and st.idle_left(entered + IDLE_MS * 1000 - 1000) == 1
-    assert st.loop(entered + IDLE_MS * 1000) == EV_IDLE_OFF and st.phase() == OFF and not st.wanted() and not st.flag()
+    assert st.loop(entered + IDLE_MS * 1000) == EV_IDLE_OFF and st.phase() == OFF and not st.wanted() and st.flag()
+    assert st.loop(entered + IDLE_MS * 1000 + MS) == 0 and not st.flag()    # cleared one pass later
     # The next ACK is the plain 2-byte one again.
     t3 = entered + IDLE_MS * 1000 + S
     assert st.frame(HELLO, ACKWIN, t3) == ACK2 and st.out(t3) == 3
@@ -327,7 +329,8 @@ def old_probe(bu, bm):
     st = linked_off(bu, bm, proto1=True)
     t0 = S
     st.press(t0, t0 + HOLD_US + 100 * MS)
-    assert st.holds() == 1 and st.phase() == SERVICE and st.wanted() and st.flag()
+    assert st.holds() == 1 and st.phase() == SERVICE and st.wanted()
+    assert st.loop(t0 + HOLD_US + MS) == 0 and st.flag()    # set one pass after the gesture pass
     replies = st.run(t0 + HOLD_US + 100 * MS, t0 + HOLD_US + 3 * S, True)
     assert replies and all(r == ACK2 for _, r in replies) and st.out(t0 + HOLD_US + 3 * S - 50 * MS) == 5
 

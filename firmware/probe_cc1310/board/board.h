@@ -78,8 +78,8 @@
 #endif
 
 /* 1 = one log line per event/action on the debug UART (115200 8N1 on DIO3, module pad 12).
-   Logging costs about 1 ms per line, keeps the MCU awake meanwhile and changes the timing:
-   use it on the bench only. */
+   Logging costs about 4 ms per line (41-50 characters at 115200 8N1), keeps the MCU awake
+   meanwhile and changes the timing: use it on the bench only. */
 #ifndef BOARD_DEBUG_UART
 #define BOARD_DEBUG_UART       0
 #endif

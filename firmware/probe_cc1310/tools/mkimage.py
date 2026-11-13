@@ -15,7 +15,7 @@ it (tests/verify_mkimage.py checks them and cross-checks the output with the C v
            before the first erase): CCFG settings (LF clock, DC/DC, debug lock, erase) and the
            RF setup commands found in it (front-end mode, bias, TX power, frequency);
            --sclk-lf / --dcdc / --rf-frontend / --rf-bias: exit 1 unless they match
-  buildinfo  print the default build time and build id (used by the Makefile)
+  buildinfo  print the default build time and build id
 """
 import argparse
 import os

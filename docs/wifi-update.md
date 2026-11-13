@@ -116,9 +116,9 @@ not run for 100 ms, or when the output guard timer is not running (see
    1 minute**. The machine sees a trip the whole time. From 3 s on the display counts:
    `HELD 12s, SERVICE AT 60s`.
 3. After 60 s the station switches service mode on: the display shows **SERVICE**, the serial
-   console prints `Service mode: probe contact held closed for 60 s...`, and within about
-   half a second the **probe LED changes from short flickers to an even fast blink** (0.1 s on,
-   0.1 s off) for 2 minutes. Release the contact.
+   console prints `Service mode: probe contact held closed for 60 s...`, and once the Wi-Fi has
+   started (up to a few seconds) the **probe LED changes from short flickers to an even fast
+   blink** (0.1 s on, 0.1 s off) for 2 minutes. Release the contact.
 
 Releasing the contact earlier, or losing the link, starts the minute again.
 
@@ -128,7 +128,7 @@ Releasing the contact earlier, or losing the link, starts the minute again.
 |---|---|
 | One short flash per second | Awake, contact open |
 | Short flickers, about 5 per second | Contact closed |
-| Even fast blink, 0.1 s on / 0.1 s off | The station has just entered service mode (also while the contact is closed). It stops after 2 minutes to save the battery; service mode goes on (the display still shows SERVICE). |
+| Even fast blink, 0.1 s on / 0.1 s off | The station has just entered service mode, or the probe re-linked or restarted while it is on (also while the contact is closed). It stops after 2 minutes to save the battery; service mode goes on (the display still shows SERVICE). |
 | One flash per second, a little longer | Probe update running (also in service mode) |
 | Off | Asleep |
 | SOS (`... --- ...`) three times, then off | No valid probe firmware: reprogram it over cJTAG |
@@ -174,11 +174,17 @@ still blinking fast. The page then shows "Disconnected".
    READY returns, and the new firmware blinks fast for 2 minutes.
 
 A contact closure during the transfer stops it; the closure is still reported, and the
-update starts again after the release. If the new firmware does not work, the probe goes back
-to the old one after at most three tries (about 6 minutes) and the station reports the
-failure; a failed update is offered again only after **Arm update**. The bundle stays on the
-station; `probe update` over UART arms it too. **Cancel update** (or `probe update off`)
-cancels it.
+update starts again after the release. A closure just after the last chunk is reported the
+same way, but the update is not repeated: the probe still sends its result and restarts once
+the contact is open again; READY is low from that result until the probe is back. If the new
+firmware never gets a reply from the station (its radio does not work, or it hangs before
+then), the probe goes back to the old one after at most three tries (about 6 minutes) and
+the station reports the failure; a failed update is offered again only after **Arm update**.
+That first reply confirms the new firmware and the update shows as done, so a fault that
+shows only later (a hang, or a feature that does not work) is not rolled back: install a
+fixed bundle the same way while the probe still links, or reprogram it over cJTAG. The
+bundle stays on the station; `probe update` over UART arms it too. **Cancel update** (or
+`probe update off`) cancels it.
 
 ### Updating the station
 

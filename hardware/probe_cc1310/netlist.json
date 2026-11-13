@@ -394,7 +394,7 @@
    "aliexpress": "1206 100uF 6.3V X5R capacitor",
    "alternates": "CL21A226MAQNNNE (C45783), 22 uF 25 V X5R 0805, Basic: only with a C_0805 footprint and about a quarter of the capacitance",
    "notes": "Bulk capacitor next to U1 VCC (about 45 uF effective at 3 V DC bias): low-impedance bulk for the radio start-up and fast load steps. With a 20 ohm cell its time constant is about 1 ms, so during a 3.5 ms TX frame VDD sags by TX current x cell resistance (about 0.4 V at 20 mA / 10 dBm, 0.64 V at 32 mA / 14 dBm). 1.6 mm high: kept away from the U1 pad rows",
-   "optional": "recommended"
+   "optional": "no (the CC1310 datasheet, 5.3 note 1, asks for a 22 uF VDDS input capacitor with a small coin cell, for the falling-supply slew-rate limit)"
   },
   "C2": {
    "value": "100n",
@@ -496,7 +496,7 @@
    "aliexpress": "0603 1K resistor 1%",
    "alternates": "any 0603 1 kohm",
    "notes": "CONTACT series resistor, J3 pin 4 (through D1) to DIO0",
-   "optional": "no (0 ohm if no filter wanted)"
+   "optional": "no (keep 1 kohm: the series protection between D1 and DIO0, as Ebyte asks for M0; to drop the filter leave out C3)"
   },
   "R2": {
    "value": "330",

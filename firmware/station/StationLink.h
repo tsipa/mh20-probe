@@ -13,7 +13,8 @@
 // Outputs: ready(now) and contact(now), mapped by MachineOutputs::levels(link, contact).
 // Service gesture: Stats::serviceHolds counts holds of the paired probe's contact (closed
 // for Config::serviceHoldUs, see serviceHold()); the sketch then raises its Wi-Fi service
-// mode and reports it back to the probe with setService() (LINK_R_SERVICE in every ACK).
+// mode and reports it back to the probe with setService() (LINK_R_SERVICE in every ACK to a
+// frame that carries LINK_F_RFLAGS, which probes of protocol 2 and later set in every frame).
 // READY is high only while the paired probe is linked and actually monitoring for the
 // machine: it is low under `probe hold`, from the moment `probe sleep` is entered, and
 // while an update runs (station serving OTA_DATA or probe frames with LINK_F_OTA) until its
@@ -49,8 +50,10 @@ struct Config {
   uint32_t txTimeoutUs = 15000;
   // Fixed-latency trip mode, off by default. The contact output of a TRIGGERED closure is
   // asserted at edge + latencyBudgetUs, with edge = frame end - air time - age_us, so the
-  // machine sees a constant delay. Late frames (lost first TRIGGERED, saturated age_us)
-  // trip at once and are counted in Stats::lateTrips.
+  // machine sees a constant delay. A TRIGGERED frame with a valid age that arrives after
+  // edge + budget (e.g. the first one was lost) trips at once and is counted in
+  // Stats::lateTrips; a closure without an edge estimate (saturated age_us, or seen only in
+  // a HELLO, HEARTBEAT, RELEASED or OTA frame) trips at once and is not counted.
   bool fixedLatency = false;
   uint32_t latencyBudgetUs = 8000;
   // Fixed-latency mode only: a release that arrives before the delayed trip still yields
@@ -181,7 +184,7 @@ class Link {
   bool sleepMode = false;       // `probe sleep`: answer SLEEP, stop waking
   bool hold = false;            // `probe hold`: keep the probe linked, outputs inactive
   bool suspended = false;       // station maintenance: no WAKE
-  bool service = false;         // Wi-Fi service mode on: LINK_R_SERVICE in every ACK
+  bool service = false;         // Wi-Fi service mode on: LINK_R_SERVICE in every ACK to a LINK_F_RFLAGS frame
   bool armed = false;           // update armed
   uint8_t otaState = OTA_IDLE, otaSlot = 0, otaStatus = OTA_ST_NONE;
   uint32_t otaOffset = 0, otaSize = 0;  // progress: end of the last chunk sent, image size

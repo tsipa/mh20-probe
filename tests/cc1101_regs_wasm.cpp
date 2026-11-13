@@ -224,7 +224,13 @@ struct SimHal {
   }
 };
 static SimHal hal;
-static StationRadio<SimHal> radio(hal, slink);
+// The pass counter's 2^32 wrap is out of reach of service() calls: the test sets the count.
+struct TestRadio : StationRadio<SimHal> {
+  using StationRadio<SimHal>::StationRadio;
+  void setPasses(uint32_t p) { passes = p; }
+  uint32_t latched() const { return stalledPasses; }
+};
+static TestRadio radio(hal, slink);
 
 EXPORT(rInit) void rInit(unsigned pid, unsigned t) {
   slink.begin();
@@ -241,6 +247,8 @@ EXPORT(rEdgeAfterCopy) void rEdgeAfterCopy(unsigned high, unsigned t) {
 }
 EXPORT(rService) unsigned rService() { return radio.service(); }
 EXPORT(rAlive) unsigned rAlive(unsigned now) { return radio.alive(now); }
+EXPORT(rSetPasses) void rSetPasses(unsigned p) { radio.setPasses(p); }
+EXPORT(rLatched) unsigned rLatched() { return radio.latched(); }
 EXPORT(rCalDefer) unsigned rCalDefer() { return CAL_DEFER_US; }
 EXPORT(rSuspend) void rSuspend(unsigned on) { slink.setSuspended(on); }
 EXPORT(rLatency) void rLatency(unsigned on, unsigned budget) { slink.setLatency(on, budget); }

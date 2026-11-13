@@ -559,7 +559,7 @@ def pairing_save():
     between or after them leaves the old pairing, the new one or none, never paired with id 0
     (STA6) and never a pairing nobody asked for."""
     def nv(): return tuple(call('nvsStat', k) for k in range(6))
-    cases = 0
+    cases = losses = 0
     for start in ((0, 0), (1, PID), (0, PID)):          # (0, PID): left by an interrupted unpair
         start_restored = start if start[0] else (0, 0)
         for target in ((1, OTHER), (0, 0)):
@@ -575,11 +575,11 @@ def pairing_save():
                 else:
                     assert fail in (1, 2)
                     if fail == 1: assert (paired, pid) == start
-                cases += 1
+                cases += 1; losses += fail != 0
     # The order itself: unpairing clears the flag first, pairing writes the id first.
     call('nvsInit', 1, PID, 2); assert not call('nvsSave', 0, 0) and nv()[:2] == (0, PID) and nv()[4:] == (0, 0)
     call('nvsInit', 0, 0, 2); assert not call('nvsSave', 1, OTHER) and nv()[:2] == (0, OTHER) and nv()[4:] == (0, 0)
-    return cases
+    return cases, losses
 
 
 def upload_messages():
@@ -776,7 +776,7 @@ def service_update(base):
 for base in BASES:
     pairing_and_wake(base)
 print('PASS: broadcast WAKE cycle, sync hold, pairing by HELLO (never id 0), replies and their deadline, READY 350 ms '
-      '(no wrap back to linked), re-wake 1 s, foreign/bad frames, TX timeout.')
+      '(a frame stamped 2^31 us ahead is not linked), re-wake 1 s, foreign/bad frames, TX timeout.')
 for base in BASES:
     contact_rules(base)
 print('PASS: contact rules (TRIGGERED, RELEASED, CONTACT flag, trig_count change, HELLO and link-loss resync), link loss, hold.')
@@ -792,9 +792,9 @@ print('PASS: service flag in ACKs (3-byte body only while on and only to frames 
       'pairing by protocol (1 and newer), tolerant decoding of longer bodies, service gesture (60 s on frame times, '
       'release at 59.9 s, once per hold, link loss, CONTACT-less frame, unpair, fixed latency), update armed in '
       'service mode offered at the next reply window.')
-n = pairing_save()
-print('PASS: pairing saved as two NVS writes: %d power-loss cases leave the old pairing, the new one or none, never '
-      'paired with id 0.' % n)
+n, n_loss = pairing_save()
+print('PASS: pairing saved as two NVS writes: %d cases (%d without power loss, %d with the power lost before, between '
+      'or after the writes) leave the old pairing, the new one or none, never paired with id 0.' % (n, n - n_loss, n_loss))
 upload_messages()
 print('PASS: web bundle upload: a request rejected before the store reports the stored bundle unchanged, one that '
       'reached it (begin/write failure, empty file, client abort, second file) reports it gone.')

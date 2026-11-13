@@ -63,16 +63,22 @@ halts the CPU.
 
 - It catches busy hangs: a driver spinning (for example the RF driver waiting for a radio
   core that no longer answers after a bad override or patch), an endless loop, an interrupt
-  storm, a wait in idle mode that never ends. An unconfirmed image then uses up one
-  bootloader trial per reset, so a hanging update is rolled back after three trials.
+  storm, a wait in idle mode that never ends. An update that hangs before its first
+  station reply is still unconfirmed and uses up one bootloader trial per reset, so it is
+  rolled back after three trials. That reply confirms the image (see
+  [Making an update bundle](#making-an-update-bundle)), so a hang after it only resets the
+  probe: the image stays installed.
 - It does **not** count in standby: it runs from the MCU clock. Sleeps of any length (60 s
   in sniff) need no feed, and an image that sleeps in standby forever is not caught; the
   core's 120 s trial reset covers that case for an unconfirmed image only if its timer
   still works. A sleep that cannot enter standby (a driver keeping a standby constraint) is
-  counted and ends in a watchdog reset.
+  counted, so one longer than the 4 s time-out (the 60 s sniff sleep) ends in a watchdog
+  reset; the sleeps while awake (at most 100 ms, until the next heartbeat) do not.
 - The bootloader starts the watchdog before it jumps to a trial image, so a trial image
-  that hangs even before its own `main()` resets too. An image that does not feed the
-  watchdog can therefore never pass its trial. A confirmed image is started without it.
+  that hangs even before its own `main()` resets too. The trial ends at the first station
+  reply, normally the ACK to the image's first HELLO, long before the first watchdog reset
+  4 s after the start; so an image that never feeds the watchdog still passes its trial if
+  it hears that reply. A confirmed image is started without it and arms it in `main()`.
 - A watchdog reset is a warm reset, which `SetupTrimDevice` turns into a pin reset on the
   CC13x0, so `HELLO.reset_reason` reports 1. VERIFY on hardware, together with TI's
   statement that the watchdog keeps its configuration in standby (the firmware re-arms it
@@ -175,7 +181,9 @@ the factory-trimmed RCOSC_LF rate; the first radio start (the HELLO at boot) cal
 so only the first milliseconds after a reset are affected. The host tests run the platform with
 the LF clock off by 0, ±500 and ±2000 ppm (`set_lf_ppm` in [check/host](check/host)). They
 check that the HELLO and sniff periods scale by 1/(1 + e), that the RX windows stay exactly
-3.000 / 12.000 ms, and that `age_us` errs by e × age within two RTC ticks.
+3.000 / 12.000 ms, and that `age_us` errs by e × age within two RTC ticks from the third
+TRIGGERED on. The first two carry the TX lead estimates (the first hot TX still uses the
+default lead) and are checked within 170 µs.
 
 Cost: the standby current with RCOSC_LF is close to the XOSC_LF figure in the CC1310
 datasheet (VERIFY on the bench). Each calibration keeps XOSC_HF running a little longer at a
@@ -405,10 +413,11 @@ toolchain give byte-identical images.
 
 ## Programming (cJTAG)
 
-The CC1310 in the 4 × 4 mm package has no TDI and TDO pins, so it is programmed over
-**2-pin cJTAG** (TMSC, TCKC), with nRESET and the VDD reference. The board brings these out
-on **J2**, six pads on the back: VDD, RST, TCK, TMS, TXD (debug UART out, DIO3) and GND. The
-pad arrangement and the labels are in the board README
+The module is programmed over **2-pin cJTAG** (TMSC, TCKC), with nRESET and the VDD
+reference. The 4 × 4 mm CC1310 does have JTAG_TDO and JTAG_TDI (DIO3 and DIO4, module pads 12
+and 11), but the board uses DIO3 as the debug UART TX and leaves pad 11 unconnected. The board
+brings the cJTAG lines out on **J2**, six pads on the back: VDD, RST, TCK, TMS, TXD (debug UART
+out, DIO3) and GND. The pad arrangement and the labels are in the board README
 ([hardware/probe_cc1310/README.md](../../hardware/probe_cc1310/README.md), "Programming").
 Wire by the signal names.
 
@@ -652,7 +661,8 @@ python3 tools/mkimage.py verify --sclk-lf RCOSC_LF --dcdc off ../../build/probe_
 
 1. Bump the number in `VERSION`. The probe accepts an offer only for a version that differs
    from the one it runs, and the station offers only to probes whose version differs from
-   the bundle's.
+   the bundle's or is not known yet (no HELLO since the station started; a probe on the
+   same version refuses with OTA_RESULT SAME).
 2. Run `make CC13X0_SDK=<sdk> bundle` with the CCFG options of the factory image (see "Build
    options"). This builds both slot images from the same sources and writes
    `probe_bundle.bin`, a 64-byte bundle header followed by image A and image B. It then runs

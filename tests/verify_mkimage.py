@@ -770,4 +770,5 @@ for ppm in (0, 500, -500, 2000, -2000):
     assert len(trig) >= 18 and all(abs(r) <= 170 for r in res[:2]) and all(abs(r) <= 2 * RTC_TICK for r in res[2:]), \
         (ppm, [round(r) for r in res])
 print('PASS: RC LF clock: with SCLK_LF off by 0 / +-500 / +-2000 ppm, HELLO and sniff periods scale by 1/(1+e), reply '
-      'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks.')
+      'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks from the third '
+      'frame on (the first two, which carry the TX lead estimates, within 170 us).')

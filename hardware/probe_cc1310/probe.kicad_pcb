@@ -1092,7 +1092,7 @@
 		(layer "F.Cu")
 		(uuid "3e246722-130f-4f1f-aa96-9af598fe4c5a")
 		(at 106.65 101)
-		(descr "MCX female jack, vertical, through hole, 6.0 x 6.0 mm body, centre pin and four 0.8-0.95 mm square legs on a 5.05-5.2 mm square: HJ-MCX009 (LCSC C2904906), HC-MCX-KE-9H (C41410446), KH-MCX-KE-Z (C2833372), SAMZO MCX-KE-096 (C47121863), MCX-KE-7 (C20415821). Positions from EasyEDA ANT-TH_L6.0-W6.0_MCX-KE (5.08 mm). Changes: pad 1 = centre (signal), pad 2 = the four legs; leg drills 1.7 mm so legs up to 0.95 mm square on 5.05-5.2 mm fit with the -0.08 mm plating tolerance; centre drill 1.3 mm for pins up to 1.0 mm.")
+		(descr "MCX female jack, vertical, through hole, 6.0 x 6.0 mm body, centre pin and four 0.8-0.95 mm square legs on a 5.05-5.2 mm square: HJ-MCX009 (LCSC C2904906), HC-MCX-KE-9H (C41410446), KH-MCX-KE-Z (C2833372), SAMZO MCX-KE-096 (C47121863), MCX-KE-7 (C20415821). Positions from EasyEDA ANT-TH_L6.0-W6.0_MCX-KE (5.08 mm). Changes: pad 1 = centre (signal), pad 2 = the four legs; leg pads 2.2 -> 2.3 mm and leg drills 1.5 -> 1.7 mm so legs up to 0.95 mm square on 5.05-5.2 mm fit with the -0.08 mm plating tolerance. Centre pad 2.0 mm and drill 1.3 mm as in EasyEDA (pins up to 1.0 mm).")
 		(tags "MCX jack vertical coax 50 ohm")
 		(property "Reference" "J1"
 			(at 0 0 0)

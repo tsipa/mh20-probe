@@ -414,6 +414,7 @@ template <class H> class StationRadio {
     seenEnds = e.ends;
     last32 = hal.now();
     aliveAt = last32;
+    nextPass();  // ends a stall alive() has seen
     clock = lastCal = 0;
     checkAt = last32 + CHECK_US;
     txActive = txReply = calDue = flushDue = wasLinked = false;
@@ -423,10 +424,15 @@ template <class H> class StationRadio {
   }
 
   // service() ran within ALIVE_US. Link state and output timers advance only in this task,
-  // so the outputs must not stay active on a stalled task (the 32-bit counter would also
-  // wrap and make a stale frame look fresh again after 36 minutes).
-  bool alive(uint32_t now) const {
+  // so the outputs must not stay active on a stalled task. A stall, once seen (the loop task
+  // evaluates this on every pass), sticks until the next service() pass: the 32-bit
+  // differences here and in Link::linked() come round again 2^32 us (about 72 minutes)
+  // after the last pass and would make the stale state look fresh.
+  bool alive(uint32_t now) {
+    const uint32_t p = passes;  // read before aliveAt: service() stores aliveAt first
+    if (p == stalledPasses) return false;
     const int32_t d = int32_t(now - aliveAt);
+    if (d >= int32_t(ALIVE_US)) stalledPasses = p;
     return d > -1000 && d < int32_t(ALIVE_US);
   }
 
@@ -435,6 +441,7 @@ template <class H> class StationRadio {
     clock += uint32_t(now - last32);  // 64-bit time for the calibration intervals
     last32 = now;
     aliveAt = now;
+    nextPass();  // after aliveAt, see alive()
     GdoEdges e;
     hal.edges(e);
     if (e.storm && irqOn) {  // after a failed attempt the IOCFG0 check retries once a second
@@ -446,10 +453,20 @@ template <class H> class StationRadio {
     return serviceLink();
   }
 
+ protected:  // the host test sets the pass counter (its wrap is out of reach of service())
+  volatile uint32_t passes = 0, stalledPasses = 0xFFFFFFFFu;  // service() passes; alive()'s latch
+
  private:
   H &hal;
   StationLink::Link &link;
   volatile uint32_t aliveAt = 0;  // read by the loop task for the outputs
+  // Counts a pass, skipping the value alive() latched: the free-running count would reach it
+  // again 2^32 passes later and alive() would then report a stall right after a pass.
+  void nextPass() {
+    uint32_t n = passes + 1;
+    if (n == stalledPasses) ++n;
+    passes = n;
+  }
   uint64_t clock = 0, lastCal = 0;
   uint32_t last32 = 0, seenEnds = 0, checkAt = 0;
   bool txActive = false, txReply = false;

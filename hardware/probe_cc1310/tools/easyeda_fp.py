@@ -404,8 +404,9 @@ def fp_j1(lib3d):
                    'MCX female jack, vertical, through hole, 6.0 x 6.0 mm body, centre pin and four 0.8-0.95 mm square legs on a '
                    '5.05-5.2 mm square: HJ-MCX009 (LCSC C2904906), HC-MCX-KE-9H (C41410446), KH-MCX-KE-Z (C2833372), SAMZO '
                    'MCX-KE-096 (C47121863), MCX-KE-7 (C20415821). Positions from EasyEDA ANT-TH_L6.0-W6.0_MCX-KE (5.08 mm). '
-                   'Changes: pad 1 = centre (signal), pad 2 = the four legs; leg drills %.1f mm so legs up to 0.95 mm square on '
-                   '5.05-5.2 mm fit with the -0.08 mm plating tolerance; centre drill %.1f mm for pins up to 1.0 mm.' % (MCX_LEG_DRILL, MCX_PIN_DRILL), 'MCX jack vertical coax 50 ohm', True)
+                   'Changes: pad 1 = centre (signal), pad 2 = the four legs; leg pads 2.2 -> 2.3 mm and leg drills 1.5 -> %.1f mm so '
+                   'legs up to 0.95 mm square on 5.05-5.2 mm fit with the -0.08 mm plating tolerance. Centre pad 2.0 mm and drill '
+                   '%.1f mm as in EasyEDA (pins up to 1.0 mm).' % (MCX_LEG_DRILL, MCX_PIN_DRILL), 'MCX jack vertical coax 50 ohm', True)
     for p in g['pads']:
         x, y = p['at']
         if abs(x) < 0.01 and abs(y) < 0.01:

@@ -458,9 +458,22 @@ def radio_task(B):
 
     # Liveness for the outputs (STA7).
     setup(T); service(T)
-    assert call('rAlive', W(T + 99999)) and not call('rAlive', W(T + 100000))
-    assert call('rAlive', W(T - 999)) and not call('rAlive', W(T - 1000)) and not call('rAlive', W(T + 2**31 + 5))
-    say('PASS: radio task liveness: outputs need a service pass within 100 ms (no wrap back to alive).')
+    assert call('rAlive', W(T + 99999)) and call('rAlive', W(T - 999)) and not call('rAlive', W(T - 1000))
+    assert not call('rAlive', W(T + 100000))
+    # Seen stalled: not alive again until the next service pass, also where the 32-bit
+    # difference alone looks fresh again (2^32 us after the last pass).
+    assert not any(call('rAlive', W(T + d)) for d in (99999, 2**31 + 5, 2**32 - 500, 2**32 + 200, 2**32 + 50000))
+    service(T + 2**32 + 60000)
+    assert call('rAlive', W(T + 2**32 + 60000 + 99999)) and not call('rAlive', W(T + 2**32 + 60000 + 100000))
+    # The pass count never takes the latched value, which it would otherwise reach 2^32
+    # passes after the latch: alive() would then see a stall right after a pass.
+    latched = call('rLatched') & 0xFFFFFFFF
+    t = T + 2**32 + 300000
+    call('rSetPasses', W(latched - 1)); service(t)
+    assert call('rAlive', W(t + 1)) and call('rAlive', W(t + 99999)) and not call('rAlive', W(t + 100000))
+    say('PASS: radio task liveness: outputs need a service pass within 100 ms; a task seen stalled stays not alive '
+        'until its next pass, also when the 32-bit clock comes round 2^32 us later; the pass count skips the '
+        'latched value when it comes round.')
 
 for B in (0, 2**32 - 2000000):
     radio_task(B)

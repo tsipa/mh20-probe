@@ -416,16 +416,21 @@ def test_contact_latency():
     import random
     rng = random.Random(1310)
     all_lat, all_rel = [], []
+    n_rand = n_aim = n_chat = 0
     for k, (bases, ppm) in enumerate(CLOCKS):
         s = linked_pair(seed=21 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260)
         lat, rel, busy = closure_cycle(s, 30, rng)
-        all_lat += lat + aimed_closures(s); all_rel += rel
+        aimed = aimed_closures(s)
+        all_lat += lat + aimed; all_rel += rel
+        n_rand += len(lat); n_aim += len(aimed)
+        n_chat += len(range(0, len(lat), 3))  # closure_cycle chatters on every third closure
         assert s.ps('linked') and s.ss('lateTrips') == 0
     report['trip_latency_us'] = dict(min=min(all_lat), max=max(all_lat), mean=round(sum(all_lat) / len(all_lat)))
     report['release_latency_us'] = dict(min=min(all_rel), max=max(all_rel))
-    print('PASS: 68 closures (random phases, chatter, aimed at heartbeats on air and at the station\'s ACK): trip '
-          '%d..%d us after the edge, release %d..%d us after the last opening edge; one trip per closure.'
-          % (min(all_lat), max(all_lat), min(all_rel), max(all_rel)))
+    print('PASS: %d closures: trip %d..%d us after the edge (%d at random phases, %d of them with chatter, %d aimed at '
+          'heartbeats on air and at the station\'s ACK); the %d random ones release %d..%d us after the last opening '
+          'edge, one trip each.' % (n_rand + n_aim, min(all_lat), max(all_lat), n_rand, n_chat, n_aim, n_rand,
+                                    min(all_rel), max(all_rel)))
     # Fixed-latency mode: the trip appears budget after the edge, whatever the radio did.
     for k, (bases, ppm) in enumerate(CLOCKS):
         s = linked_pair(seed=31 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260)
@@ -616,6 +621,7 @@ def test_station_power_loss():
 def test_battery_pull():
     import random
     rng = random.Random(77)
+    n_drop = n_keep = 0
     for k, (bases, ppm) in enumerate(CLOCKS * 4):
         s = linked_pair(seed=61 + k, bases=bases, ppm=ppm)
         # A few closures first, so trig_count differs from the 0 a restarted probe sends.
@@ -627,22 +633,31 @@ def test_battery_pull():
         off = rng.choice((50 * MS, 300 * MS, 2 * S, 5 * S))
         s.runfor(off)
         last = s.rx(STATION, until=t + 1)[-1]
-        drop = s.first_out(OFF, t)
-        if off > 400 * MS:
-            assert drop is not None and drop - t <= 350 * MS + 100
-            assert 350 * MS - 100 <= drop - last.t <= 350 * MS + 100, drop - last.t
-            assert s.ss('flushes') == flushes + 1  # the RX FIFO is flushed once when the link drops
-        else:
-            assert s.ss('flushes') == flushes
         t2 = s.now()
         s.power(PROBE, True)
         s.runfor(2 * S)
-        ready = s.first_out(FREE, t2) if drop is not None else t2
-        assert ready is not None and ready - t2 < 500 * MS, (k, off)
+        # Judged after the re-insertion: READY drops only if no frame came within the 350 ms
+        # link timeout, i.e. if the gap from the last frame to the first one after the
+        # re-insertion (the pull plus the boot and its HELLO) is longer.
+        gap = s.rx(STATION, since=t2)[0].t - last.t
+        drop = s.first_out(OFF, t)
+        if drop is not None:
+            assert 350 * MS - 100 <= drop - last.t <= 350 * MS + 100 and gap > 350 * MS - 100, (k, off, drop - last.t)
+            assert s.ss('flushes') == flushes + 1  # the RX FIFO is flushed once when the link drops
+            ready = s.first_out(FREE, drop)
+            assert ready is not None and ready - t2 < 500 * MS, (k, off)
+            n_drop += 1
+        else:
+            assert gap < 350 * MS + 100 and s.ss('flushes') == flushes, (k, off, gap)
+            n_keep += 1
+        assert drop is not None or off <= 400 * MS, (k, off)  # every pull longer than 400 ms drops READY
         assert TRIP not in [b for _, b in s.outs(t)] and s.ss('closures') == closures  # no false trip
         assert s.ps('linked') and s.ps('trig') == 0 and s.ss('trig') == 0
-    print('PASS: probe battery pull: READY drops 350 ms after the last frame (station RX restarted once); after '
-          're-insertion READY returns within 500 ms with no false trip (trig_count resync), 8 cases.')
+        report.setdefault('battery_pulls', []).append((off // MS, round(gap / MS, 1), drop is not None))
+    print('PASS: probe battery pull, %d pulls of 50 ms to 5 s: the %d with more than 350 ms from the last frame to the '
+          'first one after re-insertion (every pull longer than 400 ms among them) drop READY 350 ms after the last '
+          'frame (station RX restarted once) and get it back within 500 ms of the re-insertion, the other %d keep it; '
+          'no false trip (trig_count resync).' % (n_drop + n_keep, n_drop, n_keep))
 
 
 def test_pair_command():
@@ -819,6 +834,59 @@ def test_ota_closure_phase():
           'transfer; each closure reported %d..%d us after the edge (bound %d us), the update completes. '
           'Closures at the OTA_OFFER reply (READY still high) trip within %d us (bound %d us).'
           % (len(phases), min(lat), max(lat), OTA_TRIP_MAX, max(offer_lat), OFFER_TRIP_MAX))
+
+
+def test_ota_closure_at_result():
+    """A closure after the last OTA_DATA, before the station has heard an OTA_RESULT (the probe
+    is checking and marking the image, or sending the first OK). The closure is reported at
+    once, and the probe sends its three results again after the RELEASED repeats (or with
+    CONTACT once the closure lasts 10 s), so the station still judges the update: success and
+    no more offers with a working image, failure and no more offers with one that rolls back.
+    READY returns with the trip and is low again from the first OK until the verdict."""
+    lat = []
+    for k, (tag, delta, hold) in enumerate(((b'probe-test', 300, 30 * MS), (b'probe-test', 2500, 30 * MS),
+                                            (b'probe-test', 1000, 12 * S), (b'deaf-rx', 1000, 30 * MS))):
+        s = linked_pair(seed=121 + k)
+        assert s.bundle(pl.make_bundle(V2, pl.body(6000, 51), pl.body(6000, 52), build_id=tag)) == 1
+        t0 = s.now()
+        assert s.cmd('update') == 0
+        while True:
+            d = s.run_until_tx(STATION, [pl.OTA_DATA], 1 * MS, 60 * S)
+            if s.ss('otaOffset') >= pl.HEADER_SIZE + 6000:  # the last chunk of the slot B image
+                break
+        tc = d.end + delta
+        s.contact(tc, tc + hold)
+        s.runfor(7 * 60 * S if tag == b'deaf-rx' else hold + 30 * S)
+        assert not s.rx(STATION, [pl.OTA_RESULT], since=t0, until=tc), k  # no result heard before
+        res, rel = s.rx(STATION, [pl.OTA_RESULT], since=tc), s.rx(STATION, [pl.RELEASED], since=tc)
+        assert len(res) == 3 and rel, (k, res, rel)
+        assert s.out_at(tc) == OFF  # READY low during the transfer
+        t_trip = s.first_out(TRIP, tc)
+        assert t_trip is not None and t_trip - tc <= OTA_TRIP_MAX, (k, s.outs(tc, tc + 100 * MS))
+        lat.append(t_trip - tc)
+        ota = s.ota(t0)
+        t_v = [t for t, st, _ in ota if st == OTA_VERIFY][0]
+        done = ota[-1][0]
+        assert all(b == OFF for _, b in s.outs(t_v, done)) and s.out_at(t_v) == OFF and s.out_at(done) == FREE
+        assert s.ss('offers') == 1 and not s.ss('armed'), (k, s.ota(t0))
+        if hold < 10 * S:
+            # Released first: RELEASED repeats, then the results; READY was back in between.
+            assert rel[-1].t < res[0].t and s.first_out(FREE, t_trip) < t_v, k
+        else:
+            # Still closed at 10 s: the results go out with CONTACT, the reset waits for the release.
+            assert tc + 10 * S <= res[0].t < tc + 10 * S + 200 * MS and res[-1].t < rel[0].t, k
+        if tag == b'deaf-rx':
+            assert s.ss('otaState') == OTA_FAILED and s.ss('otaStatus') == ST_OLD_VERSION, s.ota(t0)
+            assert s.ss('updatesFailed') == 1 and s.ss('updatesOk') == 0 and s.ps('fw') == V1 and s.ps('slot') == 0
+        else:
+            assert [st for _, st, _ in ota][-2:] == [OTA_VERIFY, OTA_DONE], ota
+            assert s.ss('updatesOk') == 1 and s.ss('updatesFailed') == 0
+            assert s.ps('fw') == V2 and s.ps('slot') == 1 and not s.ps('trial') and s.ps('linked')
+        s.check_flash_rules()
+    print('PASS: %d closures after the last OTA_DATA, before any OTA_RESULT was heard: trip %d..%d us after the edge, '
+          'the three results follow the RELEASED repeats (with CONTACT during a 12 s closure), READY low again from '
+          'the first OK until the verdict; success with a working image, failure after the rollback of a deaf one, '
+          'no second offer.' % (len(lat), min(lat), max(lat)))
 
 
 def test_ota_corrupted():
@@ -1176,6 +1244,7 @@ def test_rc_lf_clock():
     import random
     rng = random.Random(500)
     worst = dict(trip=0, release=0, fixed=0, aimed=0)
+    count = dict(random=0, aimed=0, fixed=0)
     for k, e in enumerate(RC_PPM):
         bases, ppm = CLOCKS[1][0], (e, -8.0)
         s = linked_pair(seed=171 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260)
@@ -1191,10 +1260,11 @@ def test_rc_lf_clock():
         aimed = aimed_closures(s)
         worst['trip'] = max(worst['trip'], max(lat)); worst['release'] = max(worst['release'], max(rel))
         worst['aimed'] = max(worst['aimed'], max(aimed))
+        count['random'] += len(lat); count['aimed'] += len(aimed)
         assert s.cmd('latency', 8000) == 0
         lat, _, _ = closure_cycle(s, 8, rng, fixed=8000)
         assert all(0 <= x - 8000 <= 120 for x in lat), (e, lat)  # age_us error e * age: a few us
-        worst['fixed'] = max(worst['fixed'], max(lat) - 8000)
+        worst['fixed'] = max(worst['fixed'], max(lat) - 8000); count['fixed'] += len(lat)
         assert s.ss('lateTrips') == 0 and s.ps('linked')
         # Sniff: first-link timeout 3 s of the probe's clock, then woken within one sniff period.
         s = Sim(seed=181 + k, bases=bases, ppm=ppm)
@@ -1220,9 +1290,10 @@ def test_rc_lf_clock():
     report['rc_lf_clock'] = dict(ppm=list(RC_PPM), trip_max_us=worst['trip'], aimed_max_us=worst['aimed'],
                                  release_max_us=worst['release'], fixed_latency_excess_max_us=worst['fixed'])
     print('PASS: probe on an RC LF clock (+-500, +-2000 ppm): heartbeats on the scaled 100 ms grid, READY steady, '
-          'every ACKWIN answered; 92 closures trip within %d us (aimed %d us), release within %d us, fixed-latency '
-          'trips at most %d us late; first-link timeout, waking from sniff and an OTA work.'
-          % (worst['trip'], worst['aimed'], worst['release'], worst['fixed']))
+          'every ACKWIN answered; %d random closures trip within %d us and release within %d us, %d aimed closures '
+          'trip within %d us, %d fixed-latency trips at most %d us late; first-link timeout, waking from sniff and an '
+          'OTA work.' % (count['random'], worst['trip'], worst['release'], count['aimed'], worst['aimed'],
+                         count['fixed'], worst['fixed']))
 
 
 def main():
@@ -1238,6 +1309,7 @@ def main():
     test_pair_command()
     test_ota_under_loss()
     test_ota_closure_phase()
+    test_ota_closure_at_result()
     test_ota_corrupted()
     test_rollback()
     test_reply_margin()

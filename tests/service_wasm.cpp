@@ -90,12 +90,12 @@ EXPORT(svcFrame) unsigned svcFrame(unsigned type, unsigned flags, unsigned trig,
   return m.type | body << 8 | (m.type == LINK_T_ACK ? unsigned(m.u.ack.rflags) << 16 : 0u);
 }
 EXPORT(svcPoll) void svcPoll(unsigned nowUs) { link.poll(nowUs); }
-// One loop() pass (station.ino): the policy sees the link counters, then the link gets the
-// service flag for its ACKs. busy: an upload or a restart runs. Returns the EV_* bits.
+// One loop() pass (station.ino): the link gets the service flag of the previous pass for its
+// ACKs, then the policy sees the link counters, so a phase change reaches the ACKs one pass
+// later. busy: an upload or a restart runs. Returns the EV_* bits.
 EXPORT(svcLoop) unsigned svcLoop(unsigned nowMs, unsigned busy) {
-  const uint8_t ev = svc.update(link.stats.framesOk, link.stats.serviceHolds, nowMs, busy != 0);
   link.setService(svc.serviceMode());
-  return ev;
+  return svc.update(link.stats.framesOk, link.stats.serviceHolds, nowMs, busy != 0);
 }
 EXPORT(svcRequest) void svcRequest(unsigned nowMs) { svc.request(nowMs); }
 EXPORT(svcBeginUpdate) unsigned svcBeginUpdate() { return svc.beginUpdate(); }

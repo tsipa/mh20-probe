@@ -299,8 +299,9 @@ that never ends. It does **not** count in standby, so sleeps of any length need 
 a probe stuck in standby is not caught; for an unconfirmed image the 120 s trial reset
 covers that only while its timer still works. The bootloader starts the watchdog before it
 jumps to a trial image, so a trial image that hangs, even before its own `main()`, resets
-and uses up one trial per hang. A confirmed image is started without it and arms it in
-`main()`. Details: [firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md).
+and uses up one trial per hang. This covers hangs before the image's first station reply:
+that reply confirms the image, and after it a hang only resets the probe, with no rollback.
+A confirmed image is started without it and arms it in `main()`. Details: [firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md).
 
 **Reset reason.** HELLO carries `reset_reason` = `SysCtrlResetSourceGet()`:
 
@@ -378,8 +379,10 @@ its flashes in service mode.
 - **Fixed-latency mode at the station** (`probe latency <us>`): the station can delay its
   output so that the total latency becomes a constant. It subtracts the frame's `age_us`
   and air time from a fixed budget (default 8 ms). The budget must exceed the worst case
-  above; 12 ms also covers one lost TRIGGERED and the recalibration case. Later frames trip
-  at once and are counted as late.
+  above; 12 ms also covers one lost TRIGGERED and the recalibration case. A TRIGGERED frame
+  with a valid `age_us` that arrives after edge + budget trips at once and is counted as
+  late; a closure without an edge estimate (saturated `age_us`, or seen only in a HELLO,
+  HEARTBEAT, RELEASED or OTA frame) also trips at once but is not counted.
 - **Reply windows:**
   - The probe listens 3 ms from the end of its frame, its TX->RX turnaround included. The
     station's sync word must arrive inside that window.
@@ -398,13 +401,13 @@ from the CC1310 datasheet scaled to the Ebyte figures (RX 9 mA, TX 32 mA at 14 d
 |---|---|
 | SNIFF: standby about 0.7 µA (RCOSC_LF: close to the crystal figure, VERIFY), plus 12 ms of RX (about 8–9 mA) every 60 s | about 2.5 µA |
 | ACTIVE: 10 heartbeats/s, each 3.52 ms of TX at 10 dBm (about 20 mA) plus about 1 ms of radio start-up; a 3 ms reply window (about 9 mA) on every 5th; the LED flashes | about 0.85 mA |
-| Service blink, on top of ACTIVE for the first 2 minutes of service mode | about 1–1.5 mA more (LED 2–3 mA at 50 % duty, not measured) |
+| Service blink, on top of ACTIVE for 2 minutes after each rise of the service flag (entering service mode, and again after a re-link or restart while it stays on) | about 1–1.5 mA more (LED 2–3 mA at 50 % duty, not measured) |
 
 A CR2477 (about 1000 mAh nominal) therefore lasts at most about 49 days of continuous
 ACTIVE time. Its usable capacity under 20 mA pulses is lower, because these cells are
 specified for much smaller loads, and the voltage under load (which LOWBAT reports) falls
-first; plan for 4 to 6 weeks. The service blink costs at most about 0.05 mAh per entry into
-service mode; service mode itself costs the probe practically nothing more (its ACKs are one
+first; plan for 4 to 6 weeks. The service blink costs at most about 0.05 mAh per rise of the
+service flag; service mode itself costs the probe practically nothing more (its ACKs are one
 byte longer), also when a forgotten page
 keeps it on for hours.
 In SNIFF only, the battery life is limited by self-discharge. On a module that has the DC/DC
@@ -524,9 +527,12 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   BOOT or OFF; in SERVICE it restarts the idle timer.
 - **Idle timer.** Every authenticated request (page, status poll, upload chunk) restarts it;
   an upload or a restart in progress holds it. Unauthenticated requests do not count.
-- **Reply flag.** `loop()` passes the phase to the link (`setService()`) once per pass, so the
-  ACKs carry LINK_R_SERVICE from the next reply window after the gesture (within about 0.5 s,
-  the CONTACT heartbeats keep their reply windows) and lose it within 0.5 s of the end.
+- **Reply flag.** `loop()` passes the phase to the link (`setService()`) at the top of each
+  pass, before the policy update, so the flag follows one pass later. The pass that enters
+  SERVICE also starts the Wi-Fi, which blocks `loop()` (up to a few seconds; the radio task
+  keeps running), so the ACKs carry LINK_R_SERVICE from the next reply window after the Wi-Fi
+  start (within about 0.5 s of it; the CONTACT heartbeats keep their reply windows). At the end
+  the flag goes the same way, within about 0.5 s after the Wi-Fi stop.
 - **Outputs and link.** The phase decides neither READY nor the outputs nor waking. Only the
   link calls and the output drive run under the link lock; no Wi-Fi, web, serial or NVS work
   does.
@@ -571,7 +577,8 @@ See `ProbeImageFormat.h`.
    erased when the first byte for it arrives. An unanswered request is repeated; after 20
    in a row the transfer fails with TIMEOUT. One round takes about 16 ms, so 32 KiB takes
    about 11 s. From the first OTA_DATA until the verdict (step 4 and
-   [Boot selection](#boot-selection)) READY is low and the station shows PROBE_UPDATE.
+   [Boot selection](#boot-selection)) READY is low and the station shows PROBE_UPDATE,
+   except around a contact closure (step 5).
 4. When the last byte has arrived, the probe checks the header for that slot and the body
    CRC against the header and the offer. If both match, it writes `seq` = running seq + 1
    and `pending`, sends OTA_RESULT OK 3 times, and resets. Every OTA_RESULT (failures
@@ -580,9 +587,12 @@ See `ProbeImageFormat.h`.
    itself on the first station reply (not a WAKE).
 5. A contact closure during OTA aborts the transfer at once and is handled as TRIGGERED;
    the station leaves the transfer, READY returns with the trip, and the update is offered
-   again after the release. A closure during the OK results delays the reset until after
-   RELEASED. OTA_ABORT ends the transfer without a result; SLEEP in an OTA window goes
-   straight to sniff.
+   again after the release. A closure after the last byte (while the probe checks the image
+   or sends its results) is reported the same way, but the transfer is not repeated: the
+   probe sends its 3 results again after the RELEASED repeats (with CONTACT if the closure
+   lasts 10 s), and after OK it resets only once they and the release are out. READY is low
+   again from the first OK the station hears until the verdict. OTA_ABORT ends the transfer
+   without a result; SLEEP in an OTA window goes straight to sniff.
 
 ### Boot selection
 
@@ -600,7 +610,10 @@ Recovery from a bad image takes at most three trials, about 6 minutes, after whi
 previous image runs again. A trial image must hear a station reply to confirm, so this also
 covers an image whose transmitter does not work (the station never hears it, although the
 image still hears the station's WAKEs), one whose receiver does not work, and one that
-hangs (the watchdog resets it, one trial per hang).
+hangs before its first station reply (the watchdog resets it, one trial per hang). The
+first reply confirms the image, so a fault that shows only later (a hang after it, or a
+feature that does not work) is not rolled back: install a fixed image with another update
+while the image still links, or over JTAG.
 
 The station judges the update from SLOT_B and TRIAL in the probe's frames, because the
 version is only in HELLO. The new image runs from the slot that was written. Frames from that

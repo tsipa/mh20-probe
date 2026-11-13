@@ -9,7 +9,7 @@
 #define PROBE_LED_PERIOD_US         1000000u  /* 1 Hz flash while active, contact open */
 #define PROBE_LED_PERIOD_CLOSED_US   200000u  /* ~5 Hz while the contact is closed */
 #define PROBE_LED_PERIOD_SERVICE_US  200000u  /* service mode: 100 ms on, 100 ms off */
-#define PROBE_SERVICE_BLINK_US    120000000u  /* ... for the first 2 minutes of service mode */
+#define PROBE_SERVICE_BLINK_US    120000000u  /* ... for 2 minutes after each rise of the service flag */
 #define PROBE_BATTERY_PERIOD_US    60000000u
 #define PROBE_OTA_RETRY_LIMIT            20u
 
@@ -20,7 +20,7 @@
 #define TX_LEAD_HOT_US      200u
 #define TX_LEAD_COLD_US    1000u
 #define TX_LEAD_MAX_US    20000u  /* larger measurements are treated as platform glitches */
-#define RESULT_REPEATS        3u  /* every OTA_RESULT is sent this many times back to back */
+#define RESULT_REPEATS        3u  /* every OTA_RESULT is sent this many times back to back (again after a closure) */
 /* CC13x0 flash rows tolerate only a limited number of program operations between erases;
    a failing confirm write is not retried forever on the same header row. */
 #define CONFIRM_TRIES         3u
@@ -165,7 +165,10 @@ static void contact_update(probe_core_t *c, const probe_event_t *ev, uint32_t no
     c->contact = true; c->releasing = c->unsettled = !closed;
     c->edge_us = first; c->open_since_us = c->unsettled_us = c->edge_last_us = last;
     c->trig_count++; c->burst = 0;
-    c->released_left = c->result_left = 0;
+    c->released_left = 0;
+    /* Pending OTA_RESULT repeats start again and follow the RELEASED ones (active_next): the
+       station still hears the result, and the reset after OK still waits for them. */
+    if (c->result_left) c->result_left = RESULT_REPEATS;
     c->ota_active = false;  /* a closure aborts OTA at once; the slot stays unbootable */
     c->next_hb_us = first + k->trigger_slow_us; c->hb_count = 0; c->led_next_us = now;
     /* There are no reply windows until trigger_slow_us: after that the station gets at
@@ -422,8 +425,9 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
       if (age > (int32_t)hold) c->edge_us = now - hold;
     }
   }
-  if (c->result_left) return tx_result(c, now, cold);
+  /* RELEASED before OTA_RESULT: results kept across a closure never delay the release. */
   if (c->released_left) return tx_released(c, now, cold);
+  if (c->result_left) return tx_result(c, now, cold);
   if (c->reboot_pending && !c->contact) return do_reboot(c);
   if (c->ota_active) {
     const size_t n = link_encode_ota_req(c->act.tx, c->id.probe_id, c->seq, flags(c), c->ota_slot, c->ota_offset,

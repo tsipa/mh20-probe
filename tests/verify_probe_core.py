@@ -1115,22 +1115,35 @@ def test_ota_lead_after_erase():
 
 
 def test_ota_reboot_deferred():
-    """A closure during the OK results: TRIGGERED first, reset only after the release."""
-    s = ota_sim()
-    img = new_image()
-    st = OtaStation(img)
-    s.boot(0)
-    while s.pending().type != pl.OTA_RESULT:
-        s.step(st)
-    k = s.pending().t + 1000
-    s.edge(k, k + 30 * MS)
-    assert s.run(k + 2 * S, st) == 2
-    ok = s.tx(pl.OTA_RESULT)
-    assert not ok and [a for a in s.acts if a.aborted][0].type == pl.OTA_RESULT
-    tr, rel = s.tx(pl.TRIGGERED), s.tx(pl.RELEASED)
-    assert tr[0].t == k + IRQ and len(rel) == 3 and s.reboot_t == rel[2].te
-    assert s.u('boot') == 2 | 1 << 8 | 0xFF << 16  # the verified image is pending: trial boot
-    assert_untouched(s)
+    """A closure during the OK results: TRIGGERED first; the three OK results start again
+    after the RELEASED repeats (or with CONTACT once the closure lasts trigger_slow_us), and
+    the reset follows the release and the results."""
+    slow = 10 * S  # trigger_slow_us
+    for hold in (30 * MS, 12 * S):
+        s = ota_sim()
+        img = new_image()
+        st = OtaStation(img)
+        s.boot(0)
+        while s.pending().type != pl.OTA_RESULT:
+            s.step(st)
+        k = s.pending().t + 1000
+        s.edge(k, k + hold)
+        assert s.run(k + hold + 2 * S, st) == 2
+        assert [a for a in s.acts if a.aborted][0].type == pl.OTA_RESULT  # the first OK, on air
+        tr, rel, res = s.tx(pl.TRIGGERED), s.tx(pl.RELEASED), s.tx(pl.OTA_RESULT)
+        assert tr[0].t == k + IRQ and len(rel) == 3 and [r.m['status'] for r in res] == [pl.OTA_OK] * 3
+        assert res[1].t == res[0].te and res[2].t == res[1].te and res[0].m['fw'] == V2
+        if hold < slow:
+            # Released first: the results do not delay the RELEASED repeats.
+            assert res[0].t == rel[2].te and s.reboot_t == res[2].te
+            assert not any(r.flags & pl.F_CONTACT for r in res)
+        else:
+            # Closed for longer than trigger_slow_us: the results go out with CONTACT, the
+            # reset still waits for the release.
+            assert k + slow <= res[0].t < k + slow + 200 * MS and res[2].te < rel[0].t
+            assert all(r.flags & pl.F_CONTACT for r in res) and s.reboot_t == rel[2].te
+        assert s.u('boot') == 2 | 1 << 8 | 0xFF << 16  # the verified image is pending: trial boot
+        assert_untouched(s)
 
 
 def test_hello_until_linked(base):
@@ -1300,6 +1313,11 @@ def test_service_blink_limit(base):
     rise2 = [a for a in s.acts if a.kind == TX_A and a.win and a.t == T1 + 500 * MS][0].te
     check_flashes(s.acts, rise + SERVICE_BLINK, rise2)  # the plain ACK changed nothing visible
     check_fast(s.acts, rise2, s.now() - 100 * MS)
+    # The new blink time is 2 minutes too: fast until then, the normal flashes after it.
+    s.run(rise2 + SERVICE_BLINK + 8 * S, flagged_acker())
+    check_fast(s.acts, rise2, rise2 + SERVICE_BLINK - 100 * MS)
+    assert any(a.led for a in s.acts if a.kind == SLEEP_A and rise2 + SERVICE_BLINK - S <= a.t < rise2 + SERVICE_BLINK)
+    check_flashes(s.acts, rise2 + SERVICE_BLINK, s.now())
     # The flag stays set for 40 minutes, longer than the 2^31 us reach of since(): still the
     # normal flashes after the wrap.
     s.ff(rise2 + 40 * 60 * S, flagged_acker())

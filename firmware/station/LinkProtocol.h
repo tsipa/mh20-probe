@@ -154,7 +154,7 @@ enum {
 #define LINK_RELEASED_REPEATS       3u
 #define LINK_TRIAL_CONFIRM_US       120000000u /* unconfirmed image resets after 120 s */
 #define LINK_STATION_WAKE_GAP_US    3500u    /* station listens between WAKE frames */
-#define LINK_STATION_REPLY_US       1000u    /* station reply must start within this */
+#define LINK_STATION_REPLY_US       1000u    /* target for the station reply start (limit about 1.7 ms, see replyDeadline()) */
 #define LINK_STATION_READY_TIMEOUT_US 350000u /* READY drops without a valid probe frame */
 #define LINK_STATION_REWAKE_US      1000000u /* then resume WAKE after this much silence */
 
