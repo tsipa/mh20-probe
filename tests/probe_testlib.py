@@ -73,7 +73,7 @@ _PROBE_BODY = {
     HELLO: ('<BBHIBbB', ('flags', 'trig', 'battery', 'fw', 'reset', 'rssi', 'proto')),
     HEARTBEAT: ('<BBHb', ('flags', 'trig', 'battery', 'rssi')),
     TRIGGERED: ('<BBHB', ('flags', 'trig', 'age', 'burst')),
-    RELEASED: ('<BBHB', ('flags', 'trig', 'closed_ms', 'repeat')),
+    RELEASED: ('<BBHBH', ('flags', 'trig', 'closed_ms', 'repeat', 'age')),  # protocol 3: + age_us
     OTA_RESULT: ('<BBI', ('flags', 'status', 'fw')),
 }
 

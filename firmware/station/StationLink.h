@@ -16,9 +16,10 @@
 // mode and reports it back to the probe with setService() (LINK_R_SERVICE in every ACK to a
 // frame that carries LINK_F_RFLAGS, which probes of protocol 2 and later set in every frame).
 // READY is high only while the paired probe is linked and actually monitoring for the
-// machine: it is low under `probe hold`, from the moment `probe sleep` is entered, and
-// while an update runs (station serving OTA_DATA or probe frames with LINK_F_OTA) until its
-// verdict after the probe's reset is known. The station is deaf for up to 10.9 ms per
+// machine: it is low under `probe hold`, from the moment `probe sleep` is entered, while an
+// update runs (station serving OTA_DATA or probe frames with LINK_F_OTA) until its verdict
+// after the probe's reset is known, and while a late-trip error is latched (closeContact():
+// a trip reported too late, or with no known contact edge, until lateHoldUs after a release). The station is deaf for up to 10.9 ms per
 // OTA_DATA reply, so trip latency during an update would exceed the documented budget.
 //
 // Time is the free-running 32-bit microsecond counter. All comparisons use signed
@@ -48,12 +49,13 @@ struct Config {
   // Fallback when txDone() never comes: longest station frame (OTA_DATA, 10.88 ms) plus
   // a synthesizer calibration (0.8 ms) plus margin.
   uint32_t txTimeoutUs = 15000;
-  // Fixed-latency trip mode, off by default. The contact output of a TRIGGERED closure is
-  // asserted at edge + latencyBudgetUs, with edge = frame end - air time - age_us, so the
-  // machine sees a constant delay. A TRIGGERED frame with a valid age that arrives after
-  // edge + budget (e.g. the first one was lost) trips at once and is counted in
-  // Stats::lateTrips; a closure without an edge estimate (saturated age_us, or seen only in
-  // a HELLO, HEARTBEAT, RELEASED or OTA frame) trips at once and is not counted.
+  // Fixed-latency trip mode, off by default. The contact output of a timed closure (a
+  // TRIGGERED, or the RELEASED of a missed closure from a protocol 3 probe, with a valid
+  // age_us) is asserted at edge + latencyBudgetUs, with edge = frame end - air time - age_us,
+  // so the machine sees a constant delay. Such a frame that arrives after edge + budget (e.g.
+  // the first one was lost) trips at once and is counted in Stats::lateTrips; a closure
+  // without an edge estimate (saturated age_us, or seen only in a HELLO, HEARTBEAT, OTA frame
+  // or the 5-byte RELEASED of an older probe) trips at once and is not counted.
   bool fixedLatency = false;
   uint32_t latencyBudgetUs = 8000;
   // Fixed-latency mode only: a release that arrives before the delayed trip still yields
@@ -62,6 +64,13 @@ struct Config {
   // Service gesture: the paired probe's contact seen closed this long without a release or
   // a link loss in between.
   uint32_t serviceHoldUs = 60000000u;
+  // Late-trip error (see Link::lateError): a new trip shown to the machine more than lateUs
+  // after its contact edge (in fixed-latency mode more than the budget, if that is longer),
+  // or with no edge estimate, holds READY low until the contact has been seen open for
+  // lateHoldUs (less than 2^31 us, like every timer here). lateUs = 0 turns the error off (the
+  // host tests of the other contact rules use that).
+  uint32_t lateUs = LINK_STATION_LATE_US;
+  uint32_t lateHoldUs = LINK_STATION_LATE_HOLD_US;
 };
 
 constexpr uint32_t LATENCY_MIN_US = 1000, LATENCY_MAX_US = 60000;
@@ -87,7 +96,8 @@ inline uint32_t replyDeadline(uint32_t endUs, uint8_t probeType) {
 
 // Link part of the display/serial state code (DisplayPanel.h); the sketch adds its
 // platform faults (radio missing, service mode, output guard).
-enum State : uint8_t { ST_NO_LINK = 0, ST_READY = 1, ST_TOUCH = 2, ST_HOLD = 3, ST_SLEEP = 4, ST_PAUSED = 5, ST_UPDATE = 6 };
+enum State : uint8_t { ST_NO_LINK = 0, ST_READY = 1, ST_TOUCH = 2, ST_HOLD = 3, ST_SLEEP = 4, ST_PAUSED = 5, ST_UPDATE = 6,
+                      ST_LATE = 7 };
 
 enum OtaState : uint8_t { OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED };
 // otaStatus holds the last OTA_RESULT status (LINK_OTA_*) or one of these station verdicts.
@@ -102,6 +112,7 @@ struct Stats {
   uint32_t losses = 0;       // READY (link) high -> low transitions
   uint32_t txTimeouts = 0, lateTrips = 0, updatesOk = 0, updatesFailed = 0;
   uint32_t serviceHolds = 0; // completed service gestures (one per hold)
+  uint32_t lateErrors = 0;   // late-trip errors latched (Link::lateError)
 };
 
 // What the station knows about the paired probe.
@@ -188,7 +199,12 @@ class Link {
   bool armed = false;           // update armed
   uint8_t otaState = OTA_IDLE, otaSlot = 0, otaStatus = OTA_ST_NONE;
   uint32_t otaOffset = 0, otaSize = 0;  // progress: end of the last chunk sent, image size
-  uint32_t lastLatencyUs = 0;   // last TRIGGERED closure: estimated contact edge -> output
+  uint32_t lastLatencyUs = 0;   // last timed closure: estimated contact edge -> output
+  // Late-trip error, latched by closeContact(): READY stays low until the contact has been seen
+  // open for cfg.lateHoldUs (each new closure restarts that wait from its release). Only begin()
+  // (a station restart) clears it otherwise; unpairing or commands do not.
+  bool lateError = false;
+  uint32_t lateTripUs = 0;      // edge -> output of the closure that latched it (0: edge unknown)
   // The last reply was an ACK to a contact-open HEARTBEAT: the probe sends nothing for
   // about 100 ms unless the contact closes, so the sketch may recalibrate the radio.
   bool lastReplyQuiet = false;
@@ -236,12 +252,13 @@ class Link {
   bool updating() const {
     return otaState == OTA_TRANSFER || otaState == OTA_VERIFY || (probe.flags & LINK_F_OTA);
   }
-  bool ready(uint32_t now) const { return linked(now) && !hold && !sleepMode && !updating(); }
+  bool ready(uint32_t now) const { return linked(now) && !hold && !sleepMode && !updating() && !lateError; }
   State state(uint32_t now) const {
     const bool isLinked = linked(now);
     if (hold && isLinked) return ST_HOLD;
     if (ready(now)) return contact(now) ? ST_TOUCH : ST_READY;
     if (sleepMode) return ST_SLEEP;
+    if (isLinked && lateError) return ST_LATE;
     if (isLinked && updating()) return ST_UPDATE;
     if (suspended) return ST_PAUSED;
     return ST_NO_LINK;
@@ -255,6 +272,17 @@ class Link {
   // it has already counted). For the display and the serial status.
   uint32_t serviceHeldUs() const {
     return holdRun && !holdDone ? holdLastUs - holdSinceUs : 0;
+  }
+  // The late-trip limit in force: lateUs, or the fixed-latency budget if that is longer.
+  uint32_t lateLimitUs() const {
+    return cfg.fixedLatency && cfg.latencyBudgetUs > cfg.lateUs ? cfg.latencyBudgetUs : cfg.lateUs;
+  }
+  // Time until a latched late-trip error clears; 0 while the contact has not been seen open
+  // since the closure (the wait has not started) or once it is due (poll() clears it).
+  uint32_t lateLeftUs(uint32_t now) const {
+    if (!lateError || !lateTimer) return 0;
+    const int32_t d = since(lateClearAt, now);
+    return d > 0 ? uint32_t(d) : 0u;
   }
 
   // ---- Radio events -------------------------------------------------------------------
@@ -306,16 +334,20 @@ class Link {
         // A RELEASED with a new trig_count (while linked) means the whole closure was
         // missed: report it as a trip; the next RELEASED repeat (same count) opens again.
         const auto &r = m.u.released;
+        // Protocol 3 probes say how old the closure is (age_us), so its trip is timed as well.
         const bool missed = probe.trigKnown && !fresh && r.trig_count != probe.trigCount;
+        lateUnseen(r.trig_count);
         probe.trigCount = r.trig_count; probe.trigKnown = true;
         verify(flags, fresh);
-        if (missed) closeContact(endUs, false, 0); else openContact(endUs);
+        if (missed) closeContact(endUs, r.age_us != 0xFFFFu, endUs - link_airtime_us(f[0]) - r.age_us);
+        else openContact(endUs);
         break;
       }
       case LINK_T_OTA_REQ:
         // OTA frames carry no trig_count; the probe only runs OTA with the contact open.
         if (flags & LINK_F_CONTACT) closeContact(endUs, false, 0);
         serviceHold(endUs, fresh);
+        lateRelease(endUs);
         otaRequest(m, endUs);
         return act;  // answered whether or not ACKWIN is set
       case LINK_T_OTA_RESULT:
@@ -325,6 +357,7 @@ class Link {
       default: break;
     }
     serviceHold(endUs, fresh);
+    lateRelease(endUs);
     // The probe left OTA mode without a result we heard (timeout, contact closure).
     if (otaState == OTA_TRANSFER && m.type != LINK_T_OTA_RESULT && !(flags & LINK_F_OTA)) otaState = OTA_IDLE;
     if (flags & LINK_F_ACKWIN) reply(m.type, m.seq, rssi, endUs);
@@ -350,6 +383,7 @@ class Link {
     if (tripPending && reached(now, tripAt)) tripPending = false;
     if (holding && reached(now, holdUntil)) holding = false;
     if (tripRecent && reached(now, lastTripAt + cfg.minTripUs)) tripRecent = false;
+    if (lateTimer && reached(now, lateClearAt)) lateError = lateTimer = false;
     if (rxHold && reached(now, rxHoldUntil)) rxHold = false;
     const bool isLinked = linked(now);
     if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; }
@@ -382,6 +416,7 @@ class Link {
     else if (wakingNow) at(rxHold ? rxHoldUntil : nextWakeAt);
     if (tripPending) at(tripAt);
     if (holding) at(holdUntil);
+    if (lateTimer) at(lateClearAt);
     if (hasRx) at(lastRxUs + (linked(now) ? cfg.readyTimeoutUs : cfg.rewakeUs));
     return best;
   }
@@ -430,11 +465,14 @@ class Link {
   bool verifyRestarted = false;  // OTA_VERIFY: the probe has restarted since OTA_RESULT OK
   bool holdRun = false, holdDone = false;  // service hold running / already counted
   uint32_t holdSinceUs = 0, holdLastUs = 0;
+  bool lateTimer = false;                  // lateError: the contact has been seen open, it clears at lateClearAt
+  uint32_t lateClearAt = 0;
 
   void forget() {
     probe = ProbeInfo();
     hasRx = false;
     contactState = tripPending = holding = tripRecent = holdRun = false;
+    lateTimer = false;  // a late-trip error stays; its wait restarts at the next frame showing the contact open
     if (otaState != OTA_DONE && otaState != OTA_FAILED) otaState = OTA_IDLE;
   }
 
@@ -460,11 +498,12 @@ class Link {
   // and the first frame after READY dropped resync the count instead of comparing it.
   void statusContact(uint32_t now, uint8_t flags, uint8_t trigCount, bool resync) {
     const bool counted = probe.trigKnown && !resync && trigCount != probe.trigCount;
+    lateUnseen(trigCount);
     probe.trigCount = trigCount; probe.trigKnown = true;
     if ((flags & LINK_F_CONTACT) || counted) closeContact(now, false, 0);
     else openContact(now);
   }
-  // timed: edgeUs is a valid estimate of the contact edge (TRIGGERED, unsaturated age).
+  // timed: edgeUs is a valid estimate of the contact edge (TRIGGERED, or the RELEASED of a missed closure from a protocol 3 probe, with an unsaturated age).
   void closeContact(uint32_t now, bool timed, uint32_t edgeUs) {
     if (contactState) return;
     // Still shown from a held trip pulse, or a delayed trip of an earlier closure (released
@@ -474,6 +513,7 @@ class Link {
     const bool shown = contact(now) || delayed;
     contactState = true;
     ++stats.closures;
+    lateTimer = false;  // a late-trip error clears only lateHoldUs after the next release
     uint32_t outAt = delayed ? tripAt : now;
     if (timed) {
       const uint32_t due = edgeUs + cfg.latencyBudgetUs;
@@ -484,6 +524,32 @@ class Link {
       lastLatencyUs = outAt - edgeUs;
     }
     if (cfg.fixedLatency && !shown) { lastTripAt = outAt; tripRecent = true; }
+    // Late-trip error: the machine sees this trip (a new edge on its input) later than the
+    // limit (lateLimitUs()) after the contact closed, or nobody knows when that was (HELLO,
+    // HEARTBEAT, OTA frames, an older probe's 5-byte RELEASED, or age_us saturated: 65.5 ms or
+    // more, or a contact the probe found already closed). The position it latched may be
+    // wrong: READY drops and stays low (lateRelease()). edgeUs is at most 65.5 ms + air time
+    // before now, so the signed difference cannot overflow. A trip still shown from the
+    // previous closure (held pulse, pending delayed trip) is no new edge for the machine.
+    if (!shown && cfg.lateUs) {
+      if (!timed || since(outAt, edgeUs) > int32_t(lateLimitUs())) {
+        lateError = true; lateTripUs = timed ? outAt - edgeUs : 0u;
+        ++stats.lateErrors;
+      }
+    }
+  }
+  // A latched late-trip error waits for a release of its own. A trig_count that changed without
+  // a closure seen here (the first frame after the link lapsed, a HELLO: resynced, not counted)
+  // means the probe closed and released while we could not hear it: that release time is
+  // unknown, so the wait restarts from this frame (lateRelease() re-arms it at its end).
+  void lateUnseen(uint8_t trigCount) {
+    if (lateError && probe.trigKnown && trigCount != probe.trigCount) lateTimer = false;
+  }
+  // After every valid frame of the paired probe (now = its end): a latched late-trip error
+  // starts its wait at the first frame that shows the contact open (and again after each
+  // further closure); poll() clears it lateHoldUs later.
+  void lateRelease(uint32_t now) {
+    if (lateError && !contactState && !lateTimer) { lateTimer = true; lateClearAt = now + cfg.lateHoldUs; }
   }
   void openContact(uint32_t now) {
     if (!contactState) return;

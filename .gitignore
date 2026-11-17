@@ -10,6 +10,8 @@ __pycache__/
 # Local tools, editor state and build products
 _tools/
 *.kicad_prl
+# temporary board of probe.py step (deleted after the export)
+hardware/probe_cc1310/*-3d.kicad_pcb
 *.lck
 *.dsn
 *.ses
@@ -23,11 +25,14 @@ _tools/
 !hardware/pcb/fab/*.zip
 !hardware/probe_cc1310/fab/*.zip
 
-# Probe board part data (tools/fetch_parts.sh): keep only the two parts the footprints are built from
-# (C5333979 E70-433MT14S: component.json, datasheet.pdf = Ebyte manual, model.step, Ebyte PcbLib; C2904906 MCX-KE jack)
+# Probe board part data (tools/fetch_parts.sh): keep only the parts the footprints are built from
+# (C5333979 E70-433MT14S: component.json, datasheet.pdf = Ebyte manual, model.step, Ebyte PcbLib;
+# C2979175 MYOUNG MY-2477-02 CR2477 holder; C116899 Hirose DF13C-2P-1.25V(21); C7542041 Kinghelm KH-MCX-KE-STM SMD MCX jack)
 hardware/probe_cc1310/sources/parts/*
 !hardware/probe_cc1310/sources/parts/index.tsv
 !hardware/probe_cc1310/sources/parts/C5333979/
-!hardware/probe_cc1310/sources/parts/C2904906/
+!hardware/probe_cc1310/sources/parts/C2979175/
+!hardware/probe_cc1310/sources/parts/C116899/
+!hardware/probe_cc1310/sources/parts/C7542041/
 hardware/probe_cc1310/sources/parts/*/response.json
 hardware/probe_cc1310/sources/parts/*/lcsc.json

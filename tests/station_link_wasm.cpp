@@ -92,6 +92,9 @@ unsigned outputs(unsigned now) {
 }
 unsigned deadline(unsigned now) { return link.nextDeadline(now); }
 EXPORT(state) unsigned state(unsigned now) { return link.state(now); }
+EXPORT(lateLeft) unsigned lateLeft(unsigned now) { return link.lateLeftUs(now); }
+// Late-trip error limits (Config::lateUs, 0 = off; Config::lateHoldUs).
+EXPORT(lateCfg) void lateCfg(unsigned us, unsigned holdUs) { link.cfg.lateUs = us; link.cfg.lateHoldUs = holdUs; }
 EXPORT(replyBy) unsigned replyBy() { return lastReplyBy; }
 unsigned command(unsigned code, unsigned arg) { return link.apply(StationLink::Command(code), arg); }
 unsigned parse() { return StationLink::parseCommand(reinterpret_cast<const char *>(lineBuf), parsedArg); }
@@ -194,7 +197,7 @@ unsigned stat(unsigned k) {
     case 4: return s.acks; case 5: return s.sleeps; case 6: return s.offers; case 7: return s.otaData;
     case 8: return s.aborts; case 9: return s.closures; case 10: return s.losses; case 11: return s.txTimeouts;
     case 12: return s.lateTrips; case 13: return s.updatesOk; case 14: return s.updatesFailed;
-    case 15: return s.serviceHolds;
+    case 15: return s.serviceHolds; case 16: return s.lateErrors;
     case 20: return link.paired; case 21: return link.pairedId; case 22: return link.pairGeneration;
     case 23: return link.waking(); case 24: return link.sleepMode; case 25: return link.hold;
     case 26: return link.suspended; case 27: return link.armed; case 28: return link.otaState;
@@ -206,6 +209,7 @@ unsigned stat(unsigned k) {
     case 44: return p.batteryMv; case 45: return unsigned(int(p.rssi)); case 46: return unsigned(int(p.probeRssi));
     case 47: return p.proto; case 48: return p.resetReason;
     case 49: return link.service; case 50: return link.serviceHeldUs();
+    case 51: return link.lateError; case 52: return link.lateTripUs;
     default: return 0xDEADBEEFu;
   }
 }

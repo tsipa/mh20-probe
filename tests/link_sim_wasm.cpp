@@ -206,6 +206,7 @@ struct ProbeSim {
   T last_tx_start;
   bool armed;               // contact input armed (pull-up + edge interrupt)
   bool edge_seen; T edge_first_t, edge_t;  // edges since the last event: first and last
+  bool edge_at_arm;         // ... and the first one is the arm edge (main.c edge_at_arm)
   T busy; bool reboot_req;
   uint8_t last_mode, last_flags;
   bool led;                 // LED level (action led_on)
@@ -264,7 +265,8 @@ void probe_event(T t, probe_ev_kind_t kind, bool frame) {
   ev.kind = kind; ev.now_us = plocal(t);
   ev.contact_closed = armed && contact_level;
   ev.edge_seen = P.edge_seen; ev.edge_us = plocal(P.edge_t); ev.edge_first_us = plocal(P.edge_first_t);
-  P.edge_seen = false;
+  ev.edge_at_arm = P.edge_seen && P.edge_at_arm;
+  P.edge_seen = P.edge_at_arm = false;
   ev.tx_start_us = plocal(P.last_tx_start);
   ev.rssi = (int8_t)LINK_RSSI_NONE;
   if (frame) { ev.rx = P.rxbuf; ev.rx_len = P.rxlen; ev.rssi = (int8_t)param[P_RSSI_PROBE]; }
@@ -283,9 +285,9 @@ void probe_event(T t, probe_ev_kind_t kind, bool frame) {
 }
 
 // main.c contact_arm(true): a contact that already reads closed once the pull-up has
-// settled counts as an edge at the arm time (probe_core.h, edge_seen).
+// settled counts as an edge at the arm time (probe_core.h, edge_seen, edge_at_arm).
 void probe_arm_edge(T t) {
-  P.edge_seen = true; P.edge_first_t = P.edge_t = t;
+  P.edge_seen = P.edge_at_arm = true; P.edge_first_t = P.edge_t = t;
   rec(t, R_EDGE, 2u | (uint32_t)contact_level);  // b1: synthetic edge on arming
 }
 
@@ -362,7 +364,7 @@ void probe_boot(T t) {
   P.plat.ctx = nullptr; P.plat.flash = flash; P.plat.flash_erase = f_erase; P.plat.flash_program = f_program;
   P.plat.battery_mv = f_battery; P.plat.reboot = f_reboot;
   probe_init(&P.core, &P.cfg, &P.plat, &P.ident);
-  P.alive = true; P.radio_off = true; P.edge_seen = false; P.last_mode = 0xFF;
+  P.alive = true; P.radio_off = true; P.edge_seen = P.edge_at_arm = false; P.last_mode = 0xFF;
   probe_radio_idle();
   P.armed = true;  // app_init() arms the input before the BOOT event
   if (contact_level) probe_arm_edge(t);
@@ -681,7 +683,7 @@ void handle(const Event &e) {
       contact_level = !contact_level;
       rec(t, R_EDGE, contact_level);
       if (!P.alive || !P.armed) return;  // disarmed: the edge is not seen
-      if (!P.edge_seen) P.edge_first_t = t;
+      if (!P.edge_seen) { P.edge_first_t = t; P.edge_at_arm = false; }
       P.edge_seen = true; P.edge_t = t;
       const probe_action_t &a = P.core.act;
       if ((a.kind == PROBE_ACT_SLEEP || a.abort_on_contact) && !P.contact_pending) {
@@ -846,6 +848,7 @@ unsigned station_stat(unsigned k) {
     case 42: return S.svc.phase; case 43: return S.link.service; case 44: return s.serviceHolds;
     case 45: return S.svc.idleLeftMs(smillis(now_t)); case 46: return S.link.serviceHeldUs();
     case 47: return p.proto; case 48: return S.requests;
+    case 49: return s.lateErrors; case 50: return S.link.lateError; case 51: return S.link.lateTripUs;
     default: return 0xDEADBEEFu;
   }
 }

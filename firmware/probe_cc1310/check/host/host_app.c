@@ -19,7 +19,7 @@ HOST_EXPORT(app_run) uint32_t h_app_run(uint32_t t_ms, uint32_t n) {
   return i;
 }
 /* The current event: 0 kind, 1 edge_seen, 2 edge_first_us, 3 edge_us, 4 contact_closed,
-   5 now_us. */
+   5 now_us, 6 edge_at_arm. */
 HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
   switch (i) {
     case 0: return (uint32_t)h_ev.kind;
@@ -27,6 +27,7 @@ HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
     case 2: return h_ev.edge_first_us;
     case 3: return h_ev.edge_us;
     case 4: return h_ev.contact_closed;
+    case 6: return h_ev.edge_at_arm;
     default: return h_ev.now_us;
   }
 }

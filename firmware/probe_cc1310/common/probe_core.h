@@ -57,9 +57,9 @@ typedef struct {
   uint32_t sniff_window_us;
   uint32_t first_link_timeout_us;  /* after boot / WAKE: no station reply -> sniff */
   uint32_t link_timeout_us;        /* once linked: no station reply -> sniff */
-  uint32_t trigger_burst_us;
-  uint32_t trigger_slow_period_us;
-  uint32_t trigger_slow_us;
+  uint32_t trigger_burst_frames;   /* TRIGGERED back to back after a closure (at least 1) */
+  uint32_t trigger_slow_period_us; /* then one TRIGGERED per period until trigger_slow_us after */
+  uint32_t trigger_slow_us;        /* the edge (0: none), then heartbeats with CONTACT */
   uint32_t release_debounce_us;
   uint32_t released_repeats;
   uint32_t trial_confirm_us;       /* trial still unconfirmed this long after boot -> reset;
@@ -101,11 +101,17 @@ typedef struct {
      then reports edge_seen with edge_first_us = edge_us = the arm time. A contact that
      closed while the input was disarmed (sniff) is thus a new closure on the first armed
      action, which aborts it if abort_on_contact. The core times a new closure (age_us, the
-     burst and repeat phases) from edge_first_us and restarts the release debounce at
-     edge_us, so bounces within one event neither shorten age_us nor end the debounce. */
+     optional slow repeats and the first CONTACT heartbeat slot; the burst is counted in
+     frames) from edge_first_us and restarts the release debounce at edge_us, so bounces
+     within one event neither shorten age_us nor end the debounce. */
   bool edge_seen;
   uint32_t edge_us;       /* time of the most recent contact edge (valid if edge_seen) */
   uint32_t edge_first_us; /* time of the FIRST contact edge since the previous event (valid if edge_seen) */
+  /* edge_first_us is the arm time of a contact that already read closed when the input was
+     armed, not a real edge: when the contact closed is unknown, so a closure that starts with
+     it sends TRIGGERED with age_us saturated (0xFFFF) and the station cannot take it for a
+     timely trip (a reset during a touch, a contact closed while asleep). */
+  bool edge_at_arm;
   uint32_t tx_start_us;   /* start of the last transmission (TX_DONE / RX_* after a TX) */
   const uint8_t *rx;      /* PROBE_EV_RX_FRAME: frame bytes, rx[0] = length byte */
   uint8_t rx_len;         /* bytes in rx (rx[0] + 1 when complete) */
@@ -143,7 +149,7 @@ typedef struct {
 typedef enum {
   PROBE_MODE_SNIFF = 0,  /* asleep; short RX every sniff_period_us */
   PROBE_MODE_ACTIVE,     /* linked or linking; heartbeats */
-  PROBE_MODE_TRIGGERED,  /* contact closed: TRIGGERED burst / slow repeats / heartbeats */
+  PROBE_MODE_TRIGGERED,  /* contact closed: TRIGGERED burst, then heartbeats with CONTACT */
   PROBE_MODE_RELEASING,  /* contact open, debouncing or repeating RELEASED */
   PROBE_MODE_OTA         /* receiving an image */
 } probe_mode_t;
@@ -165,6 +171,7 @@ typedef struct {
   bool reboot_pending, rebooted, tx_cold;
   bool trial_expired;      /* trial time is up; the reset waits for the end of a closure */
   bool unsettled;          /* contact opened and has not been quiet and closed since */
+  bool edge_unknown;       /* the current closure has no real edge time (edge_at_arm): age_us = 0xFFFF */
   bool slow_step, tx_slow; /* this step / the step that issued the TX used the flash */
   bool service;            /* LINK_R_SERVICE from the last ACK; cleared in sniff */
   bool svc_on;             /* service blink: current LED level */

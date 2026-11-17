@@ -3,9 +3,9 @@
 # It covers most common Chinese parts (the ones sold on AliExpress too), with drawings.
 #
 # Usage:
-#   fetch_parts.sh                  download the probe board's special parts (E70-433MT14S module,
-#                                   MCX jack) and search for the related ones (other MCX-KE jacks,
-#                                   CC1310 modules, JST GH J3/J4 sockets) and download the relevant hits
+#   fetch_parts.sh                  download the probe board's special parts (E70-433MT14S module, SMD MCX
+#                                   jack, CR2477 holder, DF13 header) and search for the related ones (other
+#                                   MCX jacks, CC1310 modules, CR2477 holders, DF13 headers) and download the relevant hits
 #   fetch_parts.sh search WORDS...  list matching library parts: C-number, MPN, maker, package
 #   fetch_parts.sh get C123 [...]   download the given parts
 #   fetch_parts.sh bom [BOM.csv]    check every LCSC number in the BOM (default ../bom.csv), including the
@@ -49,10 +49,10 @@ DEFAULT_TARGETS=(
   $'MCX\t(^|[-_ |])MCX-?K\tMMCX|BGA|SIP-|SMT-|QFN'
   $'CC1310\tCC1310|E70\t(^|[| ])V?QFN|RGZ|RHB|RSM'
   $'E70-433\tE70\t^$'
-  $'SM04B-GHS-TB\tSM04B-?GHS\t^$'
-  $'SM02B-GHS-TB\tSM02B-?GHS\t^$'
+  $'CR2477\t2477\t^$'
+  $'DF13C-2P\tDF13C?-2P\t^$'
 )
-DEFAULT_PARTS=(C5333979 C2904906)   # E70-433MT14S (the probe module), HJ-MCX009 MCX-KE jack (J1)
+DEFAULT_PARTS=(C5333979 C7542041 C2979175 C116899)   # E70-433MT14S (U1), KH-MCX-KE-STM (J1), MY-2477-02 (BT1), DF13C-2P-1.25V(21) (J3/J4)
 
 for tool in curl python3; do
   command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }

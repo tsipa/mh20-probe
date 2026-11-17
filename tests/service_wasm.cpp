@@ -78,7 +78,7 @@ EXPORT(svcFrame) unsigned svcFrame(unsigned type, unsigned flags, unsigned trig,
     case LINK_T_HELLO: n = link_encode_hello(frame, PID, seq++, f, t, 3000, 0x01000002u, 0, -60); break;
     case LINK_T_HEARTBEAT: n = link_encode_heartbeat(frame, PID, seq++, f, t, 3000, -60); break;
     case LINK_T_TRIGGERED: n = link_encode_triggered(frame, PID, seq++, f, t, 900, 0); break;
-    case LINK_T_RELEASED: n = link_encode_released(frame, PID, seq++, f, t, 40, 0); break;
+    case LINK_T_RELEASED: n = link_encode_released(frame, PID, seq++, f, t, 40, 0, 0xFFFFu); break;
     default: return 0xDEADu;
   }
   const StationLink::Action &a = link.feed(frame, n, endUs, -55);

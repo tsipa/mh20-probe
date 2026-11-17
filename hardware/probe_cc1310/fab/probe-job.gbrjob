@@ -11,11 +11,11 @@
     "ProjectId": {
       "Name": "probe",
       "GUID": "70726f62-652e-46b6-9963-61645f706362",
-      "Revision": "P2"
+      "Revision": "P3"
     },
     "Size": {
-      "X": 20.35,
-      "Y": 21.85
+      "X": 49.05,
+      "Y": 49.05
     },
     "LayerNumber": 2,
     "BoardThickness": 1.6,

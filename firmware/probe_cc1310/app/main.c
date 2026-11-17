@@ -4,7 +4,8 @@
 // Loop: probe_step() returns an action (SLEEP, TX, RX); execute() runs it to completion and
 // produces the next event. Everything runs in main(); interrupt callbacks only set flags and
 // timestamps:
-//   - contact edge (PIN driver callback): edge_pending, edge_first_us, edge_last_us;
+//   - contact edge (PIN driver callback): edge_pending, edge_first_us, edge_last_us (and
+//     edge_at_arm cleared when it starts a new batch);
 //   - radio (RF driver callback): rf_done, rf_tx_done, rf_tx_end_us, tx_vdds_min;
 //   - timer (ClockP callback): clk_fired.
 // The watchdog (board/wdt_ops.h) is fed once per loop step and around flash erases, so a
@@ -91,8 +92,9 @@ static PIN_Handle pins;
 static bool contact_armed;
 /* Edges since the last event (make_event): the first edge time is kept for the closure time
    of a new closure (probe_event_t.edge_first_us), the latest for the release debounce
-   (edge_us). A bouncing closure thus keeps the time of its first edge. */
-static volatile bool edge_pending;
+   (edge_us). A bouncing closure thus keeps the time of its first edge. edge_at_arm: the first
+   edge is the arm time of a contact that already read closed (probe_event_t.edge_at_arm). */
+static volatile bool edge_pending, edge_at_arm;
 static volatile uint32_t edge_first_us, edge_last_us;
 
 static const PIN_Config pin_list[] = {
@@ -134,7 +136,7 @@ static uint32_t edge_timestamp(void) {
 static void contact_cb(PIN_Handle h, PIN_Id id) {
   (void)h; (void)id;
   const uint32_t t = edge_timestamp();
-  if (!edge_pending) edge_first_us = t;
+  if (!edge_pending) { edge_first_us = t; edge_at_arm = false; }
   edge_last_us = t;
   edge_pending = true;
 }
@@ -160,7 +162,7 @@ static void contact_arm(bool on) {
     PIN_setConfig(pins, PIN_BM_PULLING, id | PIN_PULLDOWN);
   }
   uintptr_t key = HwiP_disable();
-  edge_pending = false;
+  edge_pending = edge_at_arm = false;
   HwiP_restore(key);
   contact_armed = on;
   if (!on) return;
@@ -168,7 +170,7 @@ static void contact_arm(bool on) {
   key = HwiP_disable();
   if (!edge_pending && PIN_getInputValue(id) == 0) {
     edge_first_us = edge_last_us = now_us();
-    edge_pending = true;
+    edge_pending = edge_at_arm = true;
   }
   HwiP_restore(key);
 }
@@ -523,7 +525,8 @@ static void make_event(probe_event_t *ev, probe_ev_kind_t kind, bool frame) {
   ev->edge_seen = edge_pending;
   ev->edge_first_us = edge_first_us;
   ev->edge_us = edge_last_us;
-  edge_pending = false;
+  ev->edge_at_arm = edge_pending && edge_at_arm;
+  edge_pending = edge_at_arm = false;
   HwiP_restore(key);
   ev->now_us = now_us();
   ev->contact_closed = contact_closed();

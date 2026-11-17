@@ -19,9 +19,9 @@ If this text and the headers disagree, the headers win and this text must be fix
 |---|---|---|
 | Sleep | Wakes every 60 s and listens for 12 ms. Contact input is disarmed. | No link. Repeats WAKE (paused in station maintenance, until its restart, and after `probe sleep`, until `probe wake` or `probe hold`). |
 | Activation | Hears WAKE for its id (or broadcast) and answers HELLO at once. Repeats HELLO every 100 ms until a station reply arrives. If the contact is already closed, TRIGGERED goes first. | Repeats WAKE until a valid probe frame arrives. |
-| Active, contact open | HEARTBEAT with the contact state at 10 Hz. Every 5th one opens a 3 ms reply window. | Answers each reply window (ACK, SLEEP or OTA_OFFER). READY is high, except under `probe hold`, `probe sleep` or during an update. |
-| Contact closes | Sends TRIGGERED at once. Back-to-back for 1 s, then every 20 ms up to 10 s, then 10 Hz heartbeats with CONTACT set. | Trips on the first TRIGGERED (or on any frame with CONTACT set, or a new trig_count). |
-| Contact opens | After 2 ms of stable open, sends RELEASED 3 times, then 10 Hz heartbeats. | Clears the trip. |
+| Active, contact open | HEARTBEAT with the contact state at 10 Hz. Every 5th one opens a 3 ms reply window. | Answers each reply window (ACK, SLEEP or OTA_OFFER). READY is high, except under `probe hold`, `probe sleep`, during an update or after a late trip (see [Timing budget](#timing-budget)). |
+| Contact closes | Sends TRIGGERED at once, 5 back to back (about 19 ms), then 10 Hz heartbeats with CONTACT set. | Trips on the first TRIGGERED (or on any frame with CONTACT set, or a new trig_count). |
+| Contact opens | After 2 ms of stable open, sends RELEASED 3 times, then 10 Hz heartbeats. | Clears the trip (after a late trip READY and the loop stay off until 2 minutes after the release). |
 | Off | SLEEP command, or no station reply for 30 s (3 s right after a wake), puts it back to sleep. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
 | Service mode | Contact held closed for 60 s (a long trip for the machine). From the next ACK on it blinks fast (100 ms on, 100 ms off) for 2 minutes, then flashes as usual again; everything else is unchanged. | Turns its Wi-Fi service mode on and sets LINK_R_SERVICE in its ACKs. READY, outputs and waking as usual. Wi-Fi off again after 10 minutes without a web request. |
 
@@ -45,7 +45,8 @@ Both radios must match exactly.
 | CRC | CRC-16/CCITT-FALSE in software over the length byte, header and body. Sent high byte first |
 | TX power | Probe +10 dBm (the E70-433MT14S draws an estimated 20 mA in TX at 10 dBm from the CC1310's LDO; Ebyte: 32 mA TX at 14 dBm, 9 mA RX). Station about +10 dBm (CC1101 PATABLE 0xC0) |
 
-Air time is (4 + 4 + 1 + L) × 160 µs. Examples: HEARTBEAT (L = 13) takes 3.52 ms, WAKE
+Air time is (4 + 4 + 1 + L) × 160 µs. Examples: HEARTBEAT (L = 13) takes 3.52 ms, RELEASED (L = 15)
+3.84 ms, WAKE
 (L = 9) 2.88 ms, OTA_DATA with 48 data bytes (L = 59) 10.88 ms.
 
 CC1310 settings come from SmartRF Studio: the proprietary 50 kbps 2-GFSK PHY, retuned to
@@ -75,8 +76,8 @@ Probe → station frames:
 |---|---|
 | HELLO 0x01 | flags, trig_count, battery mV (u16), fw_version (u32), reset_reason, rssi of the WAKE, protocol version |
 | HEARTBEAT 0x02 | flags, trig_count, battery mV (u16), rssi of the last station frame |
-| TRIGGERED 0x03 | flags, trig_count, age_us (u16, contact edge → start of this frame, saturating), burst (frame index since the edge, saturating) |
-| RELEASED 0x04 | flags, trig_count, closed_ms (u16, saturating), repeat (0..2) |
+| TRIGGERED 0x03 | flags, trig_count, age_us (u16, contact edge → start of this frame, saturating; 0xFFFF also when the edge time is unknown: a contact found closed when the input was armed), burst (frame index since the edge, saturating) |
+| RELEASED 0x04 | flags, trig_count, closed_ms (u16, saturating), repeat (0..2), age_us (u16, as in TRIGGERED; protocol 3, absent in older probes) |
 | OTA_REQ 0x05 | flags, slot, offset (u24), fw_version of the image being received |
 | OTA_RESULT 0x06 | flags, status, fw_version |
 
@@ -103,7 +104,9 @@ air time (3.04 ms; 3.20 ms with the flags byte). A 2-byte ACK means "no flags".
 
 ### Protocol versions
 
-The protocol is 2 (`LINK_PROTO_VERSION`); HELLO carries the probe's value. A station must keep
+The protocol is 3 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
+3 the `age_us` field of RELEASED, the 5-frame TRIGGERED burst and `age_us` 0xFFFF for a contact
+found closed at arming); HELLO carries the probe's value. A station must keep
 talking to, and updating, probe images older than itself, and a probe image must keep working
 with a newer station:
 
@@ -115,6 +118,8 @@ with a newer station:
   (a probe that stayed linked across a station restart). OTA frames are unchanged, so it can
   be updated as before. It just does not blink in service mode.
 - A protocol 2 probe with an older station gets 2-byte ACKs, read as "no flags".
+- A protocol 3 RELEASED is 2 bytes longer; older stations ignore the extra field. A new station
+  reads a 5-byte RELEASED (protocol 1 and 2) as "age unknown".
 - An unpaired station pairs with any protocol from `LINK_PROTO_MIN_VERSION` (1) on, newer
   ones included.
 
@@ -126,24 +131,24 @@ to.
 
 ### Hardware interface
 
-The probe board (P2, [hardware/probe_cc1310](../hardware/probe_cc1310/)) uses a CC1310 module
-rather than a bare chip, so the RF matching and the 24 MHz crystal come ready-made. The module is the Ebyte **E70-433MT14S**: CC1310F128RSM (4 × 4 mm package,
+The probe board (P3, a round board of 49 mm diameter, [hardware/probe_cc1310](../hardware/probe_cc1310/))
+uses a CC1310 module rather than a bare chip, so the RF matching and the 24 MHz crystal come ready-made. The module is the Ebyte **E70-433MT14S**: CC1310F128RSM (4 × 4 mm package,
 DIO0–DIO9, 128 KiB flash), 10 × 10 mm, 20 castellated pads, a 24 MHz crystal, **no 32.768 kHz
-crystal** and no RF connector (the antenna connects to a pad). The battery is off the board,
-on a connector. Ebyte's factory UART firmware is erased the
+crystal** and no RF connector (the antenna connects to a pad). The CR2477 cell sits on the board
+in a side-loading holder (BT1). Ebyte's factory UART firmware is erased the
 first time the module is programmed over cJTAG (read it out first, see the
 [firmware README](../firmware/probe_cc1310/README.md#reading-the-factory-firmware-before-the-first-erase)).
 
 What to order and what to solder by hand (details in the
 [board README](../hardware/probe_cc1310/README.md)):
 
-- **Order from JLCPCB:** the PCB with **Economic PCBA** of the ten small parts: C1-C3, R1, R2, Q1,
-  D1, D2 and the two JST GH sockets J3 (probe) and J4 (battery). The files are in
-  `hardware/probe_cc1310/fab`.
+- **Order from JLCPCB:** the PCB with **Economic PCBA** of the twelve parts on the front: BT1 (CR2477
+  holder), J1 (SMD MCX jack), J3 and J4 (Hirose DF13 2-pin: probe switch and probe LED), C1-C3, R1,
+  R2, Q1, D1, D2. The files are in `hardware/probe_cc1310/fab`.
 - **Solder by hand:** U1, the E70-433MT14S module (JLCPCB offers it only in Standard PCBA, which
-  costs about $35 more per order), then J1, the through-hole MCX antenna jack.
-- **Buy separately:** the E70 module and the MCX jack, JST GH 1.25 mm cables (4-pin for the probe,
-  2-pin for the battery), a CR2477 cell and holder, and a 433 MHz antenna with an MCX plug.
+  costs about $35 more per order).
+- **Buy separately:** the E70 module, two Hirose DF13 2-pin cables, a CR2477 cell, and a 433 MHz
+  antenna with an MCX plug.
 
 Pin assignment, in `firmware/probe_cc1310/board/board.h`:
 
@@ -169,17 +174,17 @@ left floating").
 
 | Signal | Notes |
 |---|---|
-| CONTACT | To the probe's switch through ESD protection and 1 kΩ, with 1 nF at the DIO; the other side of the switch to GND. The internal pull-up is enabled only while the probe is active; in sleep the pin is pulled down and its interrupt is off, so a closed contact draws nothing. |
-| LED | To the probe LED through 330 Ω; driven high to light. |
+| CONTACT | To the probe's switch (J3, pin 1; pin 2 GND) through ESD protection and 1 kΩ, with 1 nF at the DIO. The internal pull-up is enabled only while the probe is active; in sleep the pin is pulled down and its interrupt is off, so a closed contact draws nothing. |
+| LED | To the probe LED (J4, pin 1 anode; pin 2 GND) through 330 Ω; driven high to light. |
 | Programming | Pads J2 on the back of the board: VDD, RST, TCK, TMS, TXD, GND (2 × 3, 2.54 mm). The pad arrangement is in the [board README](../hardware/probe_cc1310/README.md); wiring and tools in the [firmware README](../firmware/probe_cc1310/README.md#programming-cjtag). |
-| Battery | CR2477 (3 V, about 1000 mAh) off the board. The CC1310 battery monitor (BATMON) measures VDDS, so no divider is needed. The reported voltage is the one under TX load (see ACTIVE). |
+| Battery | CR2477 (3 V, about 1000 mAh) in BT1 on the board; it slides out sideways. The CC1310 battery monitor (BATMON) measures VDDS, so no divider is needed. The reported voltage is the one under TX load (see ACTIVE). |
 
 Build options that describe the module (defaults in `board/board.h`; details and how to find
 the right values in the [firmware README](../firmware/probe_cc1310/README.md#the-e70-433mt14s-board)):
 
 | Option | Default | Meaning |
 |---|---|---|
-| `BOARD_LF_RCOSC` | 1 | LF clock from the internal RC oscillator RCOSC_LF (CCFG SCLK_LF), calibrated against the 24 MHz crystal by TI's power driver at every radio start: about ±500 ppm. 0 = a 32.768 kHz crystal on pads 9/10 (not fitted on P2). The RTC (the core's time base, every sleep) runs from it; the RX windows, the TX→RX chaining and air times run on the radio timer (24 MHz crystal) and stay exact. |
+| `BOARD_LF_RCOSC` | 1 | LF clock from the internal RC oscillator RCOSC_LF (CCFG SCLK_LF), calibrated against the 24 MHz crystal by TI's power driver at every radio start: about ±500 ppm. 0 = a 32.768 kHz crystal on X32K_Q1/Q2 (pads 10/9; not fitted on P2/P3, the pads are left unconnected). The RTC (the core's time base, every sleep) runs from it; the RX windows, the TX→RX chaining and air times run on the radio timer (24 MHz crystal) and stay exact. |
 | `BOARD_DCDC` | 0 | 0 = the CC1310's global LDO only. 1 = its DC/DC converter, which needs an inductor the Ebyte manual does not mention; enabled without it, the chip resets in a loop. The LDO costs about 1.5 times the radio current (see [Power estimate](#power-estimate-to-be-measured)). |
 | `BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE` | 0, 1 | RF front end in `CMD_PROP_RADIO_DIV_SETUP`: differential with external bias, TI's reference design. The E70's real setting is not documented (VERIFY on the bench). |
 
@@ -215,8 +220,11 @@ other frame, or no frame, means sleep again.
 whenever the probe leaves SNIFF. A contact that already reads closed once the pull-up has
 settled counts as a contact edge at the arm time (`edge_seen` in `probe_core.h`), because a
 closed contact gives no edge after arming. It is a new closure: TRIGGERED goes out first,
-timed from the arm time, and the station never sees a HELLO without CONTACT from a probe
-whose contact is closed.
+and the station never sees a HELLO without CONTACT from a probe whose contact is closed. When
+the contact closed is unknown (it may have closed during sniff, or before a reset during a
+touch), so the platform flags that edge (`edge_at_arm`) and the closure's TRIGGERED and
+RELEASED frames carry `age_us` 0xFFFF: the station cannot take it for a timely trip and
+latches its late-trip error (see [Station](#station)).
 
 **HELLO until linked.** After boot or WAKE, and until the first station reply arrives, every
 heartbeat slot (100 ms) carries a HELLO with ACKWIN instead of a HEARTBEAT. A HELLO that
@@ -228,7 +236,7 @@ reset reason, within the first-link timeout instead of one sniff period later.
 with the 3 s first-link timeout and sends HELLO at once. A station that is already on
 therefore links at once. After an OTA reboot, this is also how the station sees the new
 version. If the contact is closed at reset, or when a WAKE activates the probe, TRIGGERED
-goes first (see above) and HELLO takes the first CONTACT heartbeat slot, 10 s later.
+goes first (see above) and HELLO takes the first CONTACT heartbeat slot, 100 ms later.
 
 **ACTIVE (contact open).**
 
@@ -264,10 +272,16 @@ radio actions, their timing and the contact handling are the same.
 - The platform reports the first and the last contact edge since the previous step
   (`edge_first_us`, `edge_us`). `age_us` is the time from the **first** edge of the closure
   to the start of the frame, so bounces do not shorten it.
-- For 1 s it sends TRIGGERED back to back, with no reply windows. Then it sends one every
-  20 ms until 10 s after the edge. After that it sends 10 Hz heartbeats with CONTACT set,
-  and reply windows return. Because there are no reply windows for those 10 s, the link
-  deadline moves to at least edge + 10 s + 3 s.
+- It sends 5 TRIGGERED back to back (`LINK_TRIGGER_BURST_FRAMES`, about 19 ms with the
+  radio staying on). The probe's bulk capacitor (C4, 470 µF) carries this burst; the CR2477
+  cannot supply the TX current (about 20 mA) continuously once its internal resistance has
+  grown (cold, part used). Then nothing until one heartbeat period after the edge, then
+  10 Hz heartbeats with CONTACT set and their reply windows (every 5th). OTA_RESULT repeats
+  kept across the closure wait for that first heartbeat slot. The link deadline moves to at
+  least edge + 100 ms + 3 s. A closure whose burst is lost entirely reaches the station with
+  the first CONTACT heartbeat, about 100 ms late: the station then latches its late-trip
+  error. (A probe built with `LINK_TRIGGER_SLOW_US` > 0 sends one TRIGGERED every
+  `LINK_TRIGGER_SLOW_PERIOD_US` until then; the default is 0, no slow repeats.)
 - If the contact bounces open and closed again before the release debounce completes,
   this is the same closure. One edge whose level already reads open again (a contact
   shorter than the interrupt latency) still counts as a closure: one TRIGGERED, then the
@@ -275,13 +289,15 @@ radio actions, their timing and the contact handling are the same.
 
 **RELEASING.** An opening edge starts a 2 ms debounce; every further edge restarts it from
 the **last** edge. If the contact is still open after it, the probe sends RELEASED three
-times back to back (repeat 0, 1, 2) and returns to ACTIVE. The first heartbeat follows
+times back to back (repeat 0, 1, 2) and returns to ACTIVE. Each RELEASED carries the
+closure's `age_us`: a closure shorter than one frame sends only one TRIGGERED, and if that is
+lost the station times the closure from the RELEASED instead. The first heartbeat follows
 100 ms later. A new closure at any time goes straight to TRIGGERED.
 
 Chatter: from the first opening edge until the contact has read closed with no edge for
 20 ms, a closure is "unsettled". If the input keeps toggling and the release is still not
 debounced 20 ms after that first opening edge, the closed-contact schedule goes on
-(TRIGGERED repeats, CONTACT heartbeats with reply windows, the link timeout), so noise on
+(the rest of the TRIGGERED burst, CONTACT heartbeats with reply windows, the link timeout), so noise on
 the input cannot silence the probe. While a closure is unsettled, edges do not abort its
 heartbeats. RELEASED follows once the input has been open for 2 ms.
 
@@ -326,7 +342,7 @@ those of the probe's LF clock (`probe_config_t`).
 | Pattern | When | How |
 |---|---|---|
 | One short flash per second | Active (linking or linked), contact open | The heartbeat nearest to the 1 s grid is sent with the LED on: one frame plus its reply window, 4–9 ms (`led_period_us`). |
-| Short flashes, about 5 per second | Contact closed (TRIGGERED burst, slow repeats, CONTACT heartbeats) | One frame every 200 ms (`led_period_closed_us`). |
+| Short flashes, about 5 per second | Contact closed (TRIGGERED burst, CONTACT heartbeats) | One frame every 200 ms (`led_period_closed_us`). |
 | One flash per second, about 10–16 ms | Receiving an update (OTA), also in service mode | One OTA_REQ with its 6 ms window and the OTA_DATA reply. |
 | Even blink, 100 ms on / 100 ms off | The last ACK carried LINK_R_SERVICE (station in service mode), contact open or closed, for 2 minutes from the ACK that set the flag | Replaces the two flash patterns above (not the OTA flash). The level flips at the first action at least half a period (100 ms) after the last flip, at a heartbeat or HELLO already after a quarter period, so in the 10 Hz heartbeat rhythm every heartbeat flips it (`led_period_service_us` = 200 ms; 0 turns it off). After `service_blink_us` (120 s, the last field of `probe_config_t`; 0 = while the flag is set) the patterns above return although the flag stays set. |
 | Off | SNIFF (asleep), no battery | |
@@ -376,13 +392,30 @@ its flashes in service mode.
   carries it trips after about 11.3 ms. A closure in the 0.15 ms between the first OTA_REQ
   and the station's decision sees READY drop right after it. Arm updates while the
   machine is not probing.
+- **Late-trip error at the station** (`LINK_STATION_LATE_US` 20 ms,
+  `LINK_STATION_LATE_HOLD_US` 2 minutes): a new trip that the station shows the machine more
+  than 20 ms after its contact edge (frame end − air time − `age_us`; in fixed-latency mode
+  more than the budget, if that is longer), or with no edge estimate (`age_us` saturated or
+  unknown, or the closure seen only in a HELLO, HEARTBEAT, OTA frame or an old probe's
+  RELEASED), latches an error: READY drops with the trip and stays low until the contact has
+  been seen open for 2 minutes; each new closure restarts that wait from its own release, also
+  one the station could not hear (during a link lapse, seen by a changed `trig_count`), from
+  the first frame after it. It does not clear by itself earlier; unpairing,
+  `probe hold`/`sleep`/`wake` leave it, only a station restart clears it. The machine thus
+  sees a failed measurement instead of a position latched too late. The worst cases above
+  stay below the limit; a trip heard only from the fifth frame of the burst (the first four
+  lost) ends about 19.4 ms after the edge with the 0.2 ms hot TX lead the co-simulation
+  assumes, but about 22.6 ms with a 1 ms lead (not measured on the CC1310), and then latches
+  the error as well. Status: state `LATE_TRIP`, display LATE TRIP with the seconds left,
+  `probe status` and `/status` (`lateError`, `lateLeft`).
 - **Fixed-latency mode at the station** (`probe latency <us>`): the station can delay its
   output so that the total latency becomes a constant. It subtracts the frame's `age_us`
   and air time from a fixed budget (default 8 ms). The budget must exceed the worst case
   above; 12 ms also covers one lost TRIGGERED and the recalibration case. A TRIGGERED frame
   with a valid `age_us` that arrives after edge + budget trips at once and is counted as
   late; a closure without an edge estimate (saturated `age_us`, or seen only in a HELLO,
-  HEARTBEAT, RELEASED or OTA frame) also trips at once but is not counted.
+  HEARTBEAT, OTA frame or an old probe's RELEASED) also trips at once but is not counted. Both
+  also go through the late-trip error check above.
 - **Reply windows:**
   - The probe listens 3 ms from the end of its frame, its TX->RX turnaround included. The
     station's sync word must arrive inside that window.
@@ -401,12 +434,32 @@ from the CC1310 datasheet scaled to the Ebyte figures (RX 9 mA, TX 32 mA at 14 d
 |---|---|
 | SNIFF: standby about 0.7 µA (RCOSC_LF: close to the crystal figure, VERIFY), plus 12 ms of RX (about 8–9 mA) every 60 s | about 2.5 µA |
 | ACTIVE: 10 heartbeats/s, each 3.52 ms of TX at 10 dBm (about 20 mA) plus about 1 ms of radio start-up; a 3 ms reply window (about 9 mA) on every 5th; the LED flashes | about 0.85 mA |
+| Touch: 5 TRIGGERED back to back (about 19 ms at about 20 mA), then CONTACT heartbeats as in ACTIVE | about 0.4 mAs (0.1 µAh) per touch on top of ACTIVE |
 | Service blink, on top of ACTIVE for 2 minutes after each rise of the service flag (entering service mode, and again after a re-link or restart while it stays on) | about 1–1.5 mA more (LED 2–3 mA at 50 % duty, not measured) |
 
+**Peak current and the cell.** The average is within the CR2477's rating (Renata CR2477N:
+1.0 mA standard, 2.5 mA maximum continuous discharge), the 20 mA frames are not: under load
+VDD = cell voltage − 20 mA × the cell's internal resistance, which makers do not specify for
+the CR2477 and which grows in the cold and as the cell is used (TI SWRA349 measured CR2032s
+going from about 10 Ω to tens and hundreds of ohms). C1 (100 µF ceramic, about 45 µF at 3 V)
+covers only about 1 ms of a frame; C4 (470 µF MnO2 tantalum, no DC-bias loss) carries every
+frame and most of the 19 ms burst, so the cell supplies mainly the average current. Estimated
+largest cell resistance at which VDD stays at 2.0 V (in brackets 1.8 V, the CC1310's minimum),
+3.0 V open circuit, a touch at the worst moment of ACTIVE (the average current has already
+lowered the capacitors): with C1 alone about 60 Ω (90 Ω) for the heartbeats and 50 Ω (60 Ω)
+for a touch; with C4 about 930 Ω (1.1 kΩ) for the heartbeats and 230 Ω (410 Ω) for a touch.
+Beyond that a touch resets the probe; its closure is then found closed after the reset (age
+unknown), so the station latches its late-trip error instead of reporting a wrong position.
+More capacitance or a shorter burst would raise the touch limit (a second 470 µF about
+590 Ω (790 Ω); 3 frames about 470 Ω (670 Ω), but 3 frames no longer cover the worst cases of
+the timing budget). A burst of continuous TX (the 1 s of back-to-back TRIGGERED of earlier
+images) would need about 40 mF and is therefore gone: a touch is 5 frames, the rest goes in
+CONTACT heartbeats.
+
 A CR2477 (about 1000 mAh nominal) therefore lasts at most about 49 days of continuous
-ACTIVE time. Its usable capacity under 20 mA pulses is lower, because these cells are
-specified for much smaller loads, and the voltage under load (which LOWBAT reports) falls
-first; plan for 4 to 6 weeks. The service blink costs at most about 0.05 mAh per rise of the
+ACTIVE time. Its usable capacity is somewhat lower, because these cells are specified for
+smaller loads, and the voltage under load (which LOWBAT reports) falls first; plan for 4 to 6
+weeks. C4's leakage (typically below 1 µA at 3 V, VERIFY) adds to SNIFF. The service blink costs at most about 0.05 mAh per rise of the
 service flag; service mode itself costs the probe practically nothing more (its ACKs are one
 byte longer), also when a forgotten page
 keeps it on for hours.
@@ -452,7 +505,9 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   - an update runs: from the station's first OTA_DATA reply (or any probe frame with the
     OTA flag) until its verdict after the probe's restart (display UPDATE, state
     `PROBE_UPDATE`). The station is deaf for 10.88 ms per OTA_DATA reply, so the latency
-    budget does not hold then. `probe update off` ends the wait for a verdict.
+    budget does not hold then. `probe update off` ends the wait for a verdict;
+  - a late-trip error is latched (see [Timing budget](#timing-budget)): until the contact
+    has been seen open for 2 minutes (state `LATE_TRIP`).
 
   Both outputs are also inactive (READY low, loop open) when the radio task has not run for
   100 ms, under the output guard of `MachineOutputs.h`, in station maintenance (until the
@@ -494,7 +549,7 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | Command | Effect |
   |---|---|
   | `probe help` | Lists the probe commands. |
-  | `probe status` | Link, probe, frame and radio counters, update and fixed-latency state, `service_flag` and `service_holds`. |
+  | `probe status` | Link, probe, frame and radio counters, update and fixed-latency state, the late-trip error (limit in force, hold, seconds left, count, last latency), `service_flag` and `service_holds`. |
   | `probe sleep` | READY drops at once; SLEEP is sent in the next reply window; no WAKE until `probe wake` or `probe hold`. |
   | `probe wake` | Normal operation: wake the probe, outputs follow it. Also ends `probe hold`. |
   | `probe hold` | Keep the probe awake but leave READY low and the loop open. Also ends `probe sleep` (the station wakes the probe again). |
@@ -589,8 +644,9 @@ See `ProbeImageFormat.h`.
    the station leaves the transfer, READY returns with the trip, and the update is offered
    again after the release. A closure after the last byte (while the probe checks the image
    or sends its results) is reported the same way, but the transfer is not repeated: the
-   probe sends its 3 results again after the RELEASED repeats (with CONTACT if the closure
-   lasts 10 s), and after OK it resets only once they and the release are out. READY is low
+probe sends its 3 results again after the RELEASED repeats (with CONTACT at the first
+CONTACT heartbeat slot, 100 ms after the edge, if the contact is still closed then), and after
+OK it resets only once they and the release are out. READY is low
    again from the first OK the station hears until the verdict. OTA_ABORT ends the transfer
    without a result; SLEEP in an OTA window goes straight to sniff.
 

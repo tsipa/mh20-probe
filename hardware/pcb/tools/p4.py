@@ -363,8 +363,8 @@ def print_pdf(front, back, out, title, board_bottom_mm):
         c.drawString(33 * mm, ph - (yh - 3) * mm, '50 mm')
         c.saveState(); c.translate(19 * mm, ph - 92 * mm); c.rotate(90); c.drawString(0, 0, '50 mm'); c.restoreState()
         c.save()
-        page.merge_page(PdfReader(io.BytesIO(buf.getvalue())).pages[0])
-        w.add_page(page)
+        dst = w.add_page(page)                 # pypdf 7 merges only into a page that belongs to a writer
+        dst.merge_page(PdfReader(io.BytesIO(buf.getvalue())).pages[0])
     w.add_metadata({'/Title': title + ' 1:1 print', '/Producer': 'KiCad, reportlab, pypdf'})
     with open(out, 'wb') as f:
         w.write(f)

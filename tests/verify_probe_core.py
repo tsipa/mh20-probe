@@ -1,6 +1,6 @@
 """Exercise the CC1310 probe core (firmware/probe_cc1310/common/probe_core.c) on a simulated
 platform: boot and first link, sniff and WAKE, heartbeat cadence and reply windows, link
-timeout, SLEEP, TRIGGERED latency/burst/slow repeats, bounce, chatter and release, LED
+timeout, SLEEP, TRIGGERED latency and burst, CONTACT heartbeats, bounce, chatter and release, LED
 pattern (also the fast blink while the station reports service mode), battery, trial
 confirmation and timeout, the OTA client with real images (happy path, rollback and every
 failure), malformed frames, longer bodies of newer stations and 32-bit clock wrap-around."""
@@ -228,7 +228,7 @@ def test_boot_first_link(base):
     assert hello.bits & B_IRQ and hello.bits & B_ABORT and not hello.led
     m = hello.m
     assert m['id'] == ID and m['flags'] == pl.F_RFLAGS | pl.F_ACKWIN and m['trig'] == 0 and m['battery'] == 3000
-    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 2
+    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 3
     # No station frame yet: every heartbeat slot repeats the HELLO with a reply window.
     hellos = s.tx(pl.HELLO)
     assert [a.t for a in hellos] == [k * 100 * MS for k in range(30)]  # first-link timeout at 3 s
@@ -297,6 +297,8 @@ def test_sniff_and_wake(base):
     # A contact that closed during sniff is an edge at the moment the input is armed again:
     # the HELLO after the WAKE is aborted before it starts, TRIGGERED goes first (never a
     # HELLO without CONTACT) and HELLO takes the first CONTACT heartbeat slot, as at boot.
+    # When the contact closed is unknown: age_us is saturated (0xFFFF), so the station
+    # cannot take it for a timely trip.
     s = new_sim(base)
     s.boot()
     s.run(4 * S)
@@ -310,14 +312,14 @@ def test_sniff_and_wake(base):
     assert armed.aborted and armed.ev == EV_CONTACT and armed.te == rx.te
     trig = s.tx(pl.TRIGGERED, since=t)
     assert trig[0].t == rx.te and trig[0].m['trig'] == 1 and trig[0].m['burst'] == 0
-    assert trig[0].m['age'] == trig[0].ts - rx.te + 50  # from the arm time; hot start-up: default guess
-    assert trig[0].flags & pl.F_CONTACT and s.u('trig') == 1 and not s.tx(pl.HELLO, since=t)
+    assert len(trig) == 5 and all(a.m['age'] == 0xFFFF for a in trig)  # no real edge time
+    assert trig[0].flags & pl.F_CONTACT and s.u('trig') == 1 and not s.tx(pl.HELLO, since=t)[0].t < trig[-1].te
     s.run(t + 14 * S)
     hello = s.tx(pl.HELLO, since=t)
-    assert 0 <= hello[0].t - (rx.te + 10 * S) < TRIG_AIR + LEAD_COLD and len(hello) == 30
+    assert 0 <= hello[0].t - (rx.te + 100 * MS) < TRIG_AIR + LEAD_COLD and len(hello) == 30
     assert all(a.flags == pl.F_RFLAGS | pl.F_CONTACT | pl.F_ACKWIN and a.m['rssi'] == -70 for a in hello)
     back = [a for a in s.all() if a.t > t and a.mode == M_SNIFF][0]
-    assert back.t == rx.te + 13 * S  # edge + 10 s + first-link timeout
+    assert back.t == rx.te + 3100 * MS  # edge + 100 ms + first-link timeout
 
 
 # ---- Link, reply windows, malformed frames, SLEEP ---------------------------------------
@@ -415,7 +417,7 @@ def test_sleep_command(base):
     assert not s.tx(since=win.te)
 
 
-# ---- Contact: trigger, burst, slow repeats, heartbeats with CONTACT, release ------------
+# ---- Contact: trigger, burst, heartbeats with CONTACT, release -------------------------
 def linked_sim(base=0, until=2050 * MS, **kw):
     s = new_sim(base, **kw)
     s.boot()
@@ -443,25 +445,20 @@ def test_trigger_cycle(base):
     assert first.ts + TRIG_AIR - T < 5 * MS  # contact -> end of frame at the station
     assert first.led and first.flags == pl.F_RFLAGS | pl.F_CONTACT | pl.F_LINKED
     assert all(a.win == 0 and not a.bits & B_ABORT and a.bits & B_IRQ for a in trig)
-    burst = [a for a in trig if a.t - T < S]
-    slow = [a for a in trig if a.t - T >= S]
-    for prev, a in zip(burst, burst[1:]):  # back to back, radio stays on
+    # LINK_TRIGGER_BURST_FRAMES back to back (radio stays on), within 20 ms of the edge, and
+    # no TRIGGERED after them (the coin cell cannot carry more).
+    assert len(trig) == 5 and [a.m['burst'] for a in trig] == list(range(5)) and trig[-1].te - T < 20 * MS
+    for prev, a in zip(trig, trig[1:]):
         assert a.t == prev.te and a.ts == a.t + LEAD_HOT
-    assert [a.m['burst'] for a in burst] == [min(i, 255) for i in range(len(burst))] and len(burst) > 255
     # age_us is exact once the start-up delay is measured; frame 1 is the first TX with the
     # radio already on, so it still uses the default guess (200 us vs 150 us simulated).
     assert trig[1].m['age'] == trig[1].ts - T + 50
-    assert all(a.m['age'] == min(a.ts - T, 65535) for a in trig[:1] + trig[2:])
-    assert slow[0].t == burst[-1].t + 20 * MS and burst[-1].t - T < S <= slow[0].t - T
-    assert all(b.t - a.t == 20 * MS and b.ts == b.t + LEAD_COLD for a, b in zip(slow, slow[1:]))
-    assert slow[-1].t - T < 10 * S <= slow[-1].t - T + 20 * MS
-    assert all(a.m['burst'] == 255 for a in slow)
+    assert all(a.m['age'] == a.ts - T for a in trig[:1] + trig[2:])
     hbs = s.tx(pl.HEARTBEAT, since=T)
-    # The first CONTACT heartbeat is due at edge + 10 s (it may wait for a repeat on air),
-    # then the 100 ms grid continues from there.
-    assert 0 <= hbs[0].t - (T + 10 * S) < TRIG_AIR + LEAD_COLD and len(hbs) == 20
-    assert [a.t for a in hbs[1:]] == [T + 10 * S + k * 100 * MS for k in range(1, len(hbs))]
+    # Then heartbeats with CONTACT on a 100 ms grid from the edge (the probe sleeps between).
+    assert [a.t for a in hbs] == [T + k * 100 * MS for k in range(1, len(hbs) + 1)] and len(hbs) == 119
     assert all(a.flags & pl.F_CONTACT and a.m['trig'] == 1 for a in hbs)
+    assert not [a for a in s.acts if trig[-1].te < a.t < T + 100 * MS and a.kind != SLEEP_A]
     assert [bool(a.win) for a in hbs] == [(k + 1) % 5 == 0 for k in range(len(hbs))]
     lit = [a for a in s.acts if a.led]
     assert all(a.kind == TX_A and a.type in (pl.TRIGGERED, pl.HEARTBEAT) for a in lit)
@@ -469,7 +466,7 @@ def test_trigger_cycle(base):
         n = len([a for a in lit if T + sec * S <= a.t < T + (sec + 1) * S])
         assert 4 <= n <= 6, (sec, n)
     lit_hb = [a.t for a in lit if a.type == pl.HEARTBEAT and a.t >= T]  # every 2nd CONTACT heartbeat
-    assert len(lit_hb) >= 9 and all(b - a == 200 * MS for a, b in zip(lit_hb, lit_hb[1:]))
+    assert len(lit_hb) >= 59 and all(b - a == 200 * MS for a, b in zip(lit_hb, lit_hb[1:]))
     assert s.u('mode') == M_TRIGGERED and s.u('trig') == 1
     # Release: 2 ms debounce, RELEASED x3, heartbeats 100 ms later.
     R = T + 12_345_678
@@ -479,6 +476,7 @@ def test_trigger_cycle(base):
     assert len(rel) == 3 and rel[0].t == R + 2000 and [a.m['repeat'] for a in rel] == [0, 1, 2]
     assert rel[1].t == rel[0].te and rel[2].t == rel[1].te and all(a.bits & B_ABORT for a in rel)
     assert all(a.m['closed_ms'] == (R - T) // 1000 and not a.flags & pl.F_CONTACT and a.m['trig'] == 1 for a in rel)
+    assert all(a.m['age'] == 0xFFFF for a in rel)  # 12 s after the edge: saturated
     debounce = [a for a in s.acts if R <= a.t < R + 2000]
     assert debounce[0].kind == SLEEP_A and debounce[0].wake == s.clock(R + 2000) and debounce[0].mode == M_RELEASING
     hbs = s.tx(pl.HEARTBEAT, since=R)
@@ -496,15 +494,15 @@ def test_bounces(base):
     s.run(T + 1500 * MS, acker())
     assert s.u('trig') == 1 and not s.tx(pl.RELEASED) and s.tx(pl.TRIGGERED)[0].t == T + IRQ
     assert not any(a.aborted for a in s.acts if a.t >= T)
-    run_to_sleep(s)  # slow phase, between two TRIGGERED repeats
-    last = s.tx(pl.TRIGGERED)[-1]
+    run_to_sleep(s)  # between two CONTACT heartbeats
+    last = s.tx(pl.HEARTBEAT)[-1]
     B = s.now() + 1000
     s.edge(B, B + 1500)  # open shorter than the 2 ms debounce: still the same closure
     s.run(B + 100 * MS, acker())
     assert s.u('trig') == 1 and not s.tx(pl.RELEASED) and s.u('mode') == M_TRIGGERED
     wait = [a for a in s.acts if a.t >= B][0]
     assert wait.kind == SLEEP_A and wait.t == B + IRQ and wait.wake == s.clock(B + 2000) and wait.mode == M_RELEASING
-    assert s.tx(pl.TRIGGERED, since=B)[0].t == last.t + 20 * MS  # the repeat grid is unchanged
+    assert s.tx(pl.HEARTBEAT, since=B)[0].t == last.t + 100 * MS and len(s.tx(pl.TRIGGERED)) == 5  # grid unchanged
     run_to_sleep(s)
     C = s.now() + 1000
     s.edge(C, C + 500, C + 900)  # chatter on release: debounce restarts at the last edge
@@ -522,6 +520,9 @@ def test_glitch_and_aborts():
     trig, rel = s.tx(pl.TRIGGERED), s.tx(pl.RELEASED)
     assert len(trig) == 1 and trig[0].t == G + IRQ and trig[0].m['age'] == IRQ + LEAD_COLD  # from the closing edge
     assert len(rel) == 3 and rel[0].t == trig[0].te and s.u('trig') == 1 and rel[0].m['closed_ms'] == 0
+    # RELEASED carries the closure's age too (protocol 3): a station that lost the only TRIGGERED
+    # times the closure by it (the first one still uses the default hot start-up guess).
+    assert all(0 <= a.m['age'] - (a.ts - G) <= 50 for a in rel) and rel[2].m['age'] == rel[2].ts - G
     # A new closure during RELEASED aborts it and goes straight to TRIGGERED.
     s.edge(G + 300 * MS, G + 305 * MS)
     while s.pending().type != pl.RELEASED:
@@ -561,7 +562,7 @@ def test_first_and_last_edge():
     s.run(T + 3 * S, acker())
     tr = s.tx(pl.TRIGGERED)
     assert tr[0].t == T + 500 and tr[0].ts == tr[0].t + LEAD_COLD and tr[0].m['age'] == tr[0].ts - T
-    assert all(a.m["age"] == min(a.ts - T, 65535) for a in tr[2:50]) and s.u('trig') == 1 and not s.tx(pl.RELEASED)
+    assert len(tr) == 5 and all(a.m["age"] == a.ts - T for a in tr[2:]) and s.u('trig') == 1 and not s.tx(pl.RELEASED)
     run_to_sleep(s)
     R = s.now() + 1000
     s.edge(R, R + 100, R + 250)  # opens, bounces closed and open again within the latency
@@ -581,8 +582,8 @@ def test_first_and_last_edge():
 def test_release_chatter():
     """Continuous chatter on the input after a closure (e.g. noise on an open contact) must
     not silence the probe or hold off the link timeout: 20 ms after the contact first opened
-    without a debounced release, the closed-contact schedule goes on (TRIGGERED burst and
-    repeats, CONTACT heartbeats that the chatter does not abort, reply windows, link timeout),
+    without a debounced release, the closed-contact schedule goes on (the rest of the TRIGGERED
+    burst, CONTACT heartbeats that the chatter does not abort, reply windows, link timeout),
     and the release follows once the input is quiet for 2 ms. A single sub-latency glitch is
     still a closure (test_glitch_and_aborts)."""
     G = 2050 * MS + 37
@@ -597,14 +598,10 @@ def test_release_chatter():
         assert tr[0].t == G + IRQ, width
         if width == 10:  # no closed sample: plain debounce for 20 ms after the opening edge
             assert 20 * MS <= tr[1].t - G < 20 * MS + P and s.tx(since=G + IRQ + 1)[0].t == tr[1].t
-        burst = [a for a in tr if 25 * MS <= a.t - G < S]
-        assert len(burst) > 200 and all(b.t == a.te for a, b in zip(burst, burst[1:])), width
-        slow = [a for a in tr if S + 25 * MS <= a.t - G < 10 * S]
-        gaps = [b.t - a.t for a, b in zip(slow, slow[1:])]
-        assert len(slow) > 400 and all(20 * MS <= g < 20 * MS + P for g in gaps), (width, max(gaps))
+        assert len(tr) == 5 and all(b.t == a.te for a, b in zip(tr[1:], tr[2:])), width  # the rest back to back
         hbs = s.tx(pl.HEARTBEAT, since=G)
-        assert 0 <= hbs[0].t - (G + 10 * S) < TRIG_AIR + LEAD_COLD and len(hbs) == 21, (width, len(hbs))
-        assert all(0 <= a.t - (G + 10 * S + k * 100 * MS) <= IRQ for k, a in enumerate(hbs) if k), width
+        assert len(hbs) == 120, (width, len(hbs))
+        assert all(0 <= a.t - (G + (k + 1) * 100 * MS) <= IRQ for k, a in enumerate(hbs)), width
         assert all(a.flags & pl.F_CONTACT and a.flags & pl.F_LINKED and not a.bits & B_ABORT for a in hbs), width
         wins = [a for a in hbs if a.win]
         assert len(wins) >= 4 and all(a.ev == EV_RX_FRAME and a.bits & B_GOT for a in wins), width
@@ -619,11 +616,16 @@ def test_release_chatter():
     s.cfg(CFG_LINK_TIMEOUT, 5 * S)
     s.boot()
     s.run(2050 * MS, acker())
+    last_ack = [a for a in s.acts if a.kind == TX_A and a.win][-1].te
     s.chatter(G, G + 14 * S, P, 10)
     s.run(G + 14 * S)
     to_sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
-    assert to_sniff.t == G + 13 * S and not s.u('linked') and s.u('trig') == 1  # edge + 10 s + 3 s
-    assert len(s.tx(pl.HEARTBEAT, since=G)) == 30 and not any(a.bits & B_IRQ for a in s.all() if a.t >= to_sniff.t)
+    # The reply windows go on from edge + 500 ms, so the closure moves the deadline no further
+    # than edge + 100 ms + the first-link time (3.1 s): the 5 s link timeout from the last ACK.
+    slot = G + -(-(last_ack + 5 * S - G) // (100 * MS)) * 100 * MS
+    assert 0 <= to_sniff.t - slot <= IRQ and not s.u('linked') and s.u('trig') == 1, (to_sniff.t, slot)
+    n = (slot - G) // (100 * MS) - 1
+    assert len(s.tx(pl.HEARTBEAT, since=G)) == n and not any(a.bits & B_IRQ for a in s.all() if a.t >= to_sniff.t)
     # Chatter that outlasts the 2^31 us reach of a clock difference (35.8 min), the station
     # answering: CONTACT heartbeats still go out at the end.
     s = linked_sim()
@@ -658,23 +660,57 @@ def test_long_closure():
     s.run(R + 200 * MS, acker())
     rel = s.tx(pl.RELEASED)
     assert len(rel) == 3 and rel[0].t == R + 2000 and all(a.m['closed_ms'] == 65535 for a in rel)
+    assert all(a.m['age'] == 0xFFFF for a in rel)  # saturated, not wrapped, after 40 minutes
     assert s.u('trig') == 1 and s.u('mode') == M_ACTIVE
 
 
 def test_boot_closed():
-    """Contact already closed at reset: TRIGGERED at once; HELLO takes the first CONTACT
-    heartbeat slot at 10 s and the station gets the first-link time after that."""
+    """Contact already closed at reset: TRIGGERED at once, with age_us saturated (when it
+    closed is unknown: a reset during a touch must not look like a timely trip); HELLO takes
+    the first CONTACT heartbeat slot at 100 ms and the station gets the first-link time after
+    that."""
     s = new_sim(closed=True)
     s.boot()
     s.run(14 * S)
     tr = s.tx(pl.TRIGGERED)
-    assert tr[0].t == 0 and tr[0].m['trig'] == 1 and tr[0].m['age'] == 1000  # default cold guess
+    assert tr[0].t == 0 and tr[0].m['trig'] == 1 and len(tr) == 5 and all(a.m['age'] == 0xFFFF for a in tr)
     hello = s.tx(pl.HELLO)  # repeated in every heartbeat slot: no station frame yet
-    assert 10 * S <= hello[0].t < 10 * S + 5 * MS and len(hello) == 30 and not s.tx(pl.HEARTBEAT)
+    assert len(hello) == 30 and not s.tx(pl.HEARTBEAT)
     assert all(a.flags == pl.F_RFLAGS | pl.F_CONTACT | pl.F_ACKWIN for a in hello)
-    assert [a.t for a in hello[1:]] == [10 * S + k * 100 * MS for k in range(1, 30)]
+    assert [a.t for a in hello] == [k * 100 * MS for k in range(1, 31)]
     back = [a for a in s.all() if a.mode == M_SNIFF][0]
-    assert back.t == 13 * S  # edge + 10 s + first-link timeout
+    assert back.t == 3100 * MS  # edge + 100 ms + first-link timeout
+    # Released 30 ms after boot: the RELEASED repeats carry 0xFFFF too (still no closure time).
+    s = new_sim(closed=True)
+    s.edge(30 * MS)
+    s.boot()
+    s.run(1 * S)
+    rel = s.tx(pl.RELEASED)
+    assert len(rel) == 3 and all(a.m['age'] == 0xFFFF for a in rel), [a.m['age'] for a in rel]
+    # A closure after boot has a real edge again: timed as usual.
+    s = linked_sim()
+    T = 2050 * MS + 37
+    s.edge(T)
+    s.run(T + 100 * MS, acker())
+    assert s.tx(pl.TRIGGERED)[0].m['age'] == s.tx(pl.TRIGGERED)[0].ts - T
+
+
+def test_age_saturation():
+    """age_us saturates at 0xFFFF and never wraps: with a slow repeat phase configured
+    (trigger_slow_us, off by default) the TRIGGERED of a long closure pass 65.535 ms."""
+    s = new_sim()
+    s.cfg(10, 300 * MS)  # trigger_slow_us
+    s.boot()
+    s.run(2050 * MS, acker())
+    T = 2050 * MS + 37
+    s.edge(T)
+    s.run(T + 500 * MS, acker())
+    tr = s.tx(pl.TRIGGERED)
+    assert len(tr) > 15 and any(a.ts - T > 65535 for a in tr)
+    for a in tr[2:]:
+        assert a.m['age'] == min(a.ts - T, 0xFFFF), (a.ts - T, a.m['age'])
+    hbs = s.tx(pl.HEARTBEAT, since=T)
+    assert hbs and hbs[0].t >= T + 300 * MS  # CONTACT heartbeats after the slow phase
 
 
 def test_trig_count_wrap():
@@ -747,20 +783,20 @@ def test_trial_reset_deferred():
         s = new_sim(image=trial_image())
         s.param(P_PROG_FAIL_ADDR, pl.SLOT_BASE[0] + pl.OFF_CONFIRMED)
         return s
-    # Closed from 119 s to 125 s: the TRIGGERED repeats go on past 120 s; reset after RELEASED.
+    # Closed from 119 s to 125 s: the CONTACT heartbeats go on past 120 s; reset after RELEASED.
     s = unconfirmable()
     s.boot()
     s.run(119 * S, acker())
     C = 119 * S + 37
     s.edge(C)
     assert s.run(125 * S, acker()) == 0
-    run_to_sleep(s)  # between two TRIGGERED repeats
+    run_to_sleep(s)  # between two CONTACT heartbeats
     R = s.now() + 1000
     s.edge(R)
     assert s.run(130 * S, acker()) == 2
     rel = s.tx(pl.RELEASED)
     assert len(rel) == 3 and rel[0].t == R + 2000 and s.reboot_t == rel[2].te
-    assert len([a for a in s.tx(pl.TRIGGERED) if 120 * S <= a.t < R]) >= 249 and s.u('trial')
+    assert len([a for a in s.tx(pl.HEARTBEAT) if 120 * S <= a.t < R and a.flags & pl.F_CONTACT]) >= 49 and s.u('trial')
     # Opened just before 120 s (during the TRIGGERED burst): the debounce and the RELEASED
     # repeats end after 120 s and still go out first.
     s = unconfirmable()
@@ -1116,9 +1152,10 @@ def test_ota_lead_after_erase():
 
 def test_ota_reboot_deferred():
     """A closure during the OK results: TRIGGERED first; the three OK results start again
-    after the RELEASED repeats (or with CONTACT once the closure lasts trigger_slow_us), and
-    the reset follows the release and the results."""
-    slow = 10 * S  # trigger_slow_us
+    after the RELEASED repeats (or with CONTACT at the first CONTACT heartbeat slot, edge +
+    100 ms, if the contact is still closed then), and the reset follows the release and the
+    results."""
+    slot = 100 * MS  # first CONTACT heartbeat slot after the edge
     for hold in (30 * MS, 12 * S):
         s = ota_sim()
         img = new_image()
@@ -1133,14 +1170,15 @@ def test_ota_reboot_deferred():
         tr, rel, res = s.tx(pl.TRIGGERED), s.tx(pl.RELEASED), s.tx(pl.OTA_RESULT)
         assert tr[0].t == k + IRQ and len(rel) == 3 and [r.m['status'] for r in res] == [pl.OTA_OK] * 3
         assert res[1].t == res[0].te and res[2].t == res[1].te and res[0].m['fw'] == V2
-        if hold < slow:
+        if hold < slot:
             # Released first: the results do not delay the RELEASED repeats.
             assert res[0].t == rel[2].te and s.reboot_t == res[2].te
             assert not any(r.flags & pl.F_CONTACT for r in res)
         else:
-            # Closed for longer than trigger_slow_us: the results go out with CONTACT, the
-            # reset still waits for the release.
-            assert k + slow <= res[0].t < k + slow + 200 * MS and res[2].te < rel[0].t
+            # Still closed at the first CONTACT heartbeat slot: the results go out with
+            # CONTACT, the reset still waits for the release.
+            assert k + slot <= res[0].t < k + slot + 200 * MS and res[2].te < rel[0].t
+            assert len(tr) == 5 and tr[-1].te < res[0].t
             assert all(r.flags & pl.F_CONTACT for r in res) and s.reboot_t == rel[2].te
         assert s.u('boot') == 2 | 1 << 8 | 0xFF << 16  # the verified image is pending: trial boot
         assert_untouched(s)
@@ -1338,7 +1376,7 @@ def test_service_blink_limit(base):
 
 def test_service_contact_and_ota():
     # A closure in service mode: TRIGGERED at once, exactly as without the flag; the LED keeps
-    # blinking 100 ms on / 100 ms off over the burst and the slow repeats.
+    # blinking 100 ms on / 100 ms off over the burst and the CONTACT heartbeats.
     runs = []
     for flag in (True, False):
         s = new_sim()
@@ -1375,7 +1413,7 @@ def test_service_contact_and_ota():
 def test_default_config():
     s = Sim()
     defaults = [s.u('get_cfg', i) for i in range(20)]
-    assert defaults == [100000, 5, 3000, 6000, 60 * S, 12000, 3 * S, 30 * S, S, 20000, 10 * S, 2000, 3,
+    assert defaults == [100000, 5, 3000, 6000, 60 * S, 12000, 3 * S, 30 * S, 5, 20000, 0, 2000, 3,
                         120 * S, S, 200000, 60 * S, 20, 200000, SERVICE_BLINK]
 
 
@@ -1389,7 +1427,7 @@ def main():
         test_trigger_cycle(base)
         test_bounces(base)
     print('PASS: boot HELLO (repeated until linked), heartbeat cadence, reply windows, LED, first-link and link timeouts, SLEEP, '
-          'TRIGGERED latency/burst/slow/heartbeats, bounce, debounce and RELEASED across clock wrap.')
+          'TRIGGERED latency, 5-frame burst, CONTACT heartbeats, bounce, debounce and RELEASED across clock wrap.')
     for base in BASES:
         test_service_blink(base)
     test_service_flag_clears()
@@ -1409,10 +1447,11 @@ def main():
     test_first_and_last_edge()
     test_release_chatter()
     test_trig_count_wrap()
+    test_age_saturation()
     test_long_closure()
     test_boot_closed()
     print('PASS: sniff windows, WAKE for own/broadcast/other ids (ignored in reply windows), closure on arming, '
-          'malformed frames, glitches, aborts, first/last edge, chatter, trig_count wrap, 40-minute closure.')
+          'malformed frames, glitches, aborts, first/last edge, chatter, trig_count wrap, 40-minute closure, age_us saturating (never wrapping) in TRIGGERED and RELEASED.')
     test_battery()
     for base in (0, WRAP - 60 * S):
         test_trial(base)

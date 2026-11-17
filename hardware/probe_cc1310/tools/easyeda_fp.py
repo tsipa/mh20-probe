@@ -23,11 +23,12 @@ origin (default: the EasyEDA footprint origin).
 
 `library` builds the probe board's own footprints: U1 (Ebyte E70-433MT14S, pad positions from the
 manual drawing, checked against the EasyEDA data; pads lengthened outward for an iron, courtyard
-over the iron access strip) and J1 (MCX-KE jack, converted) with the documented changes in their
-descriptions, plus the J2 programming pads (back side, pogo clamp) and the JP1 bridged solder jumper
-(plain pads, see fp_jumper). J3/J4 (JST GH 1.25 mm SMD right angle) and the small parts use KiCad
-library footprints unchanged; their plain box models for the 3D preview come from probe.py
-("box_model" in spec.json).
+over the iron access strip), J1 (Kinghelm KH-MCX-KE-STM SMD MCX jack), BT1 (MYOUNG MY-2477-02 CR2477
+side-loading retainer, origin at the seated cell centre) and J3/J4 (Hirose DF13C-2P-1.25V(21)), each
+converted with the documented changes in its description, plus the J2 programming pads (back side,
+pogo jig or wires) and the JP1 bridged solder jumper (plain pads, see fp_jumper). The small parts
+and the M4 mounting holes use KiCad library footprints unchanged; the small parts' plain box models
+for the 3D preview come from probe.py ("box_model" in spec.json).
 The source data is the JLCEDA/EasyEDA official library (https://lceda.cn/, https://easyeda.com),
 downloaded per part by fetch_parts.sh; every change against it is written in the footprint
 description and in ../README.md.
@@ -36,6 +37,8 @@ import argparse, json, math, re, shutil, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import step_cylinder  # noqa: E402
 BOARD = HERE.parent
 PARTS = BOARD / 'sources' / 'parts'
 U = 0.254                       # mm per EasyEDA unit (10 mil)
@@ -152,7 +155,7 @@ def parse(ds, origin=None):
 class Footprint:
     def __init__(self, name, descr, tags, tht):
         self.name, self.descr, self.tags, self.is_tht = name, descr, tags, tht
-        self.items, self.pads, self.model = [], [], None
+        self.items, self.pads, self.model, self.extra_models = [], [], None, []
         self.attr_extra, self.net_tie = '', None
         self.ref_at, self.val_at = (0, -3), (0, 3)
 
@@ -196,6 +199,14 @@ class Footprint:
         self.pads.append('(pad %s thru_hole %s (at %s %s) (size %s %s) %s (layers "*.Cu" "*.Mask") (remove_unused_layers no))'
                          % (q(number), shape, num(at[0]), num(at[1]), num(size[0]), num(size[1]), d))
 
+    def keepout(self, pts, name, layer='F.Cu'):
+        """Footprint rule area: no tracks, vias or copper fill inside the polygon on the layer (pads and parts allowed)."""
+        self.items.append('(zone (net 0) (net_name "") (layers %s) (name %s) (hatch edge 0.5) (connect_pads (clearance 0)) '
+                          '(min_thickness 0.25) (filled_areas_thickness no) (keepout (tracks not_allowed) (vias not_allowed) '
+                          '(pads allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) '
+                          '(thermal_bridge_width 0.5)) (polygon (pts %s)))'
+                          % (q(layer), q(name), ' '.join('(xy %s %s)' % (num(x), num(y)) for x, y in pts)))
+
     def npth(self, at, drill):
         self.pads.append('(pad "" np_thru_hole circle (at %s %s) (size %s %s) (drill %s) (layers "*.Cu" "*.Mask"))'
                          % (num(at[0]), num(at[1]), num(drill), num(drill), num(drill)))
@@ -216,8 +227,7 @@ class Footprint:
         out += ['\t' + i for i in self.items]
         out.append('\t(fp_text user "${REFERENCE}" (at 0 0 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.12))))')
         out += ['\t' + p for p in self.pads]
-        if self.model:
-            path, (x, y, z), (rx, ry, rz) = self.model
+        for path, (x, y, z), (rx, ry, rz) in ([self.model] if self.model else []) + self.extra_models:
             out.append('\t(model %s (offset (xyz %s %s %s)) (scale (xyz 1 1 1)) (rotate (xyz %s %s %s)))'
                        % (q(path), num(x), num(y), num(z), num(rx), num(ry), num(rz)))
         out += ['\t(embedded_fonts no)', ')']
@@ -395,67 +405,225 @@ def g_model(g):
     return g.get('model')
 
 
+MCX_HEIGHT = 6.4                # KH-MCX-KE-STM: 0.8 feet + 1.1 base + 4.5 mating cylinder (Kinghelm drawing, STEP)
+
+
 def fp_j1(lib3d):
-    """MCX-KE vertical jack, 6 x 6 mm, legs on 5.08 mm (EasyEDA ANT-TH_L6.0-W6.0_MCX-KE)."""
-    comp = PARTS / 'C2904906' / 'component.json'
+    """MCX jack, vertical SMD, Kinghelm KH-MCX-KE-STM (EasyEDA MCX-SMD_KH-MCX-KE-STM): 6.0 mm square base on four corner
+    feet 0.8 mm high, centre pin flush with the feet."""
+    comp = PARTS / 'C7542041' / 'component.json'
     _, ds = load(comp)
     g = parse(ds)
-    fp = Footprint('MCX_KE_Vertical_6x6mm',
-                   'MCX female jack, vertical, through hole, 6.0 x 6.0 mm body, centre pin and four 0.8-0.95 mm square legs on a '
-                   '5.05-5.2 mm square: HJ-MCX009 (LCSC C2904906), HC-MCX-KE-9H (C41410446), KH-MCX-KE-Z (C2833372), SAMZO '
-                   'MCX-KE-096 (C47121863), MCX-KE-7 (C20415821). Positions from EasyEDA ANT-TH_L6.0-W6.0_MCX-KE (5.08 mm). '
-                   'Changes: pad 1 = centre (signal), pad 2 = the four legs; leg pads 2.2 -> 2.3 mm and leg drills 1.5 -> %.1f mm so '
-                   'legs up to 0.95 mm square on 5.05-5.2 mm fit with the -0.08 mm plating tolerance. Centre pad 2.0 mm and drill '
-                   '%.1f mm as in EasyEDA (pins up to 1.0 mm).' % (MCX_LEG_DRILL, MCX_PIN_DRILL), 'MCX jack vertical coax 50 ohm', True)
+    fp = Footprint('MCX_KH-MCX-KE-STM_Vertical_SMD',
+                   'MCX female jack, vertical (plug from above), SMD, Kinghelm KH-MCX-KE-STM (LCSC C7542041), %.1f mm high: 6.0 mm '
+                   'square grounded base standing 0.8 mm above the board on four corner feet, centre pin flush with the feet. Pads '
+                   'from the JLCEDA/EasyEDA footprint MCX-SMD_KH-MCX-KE-STM (feet 1.7 x 1.7 mm at +/-2.25 mm, pin D1.3); changes: '
+                   'pad 1 = centre pin (signal, EasyEDA 5), pad 2 = the four feet (ground, EasyEDA 1-4). The slots between the feet '
+                   'are open (2.8 mm between the pads): the 50 ohm line enters on F.Cu through the -x slot (marked RF on F.Fab); the '
+                   'base 0.8 mm above it in air barely changes the line over the 2.35 mm under it.' % MCX_HEIGHT,
+                   'MCX jack vertical SMD coax 50 ohm', False)
     for p in g['pads']:
-        x, y = p['at']
+        (x, y), (w, h) = p['at'], p['size']
         if abs(x) < 0.01 and abs(y) < 0.01:
-            fp.tht('1', (0, 0), (2.0, 2.0), MCX_PIN_DRILL)
+            fp.smd('1', (0, 0), (w, h), 'circle')
         else:
-            fp.tht('2', (x, y), (2.3, 2.3), MCX_LEG_DRILL)
-    # silkscreen: body edges between the legs, signal mark
-    h, k = 3.0 + SILK / 2, 2.54 - 1.15 - 0.25
-    for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            fp.smd('2', (x, y), (w, h))
+    # silk: the base edge between the feet on the three sides without the RF line
+    e, k = 3.0 + 0.3, 1.1
+    for sx, sy in ((1, 0), (0, 1), (0, -1)):
         if sx:
-            fp.line((sx * h, -k), (sx * h, k), 'F.SilkS', SILK)
+            fp.line((sx * e, -k), (sx * e, k), 'F.SilkS', SILK)
         else:
-            fp.line((-k, sy * h), (k, sy * h), 'F.SilkS', SILK)
+            fp.line((-k, sy * e), (k, sy * e), 'F.SilkS', SILK)
     fp.rect(-3, -3, 3, 3, 'F.Fab', FAB)
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            fp.rect(sx * 1.5, sy * 1.5, sx * 3.0, sy * 3.0, 'F.Fab', FAB)
     fp.circle((0, 0), 2.25, 'F.Fab', FAB)
-    fp.text('MCX', (0, 3.9), 'F.Fab', 0.8, 0.12)
-    e = 2.54 + 1.15 + 0.25
-    fp.rect(-e, -e, e, e, 'F.CrtYd', CRT)
-    fp.ref_at, fp.val_at = (0, -4.8), (0, 4.8)
-    if g['model'] and (PARTS / 'C2904906' / 'model.step').exists():
-        dst = lib3d / 'MCX_KE_Vertical_6x6mm.step'
-        shutil.copyfile(PARTS / 'C2904906' / 'model.step', dst)
-        m = g['model']
-        # The LCSC STEP has z = 0 at the body underside (legs down to z = -4.0); EasyEDA's SVGNODE z (-4.0) does not apply.
-        fp.model = ('${KIPRJMOD}/Probe.3dshapes/' + dst.name, (m['offset'][0], m['offset'][1], 0), (0, 0, 0))
+    fp.text('RF', (-4.4, 0), 'F.Fab', 0.6, 0.1)
+    fp.text('MCX', (0, 4.2), 'F.Fab', 0.8, 0.12)
+    fp.rect(-3.35, -3.35, 3.35, 3.35, 'F.CrtYd', CRT)
+    fp.ref_at, fp.val_at = (0, -4.4), (0, 5.4)
+    if g['model'] and (PARTS / 'C7542041' / 'model.step').exists():
+        dst = lib3d / 'KH-MCX-KE-STM.step'
+        shutil.copyfile(PARTS / 'C7542041' / 'model.step', dst)
+        # the STEP has z = 0 at the base underside (feet down to z = -0.8): lift it onto the board
+        fp.model = ('${KIPRJMOD}/Probe.3dshapes/' + dst.name, (g['model']['offset'][0], g['model']['offset'][1], 0.8), (0, 0, 0))
     return fp, None, g
 
 
-# J2 programming pads (back side, at the board edge for a 2 x 3 pogo clamp). Footprint coordinates are as seen from the
-# back after KiCad flips the part, with the board edge at -y: number -> (x, y, label). Seen from the front x is mirrored.
+# BT1 MYOUNG MY-2477-02 (LCSC C2979175): CR2477 retainer, SMD, the cell slides in and out parallel to the board through
+# the open (heart-shaped) side. Coordinates of the MYOUNG drawing WD-CP-0145 and the EasyEDA model in EasyEDA footprint
+# units (mm, y down, open side towards -y): lobe tips -10.47, V edge (stop tab) outer face +12.42 / inner face +12.17,
+# side walls 12.8 long at x = +/-12.55 inside (25.6 outside), feet 5.45 x 5.0 out to x = +/-18.0, 8.30 high. The cell
+# rests against the stop tab: its centre is at y = 12.17 - 12.25 = -0.08, which is the footprint origin here.
+BT1_CELL_Y = -0.08              # seated cell centre, EasyEDA footprint y
+BT1_CELL_D = 24.5
+BT1_HEIGHT = 8.30
+BT1_LOBE_Y, BT1_STOP_Y, BT1_WALL_X, BT1_FOOT_X = -10.47, 12.42, 12.8, 18.0
+
+
+def star_union(rects, circle_r, step=1.0):
+    """Outline of the union of a circle of radius circle_r at the origin and axis-parallel rectangles (x1, y1, x2, y2)
+    that each reach from the origin or from inside the circle outward, as a polygon: the union is star-shaped from the
+    origin, so its edge at each angle is the farthest exit point of the shapes the ray crosses. step in degrees; the
+    rectangle corners are added exactly."""
+    def exit_r(ux, uy, r):
+        x1, y1, x2, y2 = r
+        t0, t1 = 0.0, 1e9
+        for o, d, lo, hi in ((0.0, ux, x1, x2), (0.0, uy, y1, y2)):
+            if abs(d) < 1e-12:
+                if not lo <= o <= hi:
+                    return None
+            else:
+                a, b = (lo - o) / d, (hi - o) / d
+                t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
+        return t1 if t0 <= t1 and t0 <= circle_r else None
+    angles = {round(a * step, 6) for a in range(int(360 / step))}
+    for x1, y1, x2, y2 in rects:
+        angles |= {round(math.degrees(math.atan2(y, x)) % 360, 6) for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))}
+    pts = []
+    for a in sorted(angles):
+        ux, uy = math.cos(math.radians(a)), math.sin(math.radians(a))
+        r = max([circle_r] + [e for e in (exit_r(ux, uy, q) for q in rects) if e is not None])
+        pts.append((round(r * ux, 4), round(r * uy, 4)))
+
+    def straight(a, b, c):                     # b on the line a-c (within 1 um)
+        L = math.hypot(c[0] - a[0], c[1] - a[1])
+        return L > 0 and abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / L < 1e-3
+    k = max(range(len(pts)), key=lambda i: math.hypot(*pts[i]))      # start at a true vertex (the farthest corner)
+    pts = pts[k:] + pts[:k]
+    out = []
+    for q in pts + pts[:1]:                    # drop the inner points of straight runs
+        while len(out) >= 2 and straight(out[-2], out[-1], q):
+            out.pop()
+        out.append(q)
+    return out[:-1]
+
+
+def fp_bt1(lib3d):
+    """CR2477 side-loading retainer MY-2477-02, origin at the seated cell centre, open side towards -y."""
+    comp = PARTS / 'C2979175' / 'component.json'
+    _, ds = load(comp)
+    g = parse(ds)
+    dy = -BT1_CELL_Y                                            # EasyEDA y -> footprint y
+    r = BT1_CELL_D / 2
+    fp = Footprint('CR2477_MYOUNG_MY-2477-02_SideLoad',
+                   'CR2477 coin cell retainer MYOUNG MY-2477-02 (LCSC C2979175), SMD, phosphor bronze, %.2f mm high: the cell lies '
+                   'flat on the board (+ can up) and slides in and out parallel to the board through the open heart-shaped side '
+                   '(-y); a stop tab at the V edge (+y) holds it, two spring tongues press it onto the - pad; nothing holds it '
+                   'towards the open side but friction, so an insulating stop in the housing window must hold it. Pads from the JLCEDA/EasyEDA '
+                   'footprint BAT-SMD_MY-2477-02 (two 6.5 x 6.0 mm feet = + (pad 1), D10 - pad (pad 2), moved from x = -0.2 to '
+                   'the cell centre; no paste on the - pad: bare copper contact, ENIG advisable). Origin = centre of the seated '
+                   'cell (MYOUNG drawing WD-CP-0145 and the EasyEDA model: stop tab inner face 12.17 mm from the EasyEDA origin). '
+                   'Courtyard = the cell disc (D24.5, it sticks out 1.85 mm past the lobes), the feet, the stop tab and the '
+                   'walls/lobes (x +/-12.8, lobe tips 10.39 mm towards the open side), + 0.25 mm. The cell rim (+) slides over the '
+                   'board on its way in and out: keep tracks, vias other than those in pad 2 and copper fill off F.Cu under the '
+                   'cell and along its way out.' % BT1_HEIGHT,
+                   'CR2477 coin cell holder retainer horizontal side entry SMD', False)
+    for p in g['pads']:
+        x, y = p['at']
+        if p['number'] in ('1', '2'):                           # the two feet (EasyEDA numbers them 1 and 2): +
+            fp.smd('1', (x, round(y + dy, 4)), p['size'])
+    fp.smd('2', (0, 0), (10.0, 10.0), 'circle', paste=False)    # - contact under the cell centre
+    yl, ys = BT1_LOBE_Y + dy, BT1_STOP_Y + dy                    # lobe tips, stop tab outer face
+    pad_y = g['pads'][0]['at'][1] + dy
+    wy1, wy2 = pad_y - 6.4, pad_y + 6.4                          # side walls, 12.8 long, on the feet
+    # fab: cell disc, walls, feet, stop tab, open side marked by an arrow
+    fp.circle((0, 0), r, 'F.Fab', FAB)
+    for sx in (-1, 1):
+        fp.line((sx * BT1_WALL_X, wy1), (sx * BT1_WALL_X, wy2), 'F.Fab', FAB)
+        fp.rect(sx * BT1_WALL_X, pad_y - 2.5, sx * BT1_FOOT_X, pad_y + 2.5, 'F.Fab', FAB)
+        fp.line((sx * BT1_WALL_X, wy2), (sx * 3.0, ys), 'F.Fab', FAB)
+        fp.arc((sx * BT1_WALL_X, wy1), (sx * 9.6, yl + 0.6), (sx * 5.0, yl), 'F.Fab', FAB)
+        fp.line((sx * 5.0, yl), (0, yl + 5.0), 'F.Fab', FAB)
+    fp.line((-3.0, ys), (3.0, ys), 'F.Fab', FAB)
+    fp.poly([(0, -r - 0.6), (-1.0, -r + 0.9), (1.0, -r + 0.9)], 'F.Fab', FAB)
+    fp.text('CR2477 +', (0, 4.5), 'F.Fab', 1.0, 0.15)
+    fp.text('cell out', (0, -r + 2.4), 'F.Fab', 0.8, 0.12)
+    # silk: the walls and the stop tab, clear of the feet; a + by the left foot
+    for sx in (-1, 1):
+        x = sx * (BT1_WALL_X + SILK / 2 + 0.1)
+        fp.line((x, wy1), (x, pad_y - 3.0 - 0.25), 'F.SilkS', SILK)
+        fp.line((x, pad_y + 3.0 + 0.25), (x, wy2), 'F.SilkS', SILK)
+    fp.line((-3.0, ys + 0.2), (3.0, ys + 0.2), 'F.SilkS', SILK)
+    fp.text('+', (-15.25, pad_y - 4.2), 'F.SilkS')                # beside the foot, on the open side
+    crt = star_union([(-BT1_FOOT_X - 0.75, pad_y - 3.25, BT1_FOOT_X + 0.75, pad_y + 3.25), (-3.25, ys - 1.0, 3.25, ys + 0.25),
+                      (-BT1_WALL_X - 0.25, yl - 0.25, BT1_WALL_X + 0.25, wy2 + 0.25)], r + 0.25)
+    fp.poly(crt, 'F.CrtYd', CRT)
+    fp.ref_at, fp.val_at = (0, 7.0), (0, 8.4)
+    if g['model'] and (PARTS / 'C2979175' / 'model.step').exists():
+        dst = lib3d / 'MY-2477-02.step'
+        shutil.copyfile(PARTS / 'C2979175' / 'model.step', dst)
+        mx, my = g['model']['offset']                            # KiCad model offsets have y up
+        # the STEP spans z = -8.30 (feet) .. 0 (top plate): lift it by the holder height so the feet sit on the board
+        fp.model = ('${KIPRJMOD}/Probe.3dshapes/' + dst.name, (mx, round(my - dy, 4), BT1_HEIGHT), (0, 0, 0))
+    # the cell itself (the holder model has none): a D24.5 x 7.7 cylinder on the board at the seated position
+    cell = lib3d / 'CR2477_cell.step'
+    cell.write_text(step_cylinder.cylinder_step('CR2477', BT1_CELL_D, 7.7), newline='\n')
+    fp.extra_models.append(('${KIPRJMOD}/Probe.3dshapes/' + cell.name, (0, 0, 0), (0, 0, 0)))
+    return fp, None, g
+
+
+def fp_df13(lib3d):
+    """Hirose DF13C-2P-1.25V(21) (LCSC C116899), 2-pin 1.25 mm vertical SMD header with a positive lock, 4.8 mm high."""
+    comp = PARTS / 'C116899' / 'component.json'
+    _, ds = load(comp)
+    g = parse(ds)
+    fp = Footprint('Hirose_DF13C-2P-1.25V_21_Vertical',
+                   'Hirose DF13C-2P-1.25V(21) (LCSC C116899), DF13 1.25 mm 2-pin vertical SMD header, top entry, positive lock, '
+                   '4.8 mm high, 5.8 mm with the DF13-2S-1.25C housing mated (Hirose drawing EDC3-083672-03). Signal pads 0.7 x '
+                   '1.8 mm (JLCEDA/EasyEDA CONN-SMD_DF13C-P1.25-LS-2P, same as the Hirose (21) recommended pattern); metal fitting '
+                   'pads 1.6 x 2.2 mm at x = +/-2.975 per the Hirose (21) pattern, inner gap B + 0.2 = 4.35 mm (EasyEDA has 2.0 x '
+                   '2.4 at +/-3.375). Fitting pads = MP (no net). Rule area over the Hirose pattern prohibition area under the '
+                   'contacts: no tracks, vias or copper fill there.',
+                   'Hirose DF13 1.25mm vertical SMD 2 pin', False)
+    for p in sorted(g['pads'], key=lambda p: p['number']):
+        (x, y), (w, h) = p['at'], p['size']
+        if round(p['rot']) % 180 == 90:
+            w, h = h, w
+        if p['number'] in ('1', '2'):
+            fp.smd(p['number'], (x, y), (w, h))
+    for sx in (-1, 1):
+        fp.smd('MP', (sx * 2.975, 1.35), (1.6, 2.2))
+    fp.keepout([(-0.975, -0.35), (0.975, -0.35), (0.975, 2.02), (-0.975, 2.02)], 'DF13 pattern prohibition')
+    fp.rect(-2.83, -0.41, 2.83, 2.99, 'F.Fab', FAB)                 # housing; fittings and leads below
+    for sx in (-1, 1):
+        fp.rect(sx * 2.075, 0.45, sx * 3.575, 2.25, 'F.Fab', FAB)
+    fp.text('1', (-0.625, 1.1), 'F.Fab', 0.6, 0.1)
+    for l in g['lines']:                                            # EasyEDA silk: housing outline between the pads
+        if l['layer'] == 'F.SilkS':
+            fp.line(l['a'], l['b'], 'F.SilkS', SILK)
+    fp.circle((-1.55, -2.45), 0.12, 'F.SilkS', 0.24, fill=True)      # pin 1 dot beyond the pad 1 end
+    fp.rect(-4.025, -2.5, 4.025, 3.25, 'F.CrtYd', CRT)
+    fp.ref_at, fp.val_at = (0, 4.3), (0, 5.5)
+    if g['model'] and (PARTS / 'C116899' / 'model.step').exists():
+        dst = lib3d / 'DF13C-2P-1.25V.step'
+        shutil.copyfile(PARTS / 'C116899' / 'model.step', dst)
+        mx, my = g['model']['offset']
+        # the EasyEDA STEP is not centred on its origin (vertex box x -4.20..2.95, y -1.21..3.69, y up): EasyEDA centres
+        # that box on c_origin, so shift by its centre (-0.625, +1.24)
+        fp.model = ('${KIPRJMOD}/Probe.3dshapes/' + dst.name, (round(mx + 0.625, 4), round(my - 1.24, 4), 0), (0, 0, 0))
+    return fp, None, g
+
+
+# J2 programming pads (back side). Footprint coordinates are as seen from the back after KiCad flips the part, row "A"
+# at -y: number -> (x, y, label). Seen from the front x is mirrored.
 PROG_PITCH, PROG_PAD = 2.54, 1.6
 PROG_PADS = {'5': (-2.54, -1.27, 'TXD'), '6': (0.0, -1.27, 'GND'), '1': (2.54, -1.27, 'VDD'),
              '4': (-2.54, 1.27, 'TMS'), '3': (0.0, 1.27, 'TCK'), '2': (2.54, 1.27, 'RST')}
-# Label anchor beyond the pad centre line, outer row (towards the board edge) and inner row. KiCad draws a 1.0 mm label
-# with a 0.18 mm stroke as a 1.18 mm high glyph whose centre lies 0.047 mm from the anchor towards the board edge
-# (KiCad's stroke font; probe.py check measures the real glyph). The outer row has 1.5 mm between the pad (mask
-# opening, no mask expansion) and the edge when the outer pad centres are 2.3 mm from the edge: 1.50 puts the glyph
-# 0.157 mm from the pads and 0.163 mm from the edge. Inner row: 1.64 puts the glyph 0.20 mm from the pads.
+# Label anchor beyond the pad centre line, row A (-y) and row B (+y). KiCad draws a 1.0 mm label with a 0.18 mm stroke as
+# a 1.18 mm high glyph whose centre lies 0.047 mm from the anchor towards -y (KiCad's stroke font; probe.py check
+# measures the real glyph): 1.50 puts the row A glyphs 0.157 mm from the pads, 1.64 the row B glyphs 0.20 mm.
 PROG_LABEL_OUTER, PROG_LABEL_INNER = 1.50, 1.64
 
 
 def fp_prog():
-    fp = Footprint('ProgPads_2x03_P2.54mm_Edge',
-                   'Programming pads, 2 rows x 3 SMD pads %.1f mm square at %.2f mm, no paste, for the back of the probe board '
-                   'at a board edge: clamp a 2 x 3 2.54 mm pogo-pin clip over the edge, or solder Dupont wires. Seen from the '
-                   'back with the edge at the top: outer row TXD (5), GND (6), VDD (1, square); inner row TMS (4), TCK (3), '
-                   'RST (2). Every pad has its name on the silkscreen, outer row labels between the pads and the edge, inner '
-                   'row labels inward, every glyph at least 0.15 mm from the pads (and from the edge with the outer pad '
-                   'centres 2.3 mm from it).' % (PROG_PAD, PROG_PITCH),
+    fp = Footprint('ProgPads_2x03_P2.54mm',
+                   'Programming pads, 2 rows x 3 SMD pads %.1f mm square at %.2f mm, no paste, for the back of the probe board: '
+                   'press a 2 x 3 2.54 mm pogo-pin jig on them, or solder thin wires. Seen from the back: row A TXD (5), GND (6), '
+                   'VDD (1, square); row B TMS (4), TCK (3), RST (2). Every pad has its name on the silkscreen, row A labels '
+                   'above row A, row B labels below row B, every glyph at least 0.15 mm from the pads.' % (PROG_PAD, PROG_PITCH),
                    'programming pads cJTAG 2x3 2.54mm SMD pogo', False)
     for n in sorted(PROG_PADS, key=int):
         x, y, name = PROG_PADS[n]
@@ -496,7 +664,7 @@ def library(out):
     lib.mkdir(parents=True, exist_ok=True)
     lib3d.mkdir(parents=True, exist_ok=True)
     report, written = {}, set()
-    for maker in (fp_u1, fp_j1):
+    for maker in (fp_u1, fp_j1, fp_bt1, fp_df13):
         fp, raw, g = maker(lib3d)
         (lib / (fp.name + '.kicad_mod')).write_text(fp.render())
         report[fp.name] = {'easyeda_pads': (raw or g)['pads'], 'pads': fp.pads}

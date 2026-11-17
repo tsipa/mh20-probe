@@ -47,7 +47,7 @@ void probe_default_config(probe_config_t *k) {
   k->sniff_window_us = LINK_SNIFF_WINDOW_US;
   k->first_link_timeout_us = LINK_PROBE_FIRST_LINK_US;
   k->link_timeout_us = LINK_PROBE_LINK_TIMEOUT_US;
-  k->trigger_burst_us = LINK_TRIGGER_BURST_US;
+  k->trigger_burst_frames = LINK_TRIGGER_BURST_FRAMES;
   k->trigger_slow_period_us = LINK_TRIGGER_SLOW_PERIOD_US;
   k->trigger_slow_us = LINK_TRIGGER_SLOW_US;
   k->release_debounce_us = LINK_RELEASE_DEBOUNCE_US;
@@ -164,15 +164,23 @@ static void contact_update(probe_core_t *c, const probe_event_t *ev, uint32_t no
        latency: still one TRIGGERED, then the release from the last edge. */
     c->contact = true; c->releasing = c->unsettled = !closed;
     c->edge_us = first; c->open_since_us = c->unsettled_us = c->edge_last_us = last;
+    /* A contact found closed when the input was armed has no real closure time: its TRIGGERED
+       and RELEASED frames say so (age_us 0xFFFF). Only the platform's flag decides: a closed
+       level without an edge in this event is a real edge whose interrupt came just after the
+       event was taken (it arrives with the next one), so it is timed from now, a few us late. */
+    c->edge_unknown = ev->edge_seen && ev->edge_at_arm;
     c->trig_count++; c->burst = 0;
     c->released_left = 0;
     /* Pending OTA_RESULT repeats start again and follow the RELEASED ones (active_next): the
        station still hears the result, and the reset after OK still waits for them. */
     if (c->result_left) c->result_left = RESULT_REPEATS;
     c->ota_active = false;  /* a closure aborts OTA at once; the slot stays unbootable */
-    c->next_hb_us = first + k->trigger_slow_us; c->hb_count = 0; c->led_next_us = now;
-    /* There are no reply windows until trigger_slow_us: after that the station gets at
-       least first_link_timeout_us before the link times out. */
+    /* Heartbeats with CONTACT follow the burst one heartbeat period after the edge (after
+       the slow repeats, if configured), counting towards the next reply window from zero. */
+    c->next_hb_us = first + (k->trigger_slow_us ? k->trigger_slow_us : k->heartbeat_period_us);
+    c->hb_count = 0; c->led_next_us = now;
+    /* No reply windows until then: after that the station gets at least
+       first_link_timeout_us before the link times out. */
     const uint32_t min_deadline = c->next_hb_us + k->first_link_timeout_us;
     if (since(c->link_deadline_us, min_deadline) < 0) c->link_deadline_us = min_deadline;
   } else {
@@ -327,8 +335,10 @@ static const probe_action_t *sniff_sleep(probe_core_t *c) {
 }
 
 static const probe_action_t *tx_triggered(probe_core_t *c, uint32_t now, bool cold) {
-  /* age_us: edge -> start of this frame, using the learned TX start-up delay. */
-  const uint16_t age = sat16(since(now, c->edge_us) + (int32_t)c->tx_lead_us[cold]);
+  /* age_us: edge -> start of this frame, using the learned TX start-up delay; saturated at
+     0xFFFF (65.535 ms or more, or no real edge time), never wrapped. The edge is at most
+     trigger_slow_us + EDGE_HOLD_US old (active_next), so since() cannot overflow here. */
+  const uint16_t age = c->edge_unknown ? 0xFFFFu : sat16(since(now, c->edge_us) + (int32_t)c->tx_lead_us[cold]);
   const bool led = led_due(c, now, c->cfg.led_period_closed_us);
   const size_t n = link_encode_triggered(c->act.tx, c->id.probe_id, c->seq, flags(c), c->trig_count, age, c->burst);
   if (c->burst != 0xFFu) c->burst++;
@@ -339,8 +349,11 @@ static const probe_action_t *tx_triggered(probe_core_t *c, uint32_t now, bool co
 static const probe_action_t *tx_released(probe_core_t *c, uint32_t now, bool cold) {
   const probe_config_t *k = &c->cfg;
   const uint16_t closed_ms = sat16(since(c->open_since_us, c->edge_us) / 1000);
+  /* age_us as in TRIGGERED: a station that lost the whole burst (a closure shorter than one
+     frame sends only one TRIGGERED) times the closure by it. */
+  const uint16_t age = c->edge_unknown ? 0xFFFFu : sat16(since(now, c->edge_us) + (int32_t)c->tx_lead_us[cold]);
   const size_t n = link_encode_released(c->act.tx, c->id.probe_id, c->seq, flags(c), c->trig_count, closed_ms,
-                                        (uint8_t)(k->released_repeats - c->released_left));
+                                        (uint8_t)(k->released_repeats - c->released_left), age);
   if (--c->released_left == 0) restart_heartbeats(c, now + k->heartbeat_period_us);
   return act_tx(c, now, cold, n, 0, true, false);
 }
@@ -405,24 +418,28 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
         return act_sleep(c, until);  /* wakes early on a new edge */
       }
       /* Otherwise the input has kept toggling since it first opened RELEASE_CHATTER_US
-         ago: the closed-contact schedule below goes on (TRIGGERED repeats, CONTACT
+         ago: the closed-contact schedule below goes on (TRIGGERED burst, CONTACT
          heartbeats, link timeout), so noise cannot silence the probe; its sleeps end at
          the debounce deadline as well (sleep_to). */
     }
     if (c->contact) {
+      /* A closure may outlast the 2^31 us reach of since(): keep the edge recent enough
+         that the phase stays "late" and closed_ms stays saturated. */
+      const uint32_t hold = k->trigger_slow_us + EDGE_HOLD_US;
+      if (since(now, c->edge_us) > (int32_t)hold) c->edge_us = now - hold;
       const int32_t age = since(now, c->edge_us);
-      if (age < (int32_t)k->trigger_burst_us) return tx_triggered(c, now, cold);  /* back to back */
+      /* Back to back: a coin cell cannot carry more, the bulk capacitor carries these. */
+      if (c->burst < k->trigger_burst_frames && c->burst != 0xFFu) return tx_triggered(c, now, cold);
       if (age < (int32_t)k->trigger_slow_us) {
         const uint32_t due = c->trig_tx_us + k->trigger_slow_period_us;
         if (reached(now, due)) return tx_triggered(c, now, cold);
         /* Wake for the first CONTACT heartbeat (edge + trigger_slow_us) if that comes first. */
         return sleep_to(c, since(due, c->next_hb_us) < 0 ? due : c->next_hb_us);
       }
-      /* Later: heartbeats with CONTACT and reply windows (next_hb_us set at the edge).
-         A closure may outlast the 2^31 us reach of since(): keep the edge recent enough
-         that the phase stays "late" and closed_ms stays saturated. */
-      const uint32_t hold = k->trigger_slow_us + EDGE_HOLD_US;
-      if (age > (int32_t)hold) c->edge_us = now - hold;
+      /* Then heartbeats with CONTACT and reply windows (next_hb_us set at the edge). The
+         closure owns the air until its first CONTACT heartbeat slot: OTA_RESULT repeats kept
+         across it wait for that slot, then go out (with CONTACT) before the heartbeat. */
+      if (!reached(now, c->next_hb_us)) return sleep_to(c, c->next_hb_us);
     }
   }
   /* RELEASED before OTA_RESULT: results kept across a closure never delay the release. */

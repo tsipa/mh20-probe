@@ -2,8 +2,9 @@
 update), contact rules, replies and their deadlines, the service flag in the ACK (2- and 3-byte
 bodies, only to frames with RFLAGS: never to protocol 1 probes), tolerant decoding of longer bodies, the service gesture (contact held
 60 s), commands, OTA server (also started from service mode), fixed-latency trips (also with
-contact bounce), timer wrap, the pairing save order (StationLink.h), probe bundle storage and the
-web upload's request state (ProbeBundleStore.h).
+contact bounce), the late-trip error (READY low until 2 minutes after the release), timer wrap, the
+pairing save order (StationLink.h), probe bundle storage and the web upload's request state
+(ProbeBundleStore.h).
 Frames and bundles are built here independently from the C headers."""
 from pathlib import Path
 import json
@@ -32,14 +33,16 @@ CMD = dict(none=0, help=1, status=2, sleep=3, wake=4, hold=5, pair=6, update=7, 
 RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID = 0, 1, 2, 3
 OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED = range(6)
 ST_RESTARTED, ST_OLD_VERSION = 0xFE, 0xFD
-ST = dict(no_link=0, ready=1, touch=2, hold=3, sleep=4, paused=5, update=6)  # StationLink::State
+ST = dict(no_link=0, ready=1, touch=2, hold=3, sleep=4, paused=5, update=6, late=7)  # StationLink::State
+LATE, LATE_HOLD = 20000, 120_000_000  # LINK_STATION_LATE_US, LINK_STATION_LATE_HOLD_US
 STAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offers=6, otaData=7, aborts=8,
             closures=9, losses=10, txTimeouts=11, lateTrips=12, updatesOk=13, updatesFailed=14, serviceHolds=15,
+            lateErrors=16,
             paired=20, pairedId=21, pairGeneration=22, waking=23, sleepMode=24, hold=25, suspended=26,
             armed=27, otaState=28, otaStatus=29, otaOffset=30, otaSize=31, otaSlot=32, lastLatency=33,
             quiet=34, txBusy=35, hasBundle=36, bundleVersion=37, fixedLatency=38, budget=39,
             versionKnown=40, fw=41, flags=42, trig=43, battery=44, rssi=45, probeRssi=46, proto=47, reset=48,
-            service=49, serviceHeld=50)
+            service=49, serviceHeld=50, lateError=51, lateTrip=52)
 def stat(name):
     v = call('stat', STAT[name])
     return v - 2**32 if name in ('rssi', 'probeRssi') and v >= 2**31 else v
@@ -61,8 +64,10 @@ def heartbeat(pid, seq, flags, trig, batt=2950, rssi=-61):
     return frame(HEARTBEAT, pid, seq, bytes([flags, trig]) + batt.to_bytes(2, 'little') + bytes([rssi & 0xFF]))
 def triggered(pid, seq, flags, trig, age, burst=0):
     return frame(TRIGGERED, pid, seq, bytes([flags, trig]) + age.to_bytes(2, 'little') + bytes([burst]))
-def released(pid, seq, flags, trig, closed_ms=40, repeat=0):
-    return frame(RELEASED, pid, seq, bytes([flags, trig]) + closed_ms.to_bytes(2, 'little') + bytes([repeat]))
+def released(pid, seq, flags, trig, closed_ms=40, repeat=0, age=None):
+    """age=None: the 5-byte body of protocol 1 and 2 probes; protocol 3 appends age_us."""
+    tail = b'' if age is None else age.to_bytes(2, 'little')
+    return frame(RELEASED, pid, seq, bytes([flags, trig]) + closed_ms.to_bytes(2, 'little') + bytes([repeat]) + tail)
 def ota_req(pid, seq, flags, slot, offset, fw):
     return frame(OTA_REQ, pid, seq, bytes([flags, slot]) + offset.to_bytes(3, 'little') + fw.to_bytes(4, 'little'))
 def ota_result(pid, seq, flags, status, fw):
@@ -118,9 +123,13 @@ def load_bundle(data):
 # ---- Station harness: times are relative to a base, so every scenario also runs across
 # the 32-bit microsecond wrap. ---------------------------------------------------------------
 class Station:
-    def __init__(s, base, paired=None):
+    """late=False turns the late-trip error off (Config::lateUs = 0): the scenarios of the other
+    contact rules close the contact with CONTACT heartbeats and missed closures, which would
+    latch it; late_trip() and the link co-simulation run with it on."""
+    def __init__(s, base, paired=None, late=False):
         s.base = base
         call('init')
+        if not late: call('lateCfg', 0, LATE_HOLD)
         if paired is not None: call('pair', 1, paired)
     def t(s, us): return (s.base + us) % 2**32
     def feed(s, f, end, rssi=-60):
@@ -138,6 +147,7 @@ class Station:
     def out(s, now): return call('outputs', s.t(now))
     def deadline(s, now): return call('deadline', s.t(now))
     def state(s, now): return call('state', s.t(now))
+    def late_left(s, now): return call('lateLeft', s.t(now))
     def reply_by(s): return (call('replyBy') - s.base) % 2**32  # relative, like the times given
 
 PID, OTHER = 0x1A2B3C4D, 0x55667788
@@ -520,6 +530,178 @@ def fixed_latency(base):
     assert not s.contact(E + 11999) and s.contact(E + 12000) and stat('lastLatency') == 4000
     s.poll(E + 12000); s.feed(released(PID, 22, 0, 10), E + 30000); assert not s.contact(E + 30000)
 
+def late_trip(base):
+    """Late-trip error (Link::lateError, LINK_STATION_LATE_US / LINK_STATION_LATE_HOLD_US): a new
+    trip shown to the machine more than 20 ms after its contact edge, or without a known edge,
+    drops READY until the contact has been seen open for 2 minutes."""
+    TA = airtime(13)  # TRIGGERED
+    def linked(s, t, trig=0):
+        s.feed(heartbeat(PID, 1, 0, trig), t)
+        assert s.ready(t) and not stat('lateError')
+    # Timely: up to 20 ms from the edge (frame end - air time - age) to the output.
+    s = Station(base, PID, late=True)
+    linked(s, 1000)
+    t = 100000
+    for k, age in enumerate((900, LATE - TA)):
+        s.feed(triggered(PID, 2, CONTACT, k + 1, age=age), t)
+        assert s.out(t) == 5 and not stat('lateError') and stat('lastLatency') == TA + age, age
+        s.feed(released(PID, 3, 0, k + 1), t + 50000); assert s.out(t + 50000) == 3
+        t += 100000
+    # 1 us later: latched at the trip, READY drops with it (loop open, trip shown).
+    s.feed(triggered(PID, 4, CONTACT, 3, age=LATE - TA + 1), t)
+    assert stat('lateError') and stat('lateErrors') == 1 and stat('lateTrip') == LATE + 1 and stat('closures') == 3
+    assert not s.ready(t) and s.out(t) == 4 and s.state(t) == ST['late'] and s.late_left(t) == 0
+    # Frames are still answered; more frames of the same closure change nothing.
+    assert s.feed(triggered(PID, 5, CONTACT, 3, age=0xFFFF, burst=1), t + 3800) is None
+    assert s.feed(heartbeat(PID, 6, CONTACT | ACKWIN, 3), t + 100000)['type'] == ACK; s.done(t + 101700)
+    assert stat('lateErrors') == 1 and s.out(t + 100000) == 4
+    # The 2 minutes run from the first frame that shows the contact open, also while the link
+    # lapses (the second base wraps the 32-bit clock during them).
+    tr = t + 200000
+    s.feed(released(PID, 7, 0, 3), tr)
+    assert s.out(tr) == 4 and s.late_left(tr) == LATE_HOLD and s.late_left(tr + 1000) == LATE_HOLD - 1000
+    s.poll(tr + 1000)
+    s.poll(tr + READY_TIMEOUT); assert stat('losses') == 1 and s.state(tr + READY_TIMEOUT) == ST['no_link']
+    s.feed(heartbeat(PID, 8, 0, 3), tr + LATE_HOLD - 2000)                   # link back, contact open
+    s.poll(tr + LATE_HOLD - 1)
+    assert stat('lateError') and not s.ready(tr + LATE_HOLD - 1) and s.state(tr + LATE_HOLD - 1) == ST['late']
+    assert s.late_left(tr + LATE_HOLD - 1) == 1
+    s.poll(tr + LATE_HOLD)
+    assert not stat('lateError') and s.ready(tr + LATE_HOLD) and s.out(tr + LATE_HOLD) == 3
+    assert s.state(tr + LATE_HOLD) == ST['ready'] and s.late_left(tr + LATE_HOLD) == 0
+    # A new closure during the wait (here a timely one) stops it; it restarts from that
+    # closure's release. Shorter hold time for this part; poll() deadline included.
+    s = Station(base, PID, late=True)
+    call('lateCfg', LATE, 200000)
+    linked(s, 1000)
+    s.feed(heartbeat(PID, 2, CONTACT, 0), 100000)                            # no edge time: latched
+    assert stat('lateError') and stat('lateTrip') == 0
+    s.feed(heartbeat(PID, 3, 0, 0), 200000)
+    assert s.late_left(200000) == 200000 and s.deadline(200000) == 200000
+    s.feed(triggered(PID, 4, CONTACT, 1, age=900), 300000)
+    assert s.late_left(300000) == 0 and stat('lateErrors') == 1 and stat('lateError')
+    s.poll(400000); assert stat('lateError')
+    s.feed(released(PID, 5, 0, 1), 350000 + 100000)
+    assert s.late_left(450000) == 200000
+    s.feed(heartbeat(PID, 6, 0, 1), 640000)
+    s.poll(649999); assert stat('lateError')
+    s.poll(650000); assert not stat('lateError') and s.ready(650000)
+    # A closure the station could not hear (during a link lapse) restarts the wait: the first
+    # frame after the lapse shows a changed trig_count (resynced, not counted as a closure).
+    s = Station(base, PID, late=True)
+    call('lateCfg', LATE, 2_000_000)
+    linked(s, 1000)
+    s.feed(heartbeat(PID, 2, CONTACT, 0), 100000)
+    s.feed(heartbeat(PID, 3, 0, 0), 200000)
+    assert s.late_left(200000) == 2_000_000
+    s.poll(200000 + READY_TIMEOUT); assert stat('losses') == 1
+    t = 1_500_000
+    s.feed(heartbeat(PID, 4, 0, 1), t)                                       # back, trig_count 1
+    assert stat('closures') == 1 and s.late_left(t) == 2_000_000
+    s.poll(2_200_000); assert stat('lateError')                               # the old wait ended here
+    s.feed(heartbeat(PID, 5, 0, 1), t + 1_900_000)
+    s.poll(t + 2_000_000 - 1); assert stat('lateError')
+    s.poll(t + 2_000_000); assert not stat('lateError') and s.ready(t + 2_000_000)
+    # So does a HELLO of a probe that restarted (count from 0 again); an unchanged count does not.
+    s = Station(base, PID, late=True)
+    call('lateCfg', LATE, 2_000_000)
+    linked(s, 1000, trig=7)
+    s.feed(heartbeat(PID, 2, CONTACT, 7), 100000)
+    s.feed(heartbeat(PID, 3, 0, 7), 200000)
+    s.feed(hello(PID, 4, ACKWIN, 7), 1_000_000); s.done(1_001_700)
+    assert s.late_left(1_000_000) == 1_200_000                                # same count: wait goes on
+    s.feed(hello(PID, 5, ACKWIN, 0), 1_100_000); s.done(1_101_700)
+    assert s.late_left(1_100_000) == 2_000_000 and stat('closures') == 1
+    # Every closure without a known edge time latches it (lateTrip 0).
+    cases = (
+        ('CONTACT heartbeat', heartbeat(PID, 9, CONTACT, 0)),
+        ('trig_count change', heartbeat(PID, 9, 0, 1)),
+        ('saturated age', triggered(PID, 9, CONTACT, 1, age=0xFFFF)),
+        ('HELLO with CONTACT', hello(PID, 9, ACKWIN | CONTACT, 1)),
+        ('missed closure', released(PID, 9, 0, 1)),
+        ('OTA_RESULT with CONTACT', ota_result(PID, 9, CONTACT, 0, FW_NEW)),
+        ('OTA_REQ with CONTACT', ota_req(PID, 9, CONTACT | OTA, 1, 0, FW_NEW)),
+    )
+    for name, f in cases:
+        s = Station(base, PID, late=True)
+        linked(s, 1000)
+        s.feed(f, 100000)
+        assert stat('closures') == 1 and stat('lateError') and stat('lateTrip') == 0, name
+        assert not s.ready(100000) and s.out(100000) == 4, name
+    # A missed closure (its only TRIGGERED lost) seen in RELEASED: protocol 3 probes append
+    # age_us, so its trip is timed like a TRIGGERED; a 5-byte RELEASED (protocol 1, 2) or a
+    # saturated age is not.
+    RA = airtime(15)  # RELEASED with age_us
+    for age, late in ((5000, False), (LATE - RA, False), (LATE - RA + 1, True), (0xFFFF, True), (None, True)):
+        s = Station(base, PID, late=True)
+        linked(s, 1000)
+        s.feed(released(PID, 2, 0, 1, age=age), 100000)
+        assert stat('closures') == 1 and bool(stat('lateError')) == late, age
+        if not late:
+            assert s.out(100000) == 5 and stat('lastLatency') == RA + age, age
+            s.feed(released(PID, 3, 0, 1, repeat=1, age=age + RA + 200), 100000 + RA + 200)
+            assert s.out(100000 + RA + 200) == 3, age                         # the next repeat opens
+    # A closure first seen after the link lapsed (contact open before) has no edge time; one
+    # that was already closed before the lapse is no new closure.
+    s = Station(base, PID, late=True)
+    linked(s, 1000)
+    s.poll(1000 + READY_TIMEOUT)
+    s.feed(heartbeat(PID, 2, CONTACT, 0), 1000 + READY_TIMEOUT + 1000)
+    assert stat('closures') == 1 and stat('lateError')
+    s = Station(base, PID, late=True)
+    linked(s, 1000)
+    s.feed(triggered(PID, 2, CONTACT, 1, age=900), 100000)
+    s.poll(100000 + READY_TIMEOUT)
+    s.feed(heartbeat(PID, 3, CONTACT, 1), 100000 + READY_TIMEOUT + 1000)
+    assert stat('closures') == 1 and not stat('lateError') and s.out(100000 + READY_TIMEOUT + 1000) == 5
+    # Fixed latency: the limit is the budget if that is longer than 20 ms.
+    s = Station(base, PID, late=True)
+    assert call('command', CMD['latency'], 8000) == RES_OK
+    linked(s, 1000)
+    s.feed(triggered(PID, 2, CONTACT, 1, age=12000 - TA), 100000)            # late for the budget: counted
+    assert s.contact(100000) and stat('lateTrips') == 1 and not stat('lateError') and s.out(100000) == 5
+    s.feed(released(PID, 3, 0, 1), 150000)
+    s.feed(triggered(PID, 4, CONTACT, 2, age=LATE + 1 - TA), 250000)
+    assert stat('lateTrips') == 2 and stat('lateError') and stat('lateTrip') == LATE + 1
+    s = Station(base, PID, late=True)
+    assert call('command', CMD['latency'], 30000) == RES_OK
+    linked(s, 1000)
+    s.feed(triggered(PID, 2, CONTACT, 1, age=25000 - TA), 100000)            # delayed to the 30 ms budget
+    assert not s.contact(100000) and s.contact(105000) and not stat('lateError') and stat('lastLatency') == 30000
+    s.poll(105000); s.feed(released(PID, 3, 0, 1), 150000); s.poll(160000)
+    s.feed(triggered(PID, 4, CONTACT, 2, age=31000 - TA), 250000)
+    assert stat('lateError') and stat('lateTrip') == 31000
+    # A re-closure while the previous trip is still shown (pending delayed trip) is no new edge
+    # for the machine: not judged, even without an edge time.
+    s = Station(base, PID, late=True)
+    assert call('command', CMD['latency'], 8000) == RES_OK
+    linked(s, 1000)
+    s.feed(triggered(PID, 2, CONTACT, 1, age=900), 100000)                   # trip due at 103580
+    s.feed(released(PID, 3, 0, 1), 101000)
+    s.feed(heartbeat(PID, 4, CONTACT, 2), 102000)
+    assert stat('closures') == 2 and not stat('lateError')
+    # Unpairing keeps the error; its wait restarts at the next frame showing the contact open.
+    s = Station(base, PID, late=True)
+    linked(s, 1000)
+    s.feed(heartbeat(PID, 2, CONTACT, 0), 100000)
+    s.feed(released(PID, 3, 0, 0), 200000); assert s.late_left(200000) == LATE_HOLD
+    assert call('command', CMD['pair'], 0) == RES_OK and not stat('paired') and stat('lateError')
+    assert s.late_left(250000) == 0
+    s.feed(hello(PID, 4, ACKWIN, 0), 300000); s.done(301700)
+    assert stat('paired') and stat('lateError') and s.late_left(300000) == LATE_HOLD and not s.ready(300000)
+    # Hold and sleep show their own state; the error stays under them.
+    assert call('command', CMD['hold'], 0) == RES_OK and s.state(300000) == ST['hold']
+    assert call('command', CMD['sleep'], 0) == RES_OK and s.state(300000) == ST['sleep']
+    assert call('command', CMD['wake'], 0) == RES_OK and s.state(300000) == ST['late'] and stat('lateError')
+    # Only a station restart clears it at once.
+    call('init'); assert not stat('lateError') and stat('lateErrors') == 0
+    # lateUs = 0: off.
+    s = Station(base, PID)
+    linked(s, 1000)
+    s.feed(heartbeat(PID, 2, CONTACT, 0), 100000)
+    assert stat('closures') == 1 and not stat('lateError') and s.out(100000) == 5
+
+
 def bundle_store():
     call('flashReset')
     assert call('storeWrite', 0, 16) == 0                               # not started
@@ -667,7 +849,7 @@ def service_flag(base):
     call('service', 0)
     r = s.feed(heartbeat(PID, 8, ACKWIN | RFLAGS, 0), 1600000); s.done(1601700)
     assert r['type'] == ACK and r['L'] == 10 and r['rflags'] == 0
-    # Pairing by protocol: 0 never, 1 (oldest supported), 2 (this version) and newer do.
+    # Pairing by protocol: 0 never, 1 (oldest supported), 2, 3 (this version) and newer do.
     for proto, pairs in ((0, False), (1, True), (2, True), (3, True), (255, True)):
         s = Station(base)
         s.poll(0); s.done(3000)
@@ -805,6 +987,14 @@ print('PASS: OTA offer by slot, chunked image transfer, aborts, result handling,
 for base in BASES:
     fixed_latency(base)
 print('PASS: fixed-latency trips, late frames, minimum trip pulse, mode switch, re-closure during a pending trip.')
+for base in BASES + (2**32 - 60_000_000,):
+    late_trip(base)
+print('PASS: late-trip error: trips up to 20 ms after the contact edge are fine, 1 us more latches it (READY low, loop '
+      'open, state LATE); so does every closure without a known edge (CONTACT heartbeat, trig_count change, saturated '
+      'age, HELLO, missed closure, OTA frames, a closure first seen after the link lapsed); held until the contact has '
+      'been seen open for 2 minutes (each new closure restarts the wait, also one the station could not hear during a '
+      'link lapse, seen by a changed trig_count; across a link loss and the 32-bit wrap); '
+      'fixed-latency budget, a trip still shown, unpairing, hold/sleep states, off with lateUs = 0, cleared by a restart.')
 bundle_store()
 print('PASS: bundle storage: streamed erase/write, validation, invalidation, truncation, oversize.')
 result = {'passed': True, 'timer_bases': list(BASES),

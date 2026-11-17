@@ -6,6 +6,7 @@
                               footprints, pads (with their copper and solder mask outlines), tracks, vias, zone fills
                               and silk texts (text box and stroked glyph box), spec coordinates, for the checks
   pcblib <library> <out.json> pads of every footprint in a footprint library KiCad can read (e.g. an Altium .PcbLib)
+  step_prep <board> <out>     copy of the board with the library 3D models shown instead of the box models (STEP export)
 
 Coordinates in the job are page coordinates in mm (spec coordinates + page offset).
 """
@@ -63,6 +64,21 @@ def segment(b, layer, a, c, width):
     b.Add(s)
 
 
+def in_poly(x, y, pts):
+    inside = False
+    for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+        if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+            inside = not inside
+    return inside
+
+
+def seg_d(x, y, a, c):
+    dx, dy = c[0] - a[0], c[1] - a[1]
+    L2 = dx * dx + dy * dy
+    t = 0 if L2 == 0 else max(0, min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / L2))
+    return math.hypot(x - a[0] - t * dx, y - a[1] - t * dy)
+
+
 def flip(fp):
     fp.Flip(fp.GetPosition(), p.FLIP_DIRECTION_LEFT_RIGHT)       # mirror x; the spec then sets the orientation
 
@@ -90,11 +106,24 @@ def build(job_path):
             b.Add(nets[name])
         return nets[name]
 
-    # outline: rectangle with rounded corners
-    x1, y1, x2, y2 = job['outline']['rect']
-    r = float(job['outline'].get('radius', 0))
-    for a, c in (((x1 + r, y1), (x2 - r, y1)), ((x2, y1 + r), (x2, y2 - r)), ((x2 - r, y2), (x1 + r, y2)), ((x1, y2 - r), (x1, y1 + r))):
-        segment(b, p.Edge_Cuts, V(*a), V(*c), 0.05)
+    # outline: a circle [cx, cy, radius], or a rectangle with rounded corners; x1..y2 is its bounding box (zones, stitching
+    # grid: KiCad clips the zone fill to the board outline)
+    if 'circle' in job['outline']:
+        cx, cy, r = job['outline']['circle']
+        x1, y1, x2, y2 = cx - r, cy - r, cx + r, cy + r
+        s = p.PCB_SHAPE(b)
+        s.SetShape(p.SHAPE_T_CIRCLE)
+        s.SetLayer(p.Edge_Cuts)
+        s.SetWidth(mm(0.05))
+        s.SetCenter(V(cx, cy))
+        s.SetRadius(mm(r))
+        b.Add(s)
+        r = 0
+    else:
+        x1, y1, x2, y2 = job['outline']['rect']
+        r = float(job['outline'].get('radius', 0))
+        for a, c in (((x1 + r, y1), (x2 - r, y1)), ((x2, y1 + r), (x2, y2 - r)), ((x2 - r, y2), (x1 + r, y2)), ((x1, y2 - r), (x1, y1 + r))):
+            segment(b, p.Edge_Cuts, V(*a), V(*c), 0.05)
     if r > 0:
         k = r * (1 - math.sqrt(.5))
         for (sx, sy), (mx, my), (ex, ey) in (((x2 - r, y1), (x2 - k, y1 + k), (x2, y1 + r)), ((x2, y2 - r), (x2 - k, y2 - k), (x2 - r, y2)),
@@ -123,6 +152,8 @@ def build(job_path):
         fp.SetOrientationDegrees(float(part.get('rot', 0)))
         if part.get('path'):
             fp.SetPath(p.KIID_PATH(part['path']))
+        if part.get('board_only'):                               # e.g. mounting holes: not in the schematic (parity)
+            fp.SetBoardOnly(True)
         for key in ('MPN', 'Maker', 'LCSC'):                    # same fields as the schematic symbol (parity)
             if part.get(key.lower()):
                 fld = p.PCB_FIELD(fp, p.FIELD_T_USER, key)
@@ -227,6 +258,34 @@ def build(job_path):
             ol.Append(mm(xy[0]), mm(xy[1]))
         b.Add(z)
         zones.append((z, LAYERS[zs['layer']]))     # a new zone's GetLayer() does not follow SetLayer() before a save
+    # rule areas (keepouts): a circle [cx, cy, r] or a polygon, on the given copper layers; "allow" lists what may sit
+    # inside (tracks, vias, pads, pour, footprints; default nothing but pads and footprints)
+    keepouts = []
+    for ks in job.get('keepouts', []):
+        allow = set(ks.get('allow', ['pads', 'footprints']))
+        z = p.ZONE(b)
+        z.SetIsRuleArea(True)
+        z.SetZoneName(ks.get('name', ''))
+        ls = p.LSET()
+        for name in ks['layers']:
+            ls.AddLayer(LAYERS[name])
+        z.SetLayerSet(ls)
+        z.SetDoNotAllowTracks('tracks' not in allow)
+        z.SetDoNotAllowVias('vias' not in allow)
+        z.SetDoNotAllowPads('pads' not in allow)
+        z.SetDoNotAllowZoneFills('pour' not in allow)
+        z.SetDoNotAllowFootprints('footprints' not in allow)
+        if 'circle' in ks:
+            kx, ky, kr = ks['circle']
+            pts = [(kx + kr * math.cos(a * math.pi / 36), ky + kr * math.sin(a * math.pi / 36)) for a in range(72)]
+        else:
+            pts = ks['poly']
+        ol = z.Outline()
+        ol.NewOutline()
+        for x, y in pts:
+            ol.Append(mm(x), mm(y))
+        b.Add(z)
+        keepouts.append((pts, 'vias' not in allow))
     b.BuildConnectivity()                  # island removal needs the connectivity
     filler = p.ZONE_FILLER(b)
     filler.Fill(b.Zones())
@@ -248,8 +307,18 @@ def build(job_path):
                 holes.append((r4(t.GetPosition().x), r4(t.GetPosition().y), r4(t.GetDrill()) / 2))
         placed, why = [], {'excluded': 0, 'under silk text': 0, 'near hole': 0, 'spacing': 0, 'outside fill': 0}
 
+        def excluded(x, y):
+            for e in st.get('exclude', []):
+                if 'circle' in e and math.hypot(x - e['circle'][0], y - e['circle'][1]) <= e['circle'][2] + rad:
+                    return True
+                if 'rect' in e and e['rect'][0] <= x <= e['rect'][2] and e['rect'][1] <= y <= e['rect'][3]:
+                    return True
+            # no stitching via in a rule area that forbids vias (whole via disc outside it)
+            return any(no_vias and (in_poly(x, y, pts) or min(seg_d(x, y, pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))) < rad)
+                       for pts, no_vias in keepouts)
+
         def ok(x, y, min_sep):
-            if any(e['rect'][0] <= x <= e['rect'][2] and e['rect'][1] <= y <= e['rect'][3] for e in st.get('exclude', [])):
+            if excluded(x, y):
                 why['excluded'] += 1
             elif any(bx1 - rad <= x <= bx2 + rad and by1 - rad <= y <= by2 + rad for bx1, by1, bx2, by2 in silk_boxes):
                 why['under silk text'] += 1
@@ -376,6 +445,25 @@ def report(board, out, ox, oy):
                                                                           len(g['vias']), len(g['zones'])))
 
 
+def step_prep(src, dst):
+    """Copy of the board for the STEP/GLB export: where a footprint shows a plain box model (probe.py box_model) and still
+    carries its hidden library model, show the library model instead (the STEP exporter cannot use VRML boxes)."""
+    b = p.LoadBoard(src)
+    swapped = []
+    for fp in b.GetFootprints():
+        models = fp.Models()
+        boxes = [i for i in range(len(models)) if models[i].m_Show and models[i].m_Filename.endswith('_box.wrl')]
+        lib = [i for i in range(len(models)) if not models[i].m_Show and 'KICAD' in models[i].m_Filename]
+        if boxes and lib:
+            for i in boxes:
+                models[i].m_Show = False
+            for i in lib:
+                models[i].m_Show = True
+            swapped.append(fp.GetReference())
+    save(dst, b)
+    print('step_prep: library 3D models shown for %s' % ' '.join(sorted(swapped)))
+
+
 def pcblib(lib, out):
     res = {}
     for name in p.FootprintEnumerate(lib):
@@ -389,4 +477,4 @@ def pcblib(lib, out):
 
 
 if __name__ == '__main__':
-    {'skeleton': skeleton, 'build': build, 'report': report, 'pcblib': pcblib}[sys.argv[1]](*sys.argv[2:])
+    {'skeleton': skeleton, 'build': build, 'report': report, 'pcblib': pcblib, 'step_prep': step_prep}[sys.argv[1]](*sys.argv[2:])

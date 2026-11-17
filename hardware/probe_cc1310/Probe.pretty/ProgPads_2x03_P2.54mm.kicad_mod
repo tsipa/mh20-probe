@@ -1,11 +1,11 @@
-(footprint "ProgPads_2x03_P2.54mm_Edge"
+(footprint "ProgPads_2x03_P2.54mm"
 	(version 20260206)
 	(generator "easyeda_fp")
 	(layer "F.Cu")
-	(descr "Programming pads, 2 rows x 3 SMD pads 1.6 mm square at 2.54 mm, no paste, for the back of the probe board at a board edge: clamp a 2 x 3 2.54 mm pogo-pin clip over the edge, or solder Dupont wires. Seen from the back with the edge at the top: outer row TXD (5), GND (6), VDD (1, square); inner row TMS (4), TCK (3), RST (2). Every pad has its name on the silkscreen, outer row labels between the pads and the edge, inner row labels inward, every glyph at least 0.15 mm from the pads (and from the edge with the outer pad centres 2.3 mm from it).")
+	(descr "Programming pads, 2 rows x 3 SMD pads 1.6 mm square at 2.54 mm, no paste, for the back of the probe board: press a 2 x 3 2.54 mm pogo-pin jig on them, or solder thin wires. Seen from the back: row A TXD (5), GND (6), VDD (1, square); row B TMS (4), TCK (3), RST (2). Every pad has its name on the silkscreen, row A labels above row A, row B labels below row B, every glyph at least 0.15 mm from the pads.")
 	(tags "programming pads cJTAG 2x3 2.54mm SMD pogo")
 	(property "Reference" "REF**" (at 4.94 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.18))))
-	(property "Value" "ProgPads_2x03_P2.54mm_Edge" (at 0 4.47 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.12))))
+	(property "Value" "ProgPads_2x03_P2.54mm" (at 0 4.47 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.12))))
 	(property "Datasheet" "" (at 0 0 0) (layer "F.Fab") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
 	(property "Description" "" (at 0 0 0) (layer "F.Fab") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
 	(attr smd)

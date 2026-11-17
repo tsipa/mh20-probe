@@ -46,7 +46,9 @@ SSTAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offe
              pairedId=21, waking=22, otaState=23, otaStatus=24, otaOffset=25, armed=26, versionKnown=27, fw=28,
              trig=29, lastLatency=30, powered=31, calibrations=32, sleepMode=33, nvsPaired=34, nvsId=35,
              lateReplies=36, flushes=37, calScheduled=38, calSkipped=39, ready=40, updating=41, phase=42,
-             service=43, serviceHolds=44, idleLeft=45, serviceHeld=46, proto=47, requests=48)
+             service=43, serviceHolds=44, idleLeft=45, serviceHeld=46, proto=47, requests=48,
+             lateErrors=49, lateError=50, lateTrip=51)
+LATE_HOLD = 120 * S  # LINK_STATION_LATE_HOLD_US
 CMD = dict(sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10)
 R_TX, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT, R_SVC, R_LED = range(1, 14)
 PROBE, STATION, INTF = 0, 1, 2
@@ -55,7 +57,7 @@ B_NONE, B_NORMAL, B_TRIAL, B_FALLBACK = range(4)
 OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED = range(6)
 ST_OLD_VERSION = 0xFD
 FREE, TRIP, OFF = 3, 5, 4  # output bits: READY | loop closed << 1 | trip << 2
-HB_AIR, TRIG_AIR, REL_AIR, ACK_AIR, OTA_REQ_AIR, OTA_DATA_AIR = 3520, 3520, 3520, 3040, 4160, 10880
+HB_AIR, TRIG_AIR, REL_AIR, ACK_AIR, OTA_REQ_AIR, OTA_DATA_AIR = 3520, 3520, 3840, 3040, 4160, 10880  # RELEASED: + age_us
 # Co-simulation defaults (link_sim_wasm.cpp reset()).
 IRQ_LAT, LEAD_COLD, LEAD_HOT, ST_FEED, ST_REPLY, ST_TURN, ST_CAL, ST_CAL_DEFER = 25, 1000, 200, 150, 400, 50, 800, 10000
 
@@ -332,11 +334,14 @@ def closure_cycle(s, n, rng, fixed=None, lossy=False):
     lossy: frames may be lost (collisions), so a few more frames may be needed."""
     lat, rel, busy = [], [], []
     closures0, trig0 = s.ss('closures'), s.ps('trig')
-    # Release: an opening edge just after a TRIGGERED was issued from sleep (slow repeats after
-    # the first second) waits for that frame (cold start + air time); RELEASED follows with the
-    # radio on. Any later edge, or the 2 ms debounce from sleep, gives less.
+    # Release: an opening edge while a TRIGGERED of the burst is on air waits for that frame
+    # (cold start + air time); one just after a CONTACT heartbeat with a reply window was issued
+    # that it could not abort (a bounce at the release leaves the closure unsettled, and then
+    # edges do not abort heartbeats) waits for that heartbeat and the station's ACK; RELEASED
+    # follows with the radio on. Any later edge, or the 2 ms debounce from sleep, gives less.
     lead_cold, lead_hot = s.c('get_param', P['LEAD_COLD']), s.c('get_param', P['LEAD_HOT'])
-    rel_max = max(lead_cold + TRIG_AIR, 2000 + lead_cold) + lead_hot + REL_AIR + ST_FEED + 10
+    wait = max(lead_cold + TRIG_AIR, 2000 + lead_cold, lead_cold + HB_AIR + ST_REPLY + ACK_SVC_AIR)
+    rel_max = wait + lead_hot + REL_AIR + ST_FEED + 10
     for i in range(n):
         tc = s.now() + 150 * MS + rng.randrange(400 * MS)
         hold = rng.choice((800, 5 * MS, 40 * MS, 300 * MS, 1500 * MS))
@@ -365,7 +370,9 @@ def closure_cycle(s, n, rng, fixed=None, lossy=False):
         assert t_free is not None
         rel.append(t_free - rel_open)
         if fixed is None:
-            assert 2000 + REL_AIR <= t_free - rel_open <= (15000 if lossy else rel_max), (i, t_free - rel_open)
+            # lossy: up to two of the three RELEASED repeats lost, each one costs a repeat
+            lossy_max = rel_max + 2 * (lead_hot + REL_AIR)
+            assert 2000 + REL_AIR <= t_free - rel_open <= (lossy_max if lossy else rel_max), (i, t_free - rel_open)
         else:  # the delayed trip is still shown for minTripUs (2 ms, less the poll jitter)
             assert t_free - t_trip >= 2000 - 100, t_free - t_trip
             assert t_free - rel_open <= max(rel_max, t_trip + 2000 + 200 - rel_open)
@@ -509,10 +516,54 @@ def test_recalibration_closure():
              hits, max(lat['cal'])))
 
 
+def test_late_trip():
+    """The late-trip error end to end: a closure whose whole TRIGGERED burst is lost (the channel
+    jammed for 30 ms at the touch) reaches the station only with the first CONTACT heartbeat,
+    100 ms after the edge. The station then drops READY with the trip (never a trip with READY
+    high: the machine sees the measurement fail) and keeps it low until 2 minutes after the
+    release; the next closure is timely and normal again."""
+    s = linked_pair(seed=191)
+    tc = s.now() + 1 * S + 37
+    s.run(tc - 1)
+    closures = s.ss('closures')
+    s.set('LOSS', 65536)  # every frame lost
+    s.contact(tc)
+    s.run(tc + 30 * MS)
+    s.set('LOSS', 0)
+    s.run(tc + 1 * S)
+    burst = s.tx(PROBE, [pl.TRIGGERED], since=tc, whole=False)
+    assert len(burst) == 5 and burst[-1].end - tc < 20 * MS and not s.rx(STATION, [pl.TRIGGERED], since=tc)
+    assert s.ss('closures') == closures + 1 and s.ss('lateError') and s.ss('lateTrip') == 0
+    outs = s.outs(tc)
+    assert outs and outs[0][1] == OFF, outs
+    assert 100 * MS <= outs[0][0] - tc <= 100 * MS + LEAD_COLD + HB_AIR + ST_FEED + 1 * MS, outs[0][0] - tc
+    assert TRIP not in [b for _, b in outs] and s.ps('linked')
+    t_rel = s.now()
+    s.contact(t_rel)
+    s.run(t_rel + LATE_HOLD - 1 * S)
+    assert s.out_at(s.now()) == OFF and s.ss('lateError')
+    s.run(t_rel + LATE_HOLD + 1 * S)
+    free = s.first_out(FREE, t_rel)
+    assert free and LATE_HOLD <= free - t_rel <= LATE_HOLD + 20 * MS, free and free - t_rel
+    tc2 = s.now() + 50 * MS + 37
+    s.contact(tc2, tc2 + 300 * MS)
+    s.run(tc2 + 1 * S)
+    t_trip = s.first_out(TRIP, tc2)
+    assert t_trip and t_trip - tc2 <= 8 * MS and not s.ss('lateError') and s.out_at(s.now()) == FREE
+    assert s.ss('lateErrors') == 1
+    report['late_trip'] = dict(error_at_us=outs[0][0] - tc, ready_back_after_release_us=free - t_rel)
+    print('PASS: late trip end to end: a closure whose 5 TRIGGERED are all lost reaches the station with the first '
+          'CONTACT heartbeat (%.1f ms after the edge): READY drops with the trip, never a trip with READY high; READY '
+          'back %.3f s after the release; the next closure trips in %d us as usual.'
+          % ((outs[0][0] - tc) / 1000, (free - t_rel) / S, t_trip - tc2))
+
+
 def test_closed_at_arming():
     """CORE4: a contact that closed while the input was disarmed (sniff), or is closed at
     reset, counts as an edge when the input is armed: the probe sends TRIGGERED before any
-    HELLO, and the station never shows the probe free before the trip."""
+    HELLO, and the station never shows the probe free before the trip. When it closed is
+    unknown (age_us 0xFFFF; a reset during a touch must not look like a timely trip), so the
+    station latches the late-trip error: READY stays low until 2 minutes after the release."""
     for k, (bases, ppm) in enumerate(CLOCKS):
         # a) Closed during sniff, then woken by the paired station.
         s = Sim(seed=121 + k, bases=bases, ppm=ppm)
@@ -531,19 +582,24 @@ def test_closed_at_arming():
         s.run(wake.t + 10 * S + 500 * MS)
         first = s.tx(PROBE, since=t_on, whole=False)[0]
         assert first.type == pl.TRIGGERED and first.t - wake.t <= LEAD_HOT + 10, (first, wake)
+        assert len(s.tx(PROBE, [pl.TRIGGERED], since=t_on, whole=False)) == 5
         hello = s.tx(PROBE, [pl.HELLO], since=t_on, whole=False)
-        assert hello and hello[0].t - wake.t >= 10 * S - 10 * MS  # first CONTACT heartbeat slot
-        heard = s.rx(STATION, [pl.TRIGGERED], since=t_on)[0]
-        trig = [x for x in s.tx(PROBE, [pl.TRIGGERED]) if x.id == heard.id][0]
-        # The station's edge estimate (frame end - air time - age_us) is the arm time.
-        assert abs(trig.end - s.ss('lastLatency') - wake.t) <= 20, (trig.end - s.ss('lastLatency'), wake.t)
-        assert s.outs(t_on)[0][1] == TRIP, s.outs(t_on)  # no free state before the trip
+        # The first CONTACT heartbeat slot, 100 ms after the arm time.
+        assert hello and 90 * MS <= hello[0].t - wake.t <= 100 * MS + LEAD_COLD + 10 * MS, hello[0].t - wake.t
+        # No edge estimate: the late-trip error from the first frame, READY low and the loop open
+        # all the time (never free, and no trip shown as if it were timely).
+        assert s.ss('lateError') and s.ss('lateErrors') == 1 and s.ss('lateTrip') == 0 and s.ss('lastLatency') == 0
+        assert {b for _, b in s.outs(t_on)} <= {OFF}, s.outs(t_on)
         assert s.ss('closures') == 1 and s.ps('linked')
         t_rel = s.now()
         s.contact(t_rel)
-        s.runfor(1 * S)
-        assert s.out_at(s.now()) == FREE and s.first_out(FREE, t_rel) - t_rel <= 10 * MS
-        # b) Closed at reset with the station on: TRIGGERED first, timed from the arm time.
+        s.run(t_rel + LATE_HOLD - 1 * S)
+        assert s.out_at(s.now()) == OFF and s.ss('lateError') and s.ps('linked')
+        s.run(t_rel + LATE_HOLD + 1 * S)
+        free = s.first_out(FREE, t_rel)
+        assert free and LATE_HOLD <= free - t_rel <= LATE_HOLD + 20 * MS, free and free - t_rel  # from the RELEASED
+        assert not s.ss('lateError') and s.out_at(s.now()) == FREE
+        # b) Closed at reset with the station on: TRIGGERED first, age_us 0xFFFF (no closure time).
         s = Sim(seed=125 + k, bases=bases, ppm=ppm)
         s.factory()
         s.c('station_nvs', 1, PID)
@@ -555,14 +611,13 @@ def test_closed_at_arming():
         boot = s.boots()[0][0]
         first = s.tx(PROBE, whole=False)[0]
         assert first.type == pl.TRIGGERED and first.t - boot <= LEAD_COLD + 10, first
-        heard = s.rx(STATION, [pl.TRIGGERED])[0]
-        trig = [x for x in s.tx(PROBE, [pl.TRIGGERED]) if x.id == heard.id][0]
-        assert abs(trig.end - s.ss('lastLatency') - boot) <= 20, (trig.end - s.ss('lastLatency'), boot)
+        assert s.rx(STATION, [pl.TRIGGERED]) and s.ss('lateError') and s.ss('lateTrip') == 0
         outs = [b for _, b in s.outs()]
-        assert outs and outs[0] == TRIP and FREE not in outs, s.outs()
+        assert FREE not in outs and TRIP not in outs, s.outs()
     print('PASS: contact already closed when the input is armed (closed during sniff and woken by the station, '
-          'closed at reset): TRIGGERED goes first, timed from the arm time, HELLO 10 s later; the station shows '
-          'the trip without a free state first.')
+          'closed at reset): TRIGGERED goes first with age_us saturated (closure time unknown), HELLO 100 ms later; '
+          'the station latches the late-trip error: READY low and the loop open from the first frame, never free, '
+          'free again 2 minutes after the release.')
 
 
 # ---- 4. SLEEP, station power loss, probe battery pull ---------------------------------------
@@ -840,7 +895,8 @@ def test_ota_closure_at_result():
     """A closure after the last OTA_DATA, before the station has heard an OTA_RESULT (the probe
     is checking and marking the image, or sending the first OK). The closure is reported at
     once, and the probe sends its three results again after the RELEASED repeats (or with
-    CONTACT once the closure lasts 10 s), so the station still judges the update: success and
+    CONTACT at the first CONTACT heartbeat slot, edge + 100 ms, while the contact is still
+    closed), so the station still judges the update: success and
     no more offers with a working image, failure and no more offers with one that rolls back.
     READY returns with the trip and is low again from the first OK until the verdict."""
     lat = []
@@ -869,12 +925,13 @@ def test_ota_closure_at_result():
         done = ota[-1][0]
         assert all(b == OFF for _, b in s.outs(t_v, done)) and s.out_at(t_v) == OFF and s.out_at(done) == FREE
         assert s.ss('offers') == 1 and not s.ss('armed'), (k, s.ota(t0))
-        if hold < 10 * S:
+        if hold < 100 * MS:
             # Released first: RELEASED repeats, then the results; READY was back in between.
             assert rel[-1].t < res[0].t and s.first_out(FREE, t_trip) < t_v, k
         else:
-            # Still closed at 10 s: the results go out with CONTACT, the reset waits for the release.
-            assert tc + 10 * S <= res[0].t < tc + 10 * S + 200 * MS and res[-1].t < rel[0].t, k
+            # Still closed at edge + 100 ms: the results go out with CONTACT at that slot, the
+            # reset waits for the release.
+            assert tc + 100 * MS <= res[0].t < tc + 300 * MS and res[-1].t < rel[0].t, k
         if tag == b'deaf-rx':
             assert s.ss('otaState') == OTA_FAILED and s.ss('otaStatus') == ST_OLD_VERSION, s.ota(t0)
             assert s.ss('updatesFailed') == 1 and s.ss('updatesOk') == 0 and s.ps('fw') == V1 and s.ps('slot') == 0
@@ -884,7 +941,7 @@ def test_ota_closure_at_result():
             assert s.ps('fw') == V2 and s.ps('slot') == 1 and not s.ps('trial') and s.ps('linked')
         s.check_flash_rules()
     print('PASS: %d closures after the last OTA_DATA, before any OTA_RESULT was heard: trip %d..%d us after the edge, '
-          'the three results follow the RELEASED repeats (with CONTACT during a 12 s closure), READY low again from '
+          'the three results follow the RELEASED repeats (with CONTACT 100 ms into a 12 s closure), READY low again from '
           'the first OK until the verdict; success with a working image, failure after the rollback of a deaf one, '
           'no second offer.' % (len(lat), min(lat), max(lat)))
 
@@ -1303,6 +1360,7 @@ def main():
     test_contact_latency()
     test_recalibration_closure()
     test_closed_at_arming()
+    test_late_trip()
     test_sleep_command()
     test_station_power_loss()
     test_battery_pull()

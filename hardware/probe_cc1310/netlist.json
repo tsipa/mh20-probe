@@ -1,5 +1,5 @@
 {
- "description": "Probe radio board P2 netlist (source for the schematic, the board and the BOM). Pins are REF.PIN; net names carry the root-sheet prefix '/' as KiCad exports them. Ebyte E70-433MT14S (CC1310): CONTACT on DIO0 (pad 20, M0), LED on DIO1 (pad 19, M1), debug UART TX on DIO3 (pad 12, TXD), cJTAG TMS/TCK (pads 5/4), RESET_N (pad 3), RF on ANT (pad 6). CR2477 off-board on J4. Part field 'assembly': JLC = placed by JLCPCB (in fab/probe-jlc-bom.csv and -cpl.csv), user = bought and soldered by the user (not in the JLC files), PCB = copper feature, nothing to buy.",
+ "description": "Probe radio board P3 netlist (source for the schematic, the board and the BOM). Pins are REF.PIN; net names carry the root-sheet prefix '/' as KiCad exports them. Ebyte E70-433MT14S (CC1310): CONTACT on DIO0 (pad 20, M0), LED on DIO1 (pad 19, M1), debug UART TX on DIO3 (pad 12, TXD), cJTAG TMS/TCK (pads 5/4), RESET_N (pad 3), RF on ANT (pad 6). CR2477 cell on the board in BT1 (side-loading retainer); probe switch on J3 and probe LED on J4 (Hirose DF13 2-pin). Part field 'assembly': JLC = placed by JLCPCB (in fab/probe-jlc-bom.csv and -cpl.csv), user = bought separately and soldered by hand (not in the JLC files), PCB = copper feature, nothing to buy.",
  "parts": {
   "U1": {
    "value": "E70-433MT14S",
@@ -122,14 +122,14 @@
    "package": "SMD module 10.0 x 10.0 x 2.5 mm, 20 castellated pads at 1.27 mm",
    "aliexpress": "Ebyte E70-433MT14S CC1310 433MHz (Ebyte official store)",
    "alternates": "none pin compatible in this size; E70-900MT14S (868/915 MHz version, RF part not designed for it)",
-   "notes": "Soldered by the user with an iron after the JLCPCB assembly (DNP for JLCPCB, not in the JLC BOM/CPL): JLCPCB stocks it for Standard PCBA only. 433 MHz version. No bottom pad, only the 20 castellations. The factory transparent-UART firmware is erased by the first cJTAG programming. No 32 kHz crystal on pads 9/10: the firmware uses the internal RC oscillator (BOARD_LF_RCOSC 1)",
+   "notes": "Soldered by hand with an iron after the JLCPCB assembly (DNP for JLCPCB, not in the JLC BOM/CPL): JLCPCB stocks it for Standard PCBA only. Every pad row has at least 3.8 mm in front of it to anything taller than 1.5 mm (the RF pad 6 only diagonally to J1, pad 7 5.1 mm), the top row faces the board edge. 433 MHz version. No bottom pad, only the 20 castellations. The factory transparent-UART firmware is erased by the first cJTAG programming. No 32 kHz crystal on pads 9/10: the firmware uses the internal RC oscillator (BOARD_LF_RCOSC 1)",
    "optional": "no"
   },
   "J1": {
-   "value": "MCX-KE",
-   "footprint": "Probe:MCX_KE_Vertical_6x6mm",
+   "value": "KH-MCX-KE-STM",
+   "footprint": "Probe:MCX_KH-MCX-KE-STM_Vertical_SMD",
    "symbol": "Conn_Coax",
-   "description": "MCX female jack, vertical, 50 ohm",
+   "description": "MCX female jack, vertical, SMD, 50 ohm",
    "pins": [
     [
      "1",
@@ -146,24 +146,24 @@
    "right": [
     "2"
    ],
-   "assembly": "user",
-   "mpn": "HJ-MCX009",
-   "maker": "HJ-Tech (Huangjie)",
-   "lcsc": "C2904906",
-   "jlc_class": "-",
-   "stock": "not checked (not in the offline database)",
-   "price": "-",
-   "package": "THT vertical, 6 x 6 mm, legs on 5.08 mm",
-   "aliexpress": "MCX-KE PCB jack female vertical 4 pin",
-   "alternates": "HC-MCX-KE-9H-D011-01 (C41410446), KH-MCX-KE-Z (C2833372), MCX-KE-096-L4-0 (C47121863), MCX-KE-7 (C20415821)",
-   "notes": "Soldered by the user after U1 (it is tall and would block the iron). Leg holes 1.7 mm on 5.08 mm, centre hole 1.3 mm. Fits 6 x 6 mm MCX-KE jacks with legs up to 0.9 mm square on 5.05-5.25 mm or 0.95 mm square on 5.05-5.15 mm (incl. -0.08 mm plating tolerance) and a centre pin up to 1.0 mm. Trim the leg tails on the back flush after soldering",
+   "assembly": "JLC",
+   "mpn": "KH-MCX-KE-STM",
+   "maker": "Kinghelm (Shenzhen Jinhangbiao)",
+   "lcsc": "C7542041",
+   "jlc_class": "Extended",
+   "stock": "1715 (JLCPCB API, 2026-11-13; LCSC 1161)",
+   "price": "$0.900 (JLCPCB, 2026-11-13)",
+   "package": "SMD vertical, 6.0 mm square base on 4 corner feet, 6.4 mm high, centre pin flush with the feet",
+   "aliexpress": "MCX female jack SMD vertical PCB mount (MCX-KE SMT)",
+   "alternates": "HenryTech HL2-MCX-KET (C48606313, 6.0 mm high, other land pattern: 1.4 mm feet on 5.08 mm, only 80 in stock); THT HJ-MCX009 (C2904906, 5.6 mm, other footprint, hand soldered)",
+   "notes": "Placed by JLCPCB. Plug the antenna from above. The grounded base stands 0.8 mm above the board, so the 50 ohm line stays on F.Cu up to the centre pin (it enters through the slot between two feet). Standard MCX (the drawing gives the 4.5 mm mating cylinder and the 1.0 mm pin; mating with your plug not verified)",
    "optional": "no"
   },
   "J2": {
    "value": "PROG",
-   "footprint": "Probe:ProgPads_2x03_P2.54mm_Edge",
+   "footprint": "Probe:ProgPads_2x03_P2.54mm",
    "symbol": "Prog_cJTAG_2x3",
-   "description": "Programming pads on the back at the top edge: VDD, RST, TCK, TMS, TXD, GND",
+   "description": "Programming pads on the back: VDD, RST, TCK, TMS, TXD, GND",
    "pins": [
     [
      "1",
@@ -206,68 +206,24 @@
    "jlc_class": "-",
    "stock": "-",
    "price": "-",
-   "package": "6 SMD pads 1.6 mm, 2 x 3 at 2.54 mm, back side at the top board edge",
-   "aliexpress": "2.54mm 2x3 pogo pin clip (PCB clamp) or Dupont jumper wires",
+   "package": "6 SMD pads 1.6 mm, 2 x 3 at 2.54 mm, back side",
+   "aliexpress": "2.54mm 2x3 pogo pin test jig / pogo pins (P75), or thin wires",
    "alternates": "solder thin wires to the pads for development",
-   "notes": "PCB feature at the top edge of the back, every pad labelled. Outer row (at the edge) TXD, GND, VDD; inner row TMS, TCK, RST (seen from the back). A 2 x 3 pogo clamp grips the top edge, its front jaw rests on U1. The LaunchPad XDS110 drives 3.3 V: power the board from its 3V3 through VDD with the cell unplugged from J4",
+   "notes": "PCB feature on the back, every pad labelled (seen from the back: row A TXD, GND, VDD; row B TMS, TCK, RST). Press a 2 x 3 2.54 mm pogo-pin jig on them (the two mounting holes can locate it) or solder thin wires. The LaunchPad XDS110 drives 3.3 V: power the board from its 3V3 through VDD with the cell taken out of BT1",
    "optional": "-"
   },
   "J3": {
-   "value": "SM04B-GHS-TB",
-   "footprint": "Connector_JST:JST_GH_SM04B-GHS-TB_1x04-1MP_P1.25mm_Horizontal",
-   "symbol": "Conn_GH_1x04",
-   "description": "Probe connector: LED, GND, GND, CONTACT; JST GH 1.25 mm, 4 pins, SMD right angle",
+   "value": "DF13C-2P-1.25V(21)",
+   "footprint": "Probe:Hirose_DF13C-2P-1.25V_21_Vertical",
+   "symbol": "Conn_DF13_SW",
    "pins": [
     [
      "1",
-     "LED"
-    ],
-    [
-     "2",
-     "GND"
-    ],
-    [
-     "3",
-     "GND"
-    ],
-    [
-     "4",
      "CONTACT"
-    ]
-   ],
-   "left": [],
-   "right": [
-    "1",
-    "2",
-    "3",
-    "4"
-   ],
-   "assembly": "JLC",
-   "mpn": "SM04B-GHS-TB(LF)(SN)",
-   "maker": "JST",
-   "lcsc": "C189895",
-   "jlc_class": "Extended",
-   "stock": "103 (jlcpcb.com, 2026-11-12)",
-   "price": "$0.65 (jlcpcb.com, 2026-11-12)",
-   "package": "SMD right angle, 1.25 mm pitch, 4 pins + 2 fixing tabs; body 8.25 x 4.13 mm, 4.25 mm high",
-   "aliexpress": "JST GH 1.25mm 4 pin SMD right angle socket SM04B-GHS-TB",
-   "alternates": "A1257WR-S-4P (C225127), XY-SM04B-GHS-TB (C51940118), X1251WRS-04HF-LPSW (C388709); GH-compatible (CJT, XY, XKB, not JST): check the land pattern in the JLCPCB preview and try the fit with your GH cable before ordering a batch (X1251WRS is 4.85 mm deep, 4.35 mm high)",
-   "notes": "JST GH 1.25 mm. Molex PicoBlade / MX1.25 and JST SH 1.0 mm plugs do NOT mate with it (other housing and latch). Pin 1 = LED (silk mark at pin 1), 2 and 3 = GND, 4 = CONTACT. Mating face at the left board edge. Low JLCPCB stock on 2026-11-12: switch to an alternate if it runs out",
-   "optional": "no"
-  },
-  "J4": {
-   "value": "SM02B-GHS-TB",
-   "footprint": "Connector_JST:JST_GH_SM02B-GHS-TB_1x02-1MP_P1.25mm_Horizontal",
-   "symbol": "Conn_GH_1x02",
-   "description": "Battery connector: BAT+, BAT-; JST GH 1.25 mm, 2 pins, SMD right angle",
-   "pins": [
-    [
-     "1",
-     "BAT+"
     ],
     [
      "2",
-     "BAT-"
+     "GND"
     ]
    ],
    "left": [],
@@ -276,16 +232,84 @@
     "2"
    ],
    "assembly": "JLC",
-   "mpn": "SM02B-GHS-TB(LF)(SN)",
-   "maker": "JST",
-   "lcsc": "C189893",
+   "mpn": "DF13C-2P-1.25V(21)",
+   "maker": "Hirose",
+   "lcsc": "C116899",
    "jlc_class": "Extended",
-   "stock": "33822 (offline database snapshot, not checked live)",
-   "price": "$0.51 (offline database)",
-   "package": "SMD right angle, 1.25 mm pitch, 2 pins + 2 fixing tabs; body 5.75 x 4.13 mm, 4.25 mm high",
-   "aliexpress": "JST GH 1.25mm 2 pin SMD right angle socket SM02B-GHS-TB",
-   "alternates": "A1257WR-S-2P (C225125), X1251WRS-02HF-LPSW (C388707); GH-compatible (CJT, XKB, not JST): check the land pattern in the JLCPCB preview and try the fit with your GH cable before ordering a batch",
-   "notes": "JST GH 1.25 mm. Molex PicoBlade / MX1.25 and JST SH 1.0 mm plugs do NOT mate with it (other housing and latch). Pin 1 = BAT+ (silk +), pin 2 = BAT- (silk -). Mating face at the right board edge, away from J3 and the MCX. The cell is in its own holder in the probe body; Q1 makes a reversed cell harmless. Not checked live: check the stock and that JLCPCB offers it for Economic PCBA on the order page",
+   "stock": "2168 (JLCPCB API, 2026-11-13; LCSC 2070)",
+   "price": "$0.255 (JLCPCB, 2026-11-13)",
+   "package": "SMD vertical (top entry), 1.25 mm pitch, 2 pins + 2 metal fittings; 4.8 mm high, 5.8 mm with the housing mated",
+   "aliexpress": "Hirose DF13 1.25mm 2 pin cable (DF13-2S-1.25C housing), pre-crimped",
+   "alternates": "none checked (DF13 clones exist; check the land pattern and the lock before using one)",
+   "optional": "no",
+   "description": "Probe switch connector: CONTACT, GND; Hirose DF13 1.25 mm 2-pin, SMD vertical, positive lock",
+   "notes": "Probe contact switch: pin 1 CONTACT, pin 2 GND (the switch closes CONTACT to GND). Label SW on the board. The housing DF13-2S-1.25C latches (positive lock): press the lock to unplug, do not pull the wires. Same connector as J4 (LED): plug by the labels"
+  },
+  "J4": {
+   "value": "DF13C-2P-1.25V(21)",
+   "footprint": "Probe:Hirose_DF13C-2P-1.25V_21_Vertical",
+   "symbol": "Conn_DF13_LED",
+   "pins": [
+    [
+     "1",
+     "LED"
+    ],
+    [
+     "2",
+     "GND"
+    ]
+   ],
+   "left": [],
+   "right": [
+    "1",
+    "2"
+   ],
+   "assembly": "JLC",
+   "mpn": "DF13C-2P-1.25V(21)",
+   "maker": "Hirose",
+   "lcsc": "C116899",
+   "jlc_class": "Extended",
+   "stock": "2168 (JLCPCB API, 2026-11-13; LCSC 2070)",
+   "price": "$0.255 (JLCPCB, 2026-11-13)",
+   "package": "SMD vertical (top entry), 1.25 mm pitch, 2 pins + 2 metal fittings; 4.8 mm high, 5.8 mm with the housing mated",
+   "aliexpress": "Hirose DF13 1.25mm 2 pin cable (DF13-2S-1.25C housing), pre-crimped",
+   "alternates": "none checked (DF13 clones exist; check the land pattern and the lock before using one)",
+   "optional": "no",
+   "description": "Probe LED connector: LED anode, GND; Hirose DF13 1.25 mm 2-pin, SMD vertical, positive lock",
+   "notes": "Probe LED: pin 1 LED anode (through R2 330 ohm from DIO1), pin 2 GND (LED cathode). Label LED on the board. Same connector as J3 (switch): plug by the labels"
+  },
+  "BT1": {
+   "value": "MY-2477-02",
+   "footprint": "Probe:CR2477_MYOUNG_MY-2477-02_SideLoad",
+   "symbol": "Battery_Cell_Holder",
+   "description": "CR2477 coin cell retainer, SMD, the cell slides in and out sideways (parallel to the board)",
+   "pins": [
+    [
+     "1",
+     "+"
+    ],
+    [
+     "2",
+     "-"
+    ]
+   ],
+   "left": [
+    "1"
+   ],
+   "right": [
+    "2"
+   ],
+   "assembly": "JLC",
+   "mpn": "MY-2477-02",
+   "maker": "MYOUNG (Meiyang)",
+   "lcsc": "C2979175",
+   "jlc_class": "Extended",
+   "stock": "4662 (JLCPCB API, 2026-11-13; LCSC 4075)",
+   "price": "$0.367 (JLCPCB, 2026-11-13)",
+   "package": "SMD retainer for CR2477, 36.0 x 22.9 x 8.3 mm; + = the two feet, - = bare PCB pad under the cell",
+   "aliexpress": "MY-2477-02 CR2477 battery holder horizontal SMT",
+   "alternates": "MPD BRX1-2477-SM (C6135327) + tray BRX1-0001 (vibration rated, other footprint, not stocked at LCSC); MY-2450-01 (C964845) for a CR2450 (5.7 mm high, about 60 % of the capacity, other footprint)",
+   "notes": "The cell lies flat (+ up) and slides out through the open heart-shaped side, which faces the board edge and the housing window. Only friction holds it towards that side: an insulating cover or plug in the window must be its front stop. The - contact is the bare D10 pad under the cell (no paste; ENIG). The whole retainer is BAT+ (keep steel off it). Insert the cell + up only: upside down, the one-piece + holder shorts it (springs on the - face, stop tab and walls on the can); Q1 protects only the electronics",
    "optional": "no"
   },
   "Q1": {
@@ -324,7 +348,7 @@
    "package": "SOT-23",
    "aliexpress": "AO3401A SOT-23",
    "alternates": "any SOT-23 P-MOSFET with pin 1 G, 2 S, 3 D and |Vgs(th)| < 1.3 V (DMG3415U-7 class; LCSC number not checked)",
-   "notes": "Reverse-cell protection: drain from BAT+, source to VBAT, gate to GND (SOT-23 pin 1 G, 2 S, 3 D)",
+   "notes": "Reverse-cell protection: drain from BAT+ (BT1 +), source to VBAT, gate to GND (SOT-23 pin 1 G, 2 S, 3 D)",
    "optional": "no"
   },
   "JP1": {
@@ -464,6 +488,40 @@
    "notes": "CONTACT RC filter (1 kohm x 1 nF = 1 us), on the DIO0 line from U1 pad 20; pads >= 1 mm from the U1 pads (iron access)",
    "optional": "yes (filter)"
   },
+  "C4": {
+   "value": "470u 6.3V tantalum",
+   "footprint": "Capacitor_Tantalum_SMD:CP_EIA-7343-31_Kemet-D",
+   "symbol": "C_Pol",
+   "description": "Bulk tantalum capacitor for the radio frames (pin 1 +)",
+   "pins": [
+    [
+     "1",
+     "+"
+    ],
+    [
+     "2",
+     "-"
+    ]
+   ],
+   "left": [
+    "1"
+   ],
+   "right": [
+    "2"
+   ],
+   "assembly": "JLC",
+   "mpn": "TAJD477M006RNJ",
+   "maker": "Kyocera AVX",
+   "lcsc": "C106188",
+   "jlc_class": "Extended",
+   "stock": "4344 (lcsc.com, 2026-11-15)",
+   "price": "$1.91 (lcsc.com, 2026-11-15)",
+   "package": "CASE-D-7343-31",
+   "aliexpress": "TAJD477M006 470uF 6.3V tantalum D case",
+   "alternates": "T491D477M006AT (C122309, KEMET, same case and ratings, little stock); any 7343-31 MnO2 tantalum, 470 uF, 6.3 V or more, leakage 0.01 CV or less (not polymer: 0.1 CV)",
+   "notes": "Carries each radio frame (TX about 20 mA for 4.5 ms) and most of the 5-frame TRIGGERED burst (about 19 ms), so that the CR2477 mainly supplies the average current. Estimated cell resistance at which VDD falls to 2 V: about 230 ohm for a touch (410 ohm to 1.8 V) and 930 ohm for the heartbeats, against 50 / 60 ohm with C1 alone (a cold or part-used cell). MnO2 tantalum: no DC-bias loss, leakage at 3 V typically below 1 uA (limit 0.01 CV = 30 uA at 6.3 V). 3.1 mm high, below the 8.3 mm holder. Polarised: pin 1 (+, the band) to VDD; JLC rotation offset 180 (KiCad pad 1 left, EasyEDA pad 1 right)",
+   "optional": "no (without it the probe resets during touches once the cell resistance passes about 50-60 ohm)"
+  },
   "R1": {
    "value": "1k",
    "footprint": "Resistor_SMD:R_0603_1608Metric",
@@ -495,7 +553,7 @@
    "package": "0603",
    "aliexpress": "0603 1K resistor 1%",
    "alternates": "any 0603 1 kohm",
-   "notes": "CONTACT series resistor, J3 pin 4 (through D1) to DIO0",
+   "notes": "CONTACT series resistor, J3 pin 1 (through D1) to DIO0",
    "optional": "no (keep 1 kohm: the series protection between D1 and DIO0, as Ebyte asks for M0; to drop the filter leave out C3)"
   },
   "R2": {
@@ -529,14 +587,14 @@
    "package": "0603",
    "aliexpress": "0603 330R resistor 1%",
    "alternates": "0603 220 ohm - 1 kohm depending on the LED",
-   "notes": "LED series resistor, DIO1 to J3 pin 1; about 3 mA with a red LED at 3 V",
+   "notes": "LED series resistor, DIO1 to J4 pin 1; about 3 mA with a red LED at 3 V",
    "optional": "no"
   },
   "D1": {
    "value": "H5VL10B",
    "footprint": "Diode_SMD:D_SOD-882",
    "symbol": "TVS",
-   "description": "5 V bidirectional ESD diode at the CONTACT pin (J3 pin 4)",
+   "description": "5 V bidirectional ESD diode at the CONTACT pin (J3 pin 1)",
    "pins": [
     [
      "1",
@@ -563,14 +621,14 @@
    "package": "DFN1006-2L (SOD-882)",
    "aliexpress": "H5VL10B DFN1006 ESD",
    "alternates": "H5VLD3B (C20615805) is the same 5 V bidirectional ESD in SOD-323: needs a SOD-323 footprint; any bidirectional 5 V ESD diode in DFN1006-2L / SOD-882",
-   "notes": "ESD at J3: D1 at the CONTACT pin (pin 4), D2 at the LED pin (pin 1). Bidirectional: either orientation. DFN1006-2L = SOD-882 (1.0 x 0.6 mm)",
+   "notes": "ESD at the probe connectors: D1 at J3 pin 1 (CONTACT), D2 at J4 pin 1 (LED). Bidirectional: either orientation. DFN1006-2L = SOD-882 (1.0 x 0.6 mm)",
    "optional": "yes"
   },
   "D2": {
    "value": "H5VL10B",
    "footprint": "Diode_SMD:D_SOD-882",
    "symbol": "TVS",
-   "description": "5 V bidirectional ESD diode at the LED pin (J3 pin 1)",
+   "description": "5 V bidirectional ESD diode at the LED pin (J4 pin 1)",
    "pins": [
     [
      "1",
@@ -597,80 +655,24 @@
    "package": "DFN1006-2L (SOD-882)",
    "aliexpress": "H5VL10B DFN1006 ESD",
    "alternates": "H5VLD3B (C20615805) is the same 5 V bidirectional ESD in SOD-323: needs a SOD-323 footprint; any bidirectional 5 V ESD diode in DFN1006-2L / SOD-882",
-   "notes": "ESD at J3: D1 at the CONTACT pin (pin 4), D2 at the LED pin (pin 1). Bidirectional: either orientation. DFN1006-2L = SOD-882 (1.0 x 0.6 mm)",
+   "notes": "ESD at the probe connectors: D1 at J3 pin 1 (CONTACT), D2 at J4 pin 1 (LED). Bidirectional: either orientation. DFN1006-2L = SOD-882 (1.0 x 0.6 mm)",
    "optional": "yes"
   }
  },
  "bom_extra": [
   {
    "ref": "-",
-   "qty": 1,
-   "value": "JST GH 4-pin cable (J3 mate)",
-   "package": "GH 1.25 mm 4-pin housing with pre-crimped wires",
-   "mpn": "GHR-04V-S housing + SSHL-002T-P0.2 contacts",
-   "maker": "JST or GH-compatible",
+   "qty": 2,
+   "value": "DF13 2-pin cable (J3, J4 mate)",
+   "package": "Hirose DF13 1.25 mm 2-pin housing with pre-crimped wires",
+   "mpn": "DF13-2S-1.25C housing + DF13-2630SCF(A) contacts",
+   "maker": "Hirose or DF13-compatible",
    "lcsc": "",
    "assembly": "user",
-   "aliexpress": "JST GH 1.25mm 4 pin cable single head pre-crimped 26-28 AWG",
-   "notes": "Mates with J3. Cut the free end and solder it to the probe: housing pin 1 = LED anode, 2 and 3 = GND (LED cathode, switch), 4 = CONTACT (switch). Pin 1 of the housing to the \"1\" mark at J3. The plug latches: press the latch to unplug, do not pull the wires; glue or tie the cable in the probe body (strain relief). Molex PicoBlade / MX1.25 and JST SH 1.0 cables do NOT mate (the AliExpress \"1.25mm\" listings mix all three: the listing must say GH)",
-   "alternates": "crimp it yourself, see the GHR-04V-S line",
+   "aliexpress": "Hirose DF13 1.25mm 2 pin cable single head pre-crimped",
+   "notes": "One for the probe switch (J3, SW) and one for the probe LED (J4, LED). Housing pin 1 to the board's pin 1 dot: J4 pin 1 = LED anode, J3 pin 1 = CONTACT (the switch is not polarised). The housing latches: press the lock to unplug. Tie or glue the wires in the housing (strain relief). JST GH, SH, PicoBlade and MX1.25 plugs do NOT mate",
+   "alternates": "crimp them yourself: DF13-2S-1.25C housing, DF13-2630SCF contacts (AWG 26-30), Hirose crimp tool",
    "optional": "no"
-  },
-  {
-   "ref": "-",
-   "qty": 1,
-   "value": "JST GH 2-pin cable (J4 mate)",
-   "package": "GH 1.25 mm 2-pin housing with pre-crimped wires",
-   "mpn": "GHR-02V-S housing + SSHL-002T-P0.2 contacts",
-   "maker": "JST or GH-compatible",
-   "lcsc": "",
-   "assembly": "user",
-   "aliexpress": "JST GH 1.25mm 2 pin cable single head pre-crimped 26-28 AWG",
-   "notes": "Mates with J4. Polarity: the wire in housing pin 1 (the pin next to the \"+\" mark on the board) goes to the cell + (holder +), pin 2 to the cell -. Wire colours of ready-made cables are not a rule: find pin 1 on the housing and mark the wire before soldering the holder, then check with a meter before plugging it in (cell in the holder: pin 1 about +3 V against pin 2). Q1 protects the board against a reversed cell. Press the latch to unplug; strain-relieve the cable in the probe body. Not PicoBlade / MX1.25 or SH 1.0 (they do not mate)",
-   "alternates": "crimp it yourself, see the GHR-02V-S line",
-   "optional": "no"
-  },
-  {
-   "ref": "-",
-   "qty": 1,
-   "value": "GH 4-pin housing (crimp option)",
-   "package": "GH 1.25 mm receptacle housing, 4 pins",
-   "mpn": "GHR-04V-S",
-   "maker": "JST",
-   "lcsc": "C160418",
-   "assembly": "user",
-   "aliexpress": "JST GHR-04V-S housing",
-   "notes": "Only to crimp the J3 cable yourself (needs a GH crimp tool, 26-30 AWG). Instead of the ready-made cable",
-   "alternates": "-",
-   "optional": "yes"
-  },
-  {
-   "ref": "-",
-   "qty": 1,
-   "value": "GH 2-pin housing (crimp option)",
-   "package": "GH 1.25 mm receptacle housing, 2 pins",
-   "mpn": "GHR-02V-S",
-   "maker": "JST",
-   "lcsc": "",
-   "assembly": "user",
-   "aliexpress": "JST GHR-02V-S housing",
-   "notes": "Only to crimp the J4 cable yourself. No LCSC number found in the offline database: look it up at LCSC",
-   "alternates": "-",
-   "optional": "yes"
-  },
-  {
-   "ref": "-",
-   "qty": 8,
-   "value": "GH crimp contacts (crimp option)",
-   "package": "GH crimp contact, 26-30 AWG",
-   "mpn": "SSHL-002T-P0.2",
-   "maker": "JST",
-   "lcsc": "C189897",
-   "assembly": "user",
-   "aliexpress": "JST SSHL-002T-P0.2 crimp terminal",
-   "notes": "6 needed (4 + 2), 2 spare. Only with the GHR housings",
-   "alternates": "-",
-   "optional": "yes"
   },
   {
    "ref": "-",
@@ -682,42 +684,28 @@
    "lcsc": "",
    "assembly": "user",
    "aliexpress": "CR2477 3V lithium coin cell",
-   "notes": "3 V lithium primary cell, 950-1000 mAh, in the holder in the probe body",
+   "notes": "3 V lithium primary cell, 950-1000 mAh, in BT1 on the board; slides out sideways through the housing window",
    "alternates": "CR2477N",
    "optional": "no"
   },
   {
    "ref": "-",
    "qty": 1,
-   "value": "CR2477 holder (probe body)",
-   "package": "THT coin cell holder for 24.5 mm cells, 7.7 mm thick",
-   "mpn": "BS-24-A1AJ009",
-   "maker": "MYOUNG",
-   "lcsc": "C964816",
-   "assembly": "user",
-   "aliexpress": "CR2477 battery holder with wire leads",
-   "notes": "Not on the board: mount it in the probe body and solder the J4 cable to it (pin 1 wire to +). Any CR2477 holder works; one with wire leads saves soldering. Not BS-24-A1AJ001, that is the CR2430 holder",
-   "alternates": "CR2477-2 (C969907); CR2477 holders with wire leads",
-   "optional": "no"
-  },
-  {
-   "ref": "-",
-   "qty": 1,
    "value": "433 MHz MCX antenna",
-   "package": "MCX male (plug), straight or right angle",
+   "package": "MCX male (plug), right angle",
    "mpn": "",
    "maker": "any",
    "lcsc": "",
    "assembly": "user",
-   "aliexpress": "433MHz antenna MCX male",
-   "notes": "Plugs into J1. Any 433 MHz antenna with an MCX plug (or a short MCX pigtail to an outside antenna)",
-   "alternates": "MCX to SMA pigtail + SMA 433 MHz antenna",
+   "aliexpress": "433MHz antenna MCX male right angle",
+   "notes": "Plugs into J1 from above. Right-angle MCX plug on a short pigtail to a 433 MHz antenna: turn the cable along the rim (towards U1 or towards C1/Q1), not outwards (the bore wall is about 6 mm from the J1 axis). If the cable passes through the steel housing, use an insulated feed-through, so the coax shield (GND) does not touch the steel",
+   "alternates": "right-angle MCX male to SMA female pigtail with an insulated bulkhead + SMA 433 MHz antenna",
    "optional": "no"
   }
  ],
  "nets": {
   "/BAT+": [
-   "J4.1",
+   "BT1.1",
    "Q1.3"
   ],
   "/VBAT": [
@@ -729,10 +717,11 @@
    "C1.1",
    "C2.1",
    "U1.1",
-   "J2.1"
+   "J2.1",
+   "C4.1"
   ],
   "/GND": [
-   "J4.2",
+   "BT1.2",
    "Q1.1",
    "C1.2",
    "C2.2",
@@ -742,17 +731,18 @@
    "J1.2",
    "J2.6",
    "J3.2",
-   "J3.3",
+   "J4.2",
    "U1.2",
    "U1.7",
-   "U1.16"
+   "U1.16",
+   "C4.2"
   ],
   "/RF": [
    "U1.6",
    "J1.1"
   ],
   "/CONTACT": [
-   "J3.4",
+   "J3.1",
    "D1.1",
    "R1.1"
   ],
@@ -768,7 +758,7 @@
   "/LED": [
    "R2.2",
    "D2.1",
-   "J3.1"
+   "J4.1"
   ],
   "/TXD": [
    "U1.12",
@@ -807,5 +797,34 @@
   "RF": [
    "/RF"
   ]
+ },
+ "schematic": {
+  "rev": "P3",
+  "comment": "Ebyte E70-433MT14S (CC1310) 433 MHz module, CR2477 cell on the board (BT1, side loading), MCX antenna jack",
+  "notes": [
+   "BT1: CR2477 retainer on the board, the cell slides out sideways, + up only; Q1 (gate to GND) keeps the circuit off with a reversed cell, but the holder itself shorts a reversed cell",
+   "JP1 is a bridged solder jumper: cut it to measure the supply current, bridge it again with solder",
+   "RF: U1 ANT to J1 is a 50 ohm grounded coplanar line (W 1.1 mm, gap 0.25 mm)",
+   "J3 (probe switch) and J4 (probe LED): Hirose DF13 2-pin; D1, D2: 5 V ESD diodes; R1/C3 = 1 kohm / 1 nF contact filter",
+   "U1 is soldered by hand after the JLCPCB assembly; all other parts (J1, J3, J4, BT1 and the small parts) are placed by JLCPCB; J2 and JP1 are copper features"
+  ],
+  "place": {
+   "BT1": [
+    35,
+    45
+   ],
+   "J4": [
+    270,
+    70
+   ],
+   "J3": [
+    270,
+    140
+   ],
+   "C4": [
+    185,
+    45
+   ]
+  }
  }
 }

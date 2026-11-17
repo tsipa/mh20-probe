@@ -1,9 +1,9 @@
 # CC1310 probe firmware
 
 Firmware for the CC1310 probe described in [docs/probe-link.md](../../docs/probe-link.md). The
-radio board P2 ([hardware/probe_cc1310](../../hardware/probe_cc1310)) carries an Ebyte
-**E70-433MT14S** module (TI CC1310F128, 433 MHz) and is powered by a CR2477 cell in the
-probe body. The probe reports a contact to the station over the probe link. The station side
+radio board P3 ([hardware/probe_cc1310](../../hardware/probe_cc1310), round, 49 mm) carries an Ebyte
+**E70-433MT14S** module (TI CC1310F128, 433 MHz) and is powered by a CR2477 cell in a side-loading
+holder on the board. The probe reports a contact to the station over the probe link. The station side
 is in [firmware/station](../station). The shared formats are in
 [LinkProtocol.h](../station/LinkProtocol.h) and [ProbeImageFormat.h](../station/ProbeImageFormat.h).
 
@@ -92,7 +92,7 @@ minute), or the idle reading if there was no transmission. The module draws an e
 20 mA at 10 dBm (see "Power"). A cold or worn CR2477 can sag below the brown-out region under
 that load while its idle voltage still looks fine, so the reading under load is the one that
 predicts a failure. VERIFY on hardware that BATMON (continuous measurement) updates faster
-than a frame lasts (3.5 ms or more: HEARTBEAT, TRIGGERED and RELEASED take 3.52 ms), so
+than a frame lasts (3.5 ms or more: HEARTBEAT and TRIGGERED take 3.52 ms, RELEASED 3.84 ms), so
 that the value read at the end of the TX was measured during it.
 
 ## The E70-433MT14S board
@@ -115,9 +115,9 @@ does not document is listed as such.
 | cJTAG TMSC / TCKC | TMS / TCK | 5 / 4 | J2 |
 | nRESET | RESET_N | 3 | J2 |
 | RF | ANT | 6 | J1 (MCX jack) |
-| Unused | DIO2, DIO4, DIO5, DIO6, DIO7, DIO9 | 13 (RXD), 11 (AUX), 18 (M2), 14 (LNA_EN), 15 (PA_EN), 17 | not connected on P2 |
+| Unused | DIO2, DIO4, DIO5, DIO6, DIO7, DIO9 | 13 (RXD), 11 (AUX), 18 (M2), 14 (LNA_EN), 15 (PA_EN), 17 | not connected on P2/P3 |
 | Unused | DIO8 | none | not on a pad |
-| Unused | X32K_Q2 / X32K_Q1 | 9 / 10 | 32.768 kHz crystal pins, not connected on P2 |
+| Unused | X32K_Q2 / X32K_Q1 | 9 / 10 | 32.768 kHz crystal pins, not connected on P2/P3 |
 
 **Unused DIOs are parked.** The manual does not say what the module connects to DIO2 and
 DIO4–DIO9 inside. It calls DIO6/DIO7 control outputs for an external LNA/PA that "can be
@@ -153,10 +153,10 @@ Without a 32.768 kHz crystal, SCLK_LF comes from the internal RC oscillator RCOS
 (`BOARD_LF_RCOSC=1`, the default: CCFG `SCLK_LF_OPTION` = RCOSC_LF). TI's power driver
 calibrates RCOSC_LF (`calibrateRCOSC_LF` in [board/board.c](board/board.c)) every time
 XOSC_HF starts. Here that happens at every radio start after a sleep: before the first HELLO
-at boot, before each heartbeat (every 100 ms) and each slow TRIGGERED (every 20 ms) while
-active, and at each 60 s sniff. Between frames sent back to back the radio stays on (it is
-powered down only before a sleep), so there is no new calibration; the longest such stretches
-are the 1 s TRIGGERED burst after a closure and an update transfer. The driver measures
+at boot, before each heartbeat (every 100 ms) while active, and at each 60 s sniff. Between
+frames sent back to back the radio stays on (it is powered down only before a sleep), so there
+is no new calibration; the longest such stretches are the 5-frame TRIGGERED burst after a
+closure (about 19 ms), the RELEASED repeats and an update transfer. The driver measures
 RCOSC_LF against the 24 MHz crystal and corrects the RTC's sub-second increment, so the RTC
 counts real time between calibrations. What is left is temperature drift between two
 calibrations plus measurement error. TI rates an RTC run from a calibrated RCOSC_LF at
@@ -171,8 +171,8 @@ window to the end of a TX, air times, and CPU delays. With an LF error e:
 |---|---|---|
 | Sniff period 60 s | ±30 ms | None needed. The station sends WAKE back to back for as long as it wants the probe, and the 12 ms sniff window covers a full WAKE cycle wherever it starts. |
 | Sniff window 12 ms, reply windows 3 / 6 ms | exact (radio timer) | – |
-| Heartbeats 100 ms, LED grid, slow TRIGGERED period 20 ms | ±50 / ±10 µs per period | The station's 350 ms READY timeout spans more than 3 heartbeats either way. |
-| `TRIGGERED.age_us` (edge to frame start) | e × age: ±0.5 µs at a 1 ms age (first frame), ±33 µs at the 65.5 ms saturation | The 30.5 µs RTC resolution dominates up to about 60 ms. The station times a closure from the first TRIGGERED it receives. |
+| Heartbeats 100 ms, LED grid | ±50 µs per period | The station's 350 ms READY timeout spans more than 3 heartbeats either way. |
+| `TRIGGERED.age_us` and `RELEASED.age_us` (edge to frame start) | e × age: ±0.5 µs at a 1 ms age (first frame), ±10 µs at the end of the 19 ms burst, ±33 µs at the 65.5 ms saturation | The 30.5 µs RTC resolution dominates up to about 60 ms. The station times a closure from the first TRIGGERED (or the RELEASED of a missed one) it receives; its late-trip limit is 20 ms. |
 | Release debounce 2 ms | ±1 µs | RTC resolution dominates |
 | First-link 3 s, link timeout 30 s, trial confirm 120 s, battery reading 60 s | ±1.5 ms to ±60 ms | Timeouts with no counterpart on the station |
 
@@ -182,8 +182,8 @@ so only the first milliseconds after a reset are affected. The host tests run th
 the LF clock off by 0, ±500 and ±2000 ppm (`set_lf_ppm` in [check/host](check/host)). They
 check that the HELLO and sniff periods scale by 1/(1 + e), that the RX windows stay exactly
 3.000 / 12.000 ms, and that `age_us` errs by e × age within two RTC ticks from the third
-TRIGGERED on. The first two carry the TX lead estimates (the first hot TX still uses the
-default lead) and are checked within 170 µs.
+TRIGGERED of the burst on. The first two carry the TX lead estimates (the first hot TX still
+uses the default lead) and are checked within 170 µs.
 
 Cost: the standby current with RCOSC_LF is close to the XOSC_LF figure in the CC1310
 datasheet (VERIFY on the bench). Each calibration keeps XOSC_HF running a little longer at a
@@ -244,9 +244,14 @@ know would silently keep TI's default (DC/DC on).
 The averages above follow the estimate in docs/probe-link.md, with the LDO currents: SNIFF
 about 2.5 µA (standby plus one 12 ms RX window per minute); ACTIVE about 0.85 mA (10
 heartbeats per second at 10 dBm, a 3 ms reply window on every fifth, radio start-ups, the
-LED). A CR2477 (about 1000 mAh nominal, less under 20 mA pulses) therefore gives a few weeks
-of continuous ACTIVE time. In SNIFF only, its self-discharge limits the life. Measure on the
-bench: cut JP1 (bridged solder jumper in the supply) and insert a meter or a current probe.
+LED). A CR2477 (about 1000 mAh nominal) therefore gives a few weeks of continuous ACTIVE time.
+In SNIFF only, its self-discharge limits the life. The peak current is the limit, not the
+average: each frame draws about 20 mA, which a cold or part-used coin cell cannot supply
+without VDD sagging towards brown-out. The board's 470 µF tantalum (C4) carries each frame,
+and a touch is a burst of only 5 TRIGGERED (about 19 ms; earlier images sent them back to
+back for 1 s, which no capacitor of this size can carry), then heartbeats with CONTACT (see
+the power estimate in docs/probe-link.md). Measure on the bench: cut JP1 (bridged solder
+jumper in the supply) and insert a meter or a current probe.
 
 ### RF front end
 
@@ -274,7 +279,7 @@ prints the front-end mode and bias that Ebyte's firmware uses, if its setup comm
 found. Otherwise find them on the bench:
 
 1. **SmartRF Studio 7 over an XDS110 on J2.** Wire the LaunchPad XDS110 to J2 as in
-   "Programming" (cell unplugged, 3.3 V from the LaunchPad). SmartRF Studio 7 lists the
+   "Programming" (cell taken out of BT1, 3.3 V from the LaunchPad). SmartRF Studio 7 lists the
    CC1310 behind the XDS110. Open it in proprietary mode with the "50 kbps, 2-GFSK, 25 kHz
    deviation" setting, set 433.92 MHz, and:
    - export the settings for the CC13x0 SDK and take the `VERIFY` values of
@@ -301,7 +306,8 @@ VERIFY list for the RF path:
       25 kHz deviation (overrides, PA table, `rxBw`, `intFreq`).
 - [ ] frontEndMode / biasMode as found above; record the RSSI of all candidates.
 - [ ] Output power at 10 dBm (spectrum analyser or a calibrated SDR) and the TX current
-      through JP1 (expected about 20 mA with the LDO).
+      through JP1 (expected about 20 mA with the LDO). VDD during the 5-frame TRIGGERED burst
+      with a cold or part-used CR2477 (C4 should hold it above 2 V).
 - [ ] RX current (expected about 8–9 mA with the LDO); if much lower, the DC/DC may already
       be active, so check the CCFG.
 - [ ] Range test with the station at the intended distance, then `probe status` loss
@@ -426,7 +432,7 @@ Wire by the signal names.
 The LaunchPad's on-board XDS110 drives TMS, TCK and RST at a fixed 3.3 V and has no VTref
 level shifting, so the probe board must run from the LaunchPad's 3.3 V:
 
-1. **Unplug the battery from J4.** Q1 (the reverse-polarity P-FET) conducts both ways, so
+1. **Take the cell out of BT1** (slide it out sideways). Q1 (the reverse-polarity P-FET) conducts both ways, so
    3.3 V on VDD would reach the cell and charge it. With the cell connected at 2.6–3.0 V, the
    3.3 V signals would also drive current through the ESD diodes into the board.
 2. Remove all jumpers of the LaunchPad's isolation block, so its own CC13xx is disconnected.
@@ -448,8 +454,8 @@ level shifting, so the probe board must run from the LaunchPad's 3.3 V:
 
 **Standalone XDS110** (TMDSEMU110-U, or another probe that senses VTref and follows
 1.8–3.6 V): the board may run from its cell, and J2 VDD is only the VTref sense input. Do not
-let the debug probe supply power on that pin, and never feed 3.3 V into VDD with a cell
-plugged in.
+let the debug probe supply power on that pin, and never feed 3.3 V into VDD with the cell
+in BT1.
 
 ### Reading the factory firmware (before the first erase)
 
@@ -712,7 +718,8 @@ rolls it back.
   - the bootloader's trial boot with the watchdog, and its shutdown sequence without an
     image;
   - contact edge times from the RTC capture register, the first and last edge of a bouncing
-    closure, a closed contact reported as an edge when the input is armed;
+    closure, a closed contact reported as an edge when the input is armed (flagged `edge_at_arm`:
+    the core then sends `age_us` 0xFFFF, the closure time being unknown);
   - the battery reading under TX load;
   - the debug UART pin idling high.
 
@@ -732,4 +739,9 @@ options changed with it. The link protocol and the image format did not change, 
 station talks to and updates probes of both boards. The image header has no board field,
 however: a P1 image runs on a P2 board (and the reverse) with the wrong pins and LF clock
 set-up, and it may still link and confirm itself. Never program or send an image built for
-one board to the other.
+one board to the other. P3 (a round 49 mm board with the cell on the board, two DF13 probe
+connectors and an SMD MCX jack) keeps the P2 module and pin map, so P2 and P3 run the same images.
+Protocol 3 (the 5-frame TRIGGERED burst instead of 1 s of back-to-back frames plus 9 s of
+repeats, `age_us` in RELEASED, `age_us` 0xFFFF for a contact found closed at arming) came with
+the P3 tantalum capacitor C4: a P2 board has no such capacitor and runs these images too, but its
+cell then has to supply each frame on its own (only C1, about 45 uF at 3 V).

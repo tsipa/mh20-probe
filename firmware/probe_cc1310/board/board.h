@@ -1,6 +1,6 @@
-// Board definition for the CC1310 probe, radio board P2: Ebyte E70-433MT14S module
+// Board definition for the CC1310 probe, radio boards P2 and P3: Ebyte E70-433MT14S module
 // (CC1310F128RSM, 10 x 10 mm, 24 MHz crystal, no 32.768 kHz crystal, antenna on a pad), battery
-// off the board. Pin map, module notes and bring-up: firmware/probe_cc1310/README.md.
+// off the board (P2) or in a holder on the board (P3). Pin map, module notes and bring-up: firmware/probe_cc1310/README.md.
 //
 // Plain C, macros only. Included by the bootloader (driverlib only) and by the application (TI
 // drivers); the driver configuration tables are in board.c and only built into the application.
@@ -37,7 +37,7 @@
 
 /* LF clock (SCLK_LF). 1 = the internal RC oscillator RCOSC_LF: the E70-433MT14S has no
    32.768 kHz crystal (the CC1310's X32K_Q1/X32K_Q2 pins are on module pads 10/9, unconnected
-   on P2). The CCFG selects the source (bootloader), and the power driver measures RCOSC_LF
+   on P2/P3). The CCFG selects the source (bootloader), and the power driver measures RCOSC_LF
    against the 24 MHz crystal each time the radio starts it and corrects the RTC rate. 0 = a
    32.768 kHz crystal on X32K_Q1/Q2, for a board that fits one. What the RC clock does to the
    probe's timing: README.md, "LF clock". A CCFG option: build bundles with the value of the

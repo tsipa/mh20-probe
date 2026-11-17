@@ -1,4 +1,4 @@
-"""Build, check and export the probe radio board P2 (Ebyte E70-433MT14S, off-board CR2477) with KiCad.
+"""Build, check and export the probe radio board P3 (Ebyte E70-433MT14S, round, CR2477 on the board) with KiCad.
 
   probe.py footprints   Probe.pretty + Probe.3dshapes from the EasyEDA data in sources/parts (easyeda_fp.py library)
   probe.py sch          Probe.kicad_sym, probe.kicad_sch, sym-lib-table from netlist.json (schematic.py)
@@ -7,29 +7,34 @@
   probe.py export       fab/ (Gerbers X2 incl. paste, Excellon PTH/NPTH + maps, JLCPCB zip, JLCPCB assembly BOM + CPL),
                         print/ (1:1 PDF, schematic PDF)
   probe.py render       preview/ PNGs: 3D top/bottom (kicad-cli pcb render) and 2D layer plots
+  probe.py step         3d/probe.step (mechanical CAD) and 3d/probe.glb (viewer): board and every part's model
   probe.py bom          bom.csv and bom.md from the sourcing fields in netlist.json
-  probe.py all          sch, build, check, export, render, bom
+  probe.py all          sch, build, check, export, render, step, bom
 
-Extra checks (check/extra.json): RF line (F.Cu and B.Cu segments joined by a via) width, gap to the ground of its own
-layer on both sides, solid ground on the opposite layer under every segment, fence vias along every layer's segments,
-length and layer changes, no RF copper under J1's grounded base; silk text sizes, the stroked glyphs away from the board
-edge and from every solder mask opening on the same side; every netlist part on the board, the U1 (E70) footprint
+Extra checks (check/extra.json): RF line (segments on F.Cu and/or B.Cu joined by vias) width, gap to the ground of its
+own layer on both sides, solid ground on the opposite layer under every segment, fence vias along every layer's segments,
+length and layer changes, no RF copper under a listed grounded body; silk text sizes, the stroked glyphs away from the
+board edge and from every solder mask opening on the same side; every netlist part on the board, the U1 (E70) footprint
 against the manual drawing, the generated Probe.pretty footprint and Ebyte's Altium library (sources/parts/C5333979),
 no via in the U1 courtyard (module and iron access strips), every JLCPCB part away from the exposed part of the U1 pads
-(also at the module corners, which the U1 courtyard does not cover), tall JLCPCB parts away from the U1 pads, JLCPCB
-parts on the front and SMD, solder paste on the JLCPCB parts only, the J3/J4 mating faces at their board edges, and no
-through-hole leg tails under the J2 pogo clamp.
+(also at the module corners, which the U1 courtyard does not cover), tall parts away from the U1 pads (a minimum per
+part), JLCPCB parts on the front and SMD, solder paste on the JLCPCB parts only; for the round board every courtyard
+inside the outline, the connectors outside the central circle (outer_ring), the cell's way out of BT1 free of other
+parts and screw heads with its front at the board edge and no copper but its own pads on F.Cu under it (battery_slot),
+and the stack height. Older checks for a rectangular board (connector faces at an edge, a pogo clamp over an edge) run
+only when spec.json configures them.
 
 Assembly: netlist.json "assembly" per part: JLC (placed by JLCPCB: fab/probe-jlc-bom.csv and fab/probe-jlc-cpl.csv),
-user (bought and soldered by the user: U1, J1) or PCB (copper only: J2, JP1). The CPL comes from kicad-cli pcb export
-pos, rotated by spec.json "jlc_rotation" (first matching footprint pattern; every JLC footprint needs an entry).
+user (bought separately and soldered by hand: U1) or PCB (copper only: J2, JP1). Board-only parts in spec.json (the mounting
+holes) are not in the schematic. The CPL comes from kicad-cli pcb export pos, rotated by spec.json "jlc_rotation"
+(first matching footprint pattern; every JLC footprint needs an entry).
 A part's "box_model" writes a plain VRML box (Probe.3dshapes/<name>.wrl) over the given body outline and shows it
 on the board instead of the library model (kept, hidden): the KiCad container image has no 3D model libraries.
 
 KiCad runs natively or in a container, see hardware/pcb/tools/kicad.py (KICAD_RUNNER=container).
 Host Python needs pypdf and reportlab for the print PDF (same as the carrier board pipeline).
 """
-import argparse, csv, io, json, math, os, re, subprocess, sys, types, zipfile
+import argparse, csv, io, json, math, os, re, shutil, subprocess, sys, types, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -44,10 +49,11 @@ except ImportError:      # p4 loads the carrier's shapely-based checks at import
 import p4  # noqa: E402  (scrub, privacy_scan, print_pdf, schematic_netlist, run_drc, fmt_row)
 import easyeda_fp  # noqa: E402  (E70 drawing: e70_edge_pads)
 
-# F.Paste: JLCPCB cuts the assembly stencil from it (paste only on the JLCPCB parts; U1, J1, J2 and JP1 have none).
+# F.Paste: JLCPCB cuts the assembly stencil from it (paste only on the JLCPCB parts; U1, J2, JP1 and the BT1 - contact
+# pad have none).
 # B.Paste is empty (one-sided assembly) but exported so that the set is complete.
 FAB_LAYERS = 'F.Cu,B.Cu,F.Paste,B.Paste,F.Mask,B.Mask,F.SilkS,B.SilkS,Edge.Cuts'
-STD_LIBS = ('Connector_JST', 'Package_TO_SOT_SMD', 'Capacitor_SMD', 'Resistor_SMD', 'Diode_SMD')
+STD_LIBS = ('Package_TO_SOT_SMD', 'Capacitor_SMD', 'Resistor_SMD', 'Diode_SMD')    # + every other library a part uses
 SEVERITIES = {
     'missing_courtyard': 'error', 'courtyards_overlap': 'error', 'malformed_courtyard': 'error',
     'npth_inside_courtyard': 'error', 'items_not_allowed': 'error', 'text_height': 'error', 'text_thickness': 'error',
@@ -85,6 +91,24 @@ class Spec:
     def net_class(self, net):
         return next((c for c, nets in self.netclasses.items() if net in nets), 'Default')
 
+    def part_frame(self, ref):
+        """Map a point in a placed part's own frame (footprint coordinates, rotation a multiple of 90 degrees, front side)
+        to spec coordinates; KiCad turns a footprint counter-clockwise on the screen for a positive angle."""
+        q = next(p for p in self.data['parts'] if p['ref'] == ref)
+        (px, py), quarter = q['at'], int(round(q.get('rot', 0) / 90.0)) % 4
+        if abs(q.get('rot', 0) - 90 * round(q.get('rot', 0) / 90.0)) > 1e-6:
+            sys.exit('%s: part-relative areas need a rotation that is a multiple of 90 degrees' % ref)
+        return lambda x, y: (px + [x, y, -x, -y][quarter], py + [y, -x, -y, x][quarter])
+
+    def outline(self):
+        """Board outline in spec coordinates: {'circle': (cx, cy, r)} (spec "circle": centre, diameter) or {'rect': (x1, y1,
+        x2, y2), 'radius': corner radius}; 'bbox' (x1, y1, x2, y2) either way."""
+        o = self.data['outline']
+        if 'circle' in o:
+            (cx, cy), r = o['circle']['center'], o['circle']['diameter'] / 2
+            return {'circle': (cx, cy, r), 'bbox': (cx - r, cy - r, cx + r, cy + r)}
+        return {'rect': tuple(o['rect']), 'radius': o.get('radius', 0), 'bbox': tuple(o['rect'])}
+
 
 def kicad(spec, verbose=False):
     return KiCad(mounts=[spec.dir], verbose=verbose)
@@ -100,7 +124,8 @@ def write_project(spec):
     ds = data.setdefault('board', {}).setdefault('design_settings', {})
     ds.setdefault('rules', {}).update(
         min_clearance=r['clearance'], min_track_width=r['min_width'] if 'min_width' in r else 0.2,
-        min_copper_edge_clearance=r['edge_clearance'], min_via_diameter=size, min_via_annular_width=r['annular_ring'],
+        min_copper_edge_clearance=min([r['edge_clearance']] + list(r.get('edge_clearance_except', {}).values())),
+        min_via_diameter=size, min_via_annular_width=r['annular_ring'],
         min_through_hole_diameter=drill, min_hole_to_hole=r['hole_to_hole'], min_hole_clearance=0.25,
         min_text_height=r['silk']['min_height'], min_text_thickness=r['silk']['min_thickness'],
         min_silk_clearance=r['silk'].get('edge_mm', 0.0),     # KiCad: silk to board edge and silk to silk, not silk to mask
@@ -152,6 +177,8 @@ def write_dru(spec):
     rule('clearance', '(constraint clearance (min %smm))' % r['clearance'])
     rule('RF line gap', '(constraint clearance (min %smm))' % r['class_clearance']['RF'], "A.hasNetclass('RF') || B.hasNetclass('RF')")
     rule('board edge', '(constraint edge_clearance (min %smm))' % r['edge_clearance'])
+    for ref, mm_ in sorted(r.get('edge_clearance_except', {}).items()):   # parts allowed closer (a later rule wins)
+        rule('board edge %s' % ref, '(constraint edge_clearance (min %smm))' % mm_, "A.memberOfFootprint('%s')" % ref)
     rule('track width', '(constraint track_width (min 0.2mm))', track)
     rule('track width Power', '(constraint track_width (min 0.3mm))', track + " && A.hasNetclass('Power')")
     rule('track width RF', '(constraint track_width (min 0.9mm))', track + " && A.hasNetclass('RF')")
@@ -168,8 +195,11 @@ def write_dru(spec):
 
 
 def write_fp_lib_table(spec):
+    used = {q['footprint'].split(':', 1)[0] for q in spec.netlist['parts'].values()} | \
+        {q['fp'].split(':', 1)[0] for q in spec.data['parts'] if q.get('fp')}
     rows = [' (lib (name "Probe")(type "KiCad")(uri "${KIPRJMOD}/Probe.pretty")(options "")(descr "Probe board footprints"))']
-    rows += [' (lib (name "%s")(type "KiCad")(uri "${KICAD10_FOOTPRINT_DIR}/%s.pretty")(options "")(descr ""))' % (n, n) for n in STD_LIBS]
+    rows += [' (lib (name "%s")(type "KiCad")(uri "${KICAD10_FOOTPRINT_DIR}/%s.pretty")(options "")(descr ""))' % (n, n)
+             for n in sorted((set(STD_LIBS) | used) - {'Probe'}, key=lambda n: (n not in STD_LIBS, STD_LIBS.index(n) if n in STD_LIBS else n))]
     (spec.dir / 'fp-lib-table').write_text('(fp_lib_table\n' + '\n'.join(rows) + '\n)\n')
 
 
@@ -248,7 +278,13 @@ def cmd_build(spec, k):
     parts = []
     nl = spec.netlist['parts']
     for q in spec.data['parts']:
-        src = nl[q['ref']]
+        if q['ref'] not in nl and not q.get('board_only'):
+            print('spec part %s is not in the netlist (mark board-only parts such as mounting holes "board_only")' % q['ref'])
+            return 1
+        # board-only parts (mounting holes): footprint, value and pad nets from spec.json, not in the schematic
+        src = nl.get(q['ref']) or {'footprint': q['fp'], 'value': q.get('value', q['fp'].split(':', 1)[1])}
+        for num, n in q.get('pins', {}).items():
+            pins['%s.%s' % (q['ref'], num)] = n
         part = dict(q, fp=src['footprint'], value=src['value'], path=paths.get(q['ref']), at=spec.page(q['at']),
                     mpn=src.get('mpn', ''), lcsc=src.get('lcsc', ''), maker=src.get('maker', ''))
         if 'ref_text' in q:
@@ -267,23 +303,46 @@ def cmd_build(spec, k):
         print('netlist parts without a placement:', ' '.join(missing))
         return 1
     r = spec.rules
-    x1, y1, x2, y2 = spec.data['outline']['rect']
+    ol = spec.outline()
+    if 'circle' in ol:
+        outline = {'circle': spec.page(ol['circle'][:2]) + [ol['circle'][2]]}
+    else:
+        outline = {'rect': spec.page(ol['rect'][:2]) + spec.page(ol['rect'][2:]), 'radius': ol['radius']}
     st = json.loads(json.dumps(spec.data.get('stitching', {})))
     for e in st.get('exclude', []):
-        e['rect'] = spec.page(e['rect'][:2]) + spec.page(e['rect'][2:])
+        if 'part' in e:                   # relative to a part (its centre and rotation, multiples of 90 degrees)
+            to_spec = spec.part_frame(e['part'])
+            if 'rect' in e:
+                (ax, ay), (bx, by) = to_spec(*e['rect'][:2]), to_spec(*e['rect'][2:])
+                e['rect'] = [min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)]
+            if 'circle' in e:
+                e['circle'] = list(to_spec(*e['circle'][:2])) + [e['circle'][2]]
+        if 'rect' in e:
+            e['rect'] = spec.page(e['rect'][:2]) + spec.page(e['rect'][2:])
+        if 'circle' in e:
+            e['circle'] = spec.page(e['circle'][:2]) + [e['circle'][2]]
+    keepouts = []
+    for ks in spec.data.get('keepouts', []):
+        ko = dict(ks)
+        to_spec = spec.part_frame(ko['part']) if 'part' in ko else (lambda x, y: (x, y))
+        if 'circle' in ko:
+            ko['circle'] = spec.page(list(to_spec(*ko['circle'][:2]))) + [ko['circle'][2]]
+        if 'poly' in ko:
+            ko['poly'] = [spec.page(list(to_spec(*q))) for q in ko['poly']]
+        keepouts.append(ko)
     if 'rf_fence' in st:
         st['rf_fence']['net'] = '/RF'
     st['net'] = '/GND'
     job = {'board': str(board), 'seed': spec.data.get('seed', 1), 'title': spec.data.get('title', ''),
            'revision': spec.data.get('revision', ''), 'comments': spec.data.get('comments', []),
-           'outline': {'rect': spec.page([x1, y1]) + spec.page([x2, y2]), 'radius': spec.data['outline'].get('radius', 0)},
+           'outline': outline,
            'libraries': {'Probe': str(spec.dir / 'Probe.pretty')}, 'parts': parts, 'pins': pins,
            'routes': [dict(t, points=[spec.page(q) for q in t['points']],
                            width=t.get('width', r['track_width'].get(spec.net_class(t['net']), r['track_width']['Default'])))
                       for t in spec.data['routes']],
            'vias': [dict(v, at=spec.page(v['at'])) for v in spec.data.get('vias', [])], 'via': r['via'],
            'silk': [dict(s, at=spec.page(s['at'])) for s in spec.data.get('silk', [])],
-           'zones': spec.data.get('zones', []), 'zone': r['zone'], 'stitching': st, 'hole_to_hole': r['hole_to_hole'],
+           'zones': spec.data.get('zones', []), 'zone': r['zone'], 'keepouts': keepouts, 'stitching': st, 'hole_to_hole': r['hole_to_hole'],
            'edge_clearance': r['edge_clearance'], 'clearance': r['clearance'],
            'text_height': r['silk']['text_height'], 'text_thickness': r['silk']['text_thickness']}
     jobfile = spec.dir / 'check' / 'build-job.json'
@@ -332,8 +391,9 @@ def extra_checks(spec, g):
     v, info = [], {}
     r = spec.rules
     # outline
-    x1, y1, x2, y2 = spec.data['outline']['rect']
-    info['board_mm'] = '%.2f x %.2f' % (x2 - x1, y2 - y1)
+    ol = spec.outline()
+    x1, y1, x2, y2 = ol['bbox']
+    info['board_mm'] = 'diameter %.2f' % (x2 - x1) if 'circle' in ol else '%.2f x %.2f' % (x2 - x1, y2 - y1)
     # every netlist part on the board, with the netlist footprint
     fps = {f['ref']: f for f in g['footprints']}
     for ref, part in spec.netlist['parts'].items():
@@ -349,7 +409,6 @@ def extra_checks(spec, g):
     # their pads 0.157 mm away). This check adds the margin to the pads for the text.
     sk = r['silk']
     m_edge, m_pad = sk.get('edge_mm', 0.15), sk.get('pad_mm', 0.15)
-    rad = spec.data['outline'].get('radius', 0)
     worst = {}
     for t in g['texts']:
         if 'Silk' not in t['layer']:
@@ -358,7 +417,7 @@ def extra_checks(spec, g):
         if t['height'] < sk['min_height'] - 1e-6 or t['thickness'] < sk['min_thickness'] - 1e-6:
             v.append({'check': 'silk_text', 'msg': '%s %.2f/%.2f mm' % (name, t['height'], t['thickness']), 'at': t['at']})
         gx1, gy1, gx2, gy2 = t['glyph']
-        de = min(outline_inset(x, y, (x1, y1, x2, y2), rad) for x in (gx1, gx2) for y in (gy1, gy2))
+        de = min(outline_inset(x, y, ol) for x in (gx1, gx2) for y in (gy1, gy2))
         if de < worst.get('edge', (99,))[0]:
             worst['edge'] = (de, name)
         if de < m_edge - 1e-4:
@@ -407,9 +466,13 @@ def extra_checks(spec, g):
     return v + lv, dict(info, **linfo)
 
 
-def outline_inset(x, y, rect, rad):
-    """Distance from a point to the edge of the board outline (rectangle with corner radius rad), negative outside."""
-    x1, y1, x2, y2 = rect
+def outline_inset(x, y, ol):
+    """Distance from a point to the edge of the board outline (Spec.outline(): circle, or rectangle with rounded
+    corners), negative outside."""
+    if 'circle' in ol:
+        cx, cy, r = ol['circle']
+        return r - math.hypot(x - cx, y - cy)
+    (x1, y1, x2, y2), rad = ol['rect'], ol['radius']
     cx, cy = min(max(x, x1 + rad), x2 - rad), min(max(y, y1 + rad), y2 - rad)
     if rad > 0 and cx != x and cy != y:                       # in a corner square: distance to the arc
         return rad - math.hypot(x - cx, y - cy)
@@ -622,7 +685,7 @@ def layout_checks(spec, g):
     """Hand-soldering access to U1, JLCPCB assembly constraints, connector faces and the pogo clamp."""
     v, info = [], {}
     ck = spec.data.get('checks', {})
-    x1, y1, x2, y2 = spec.data['outline']['rect']
+    x1, y1, x2, y2 = spec.outline()['bbox']
     fps = {f['ref']: f for f in g['footprints']}
     nl = spec.netlist['parts']
     # no via in the U1 courtyard (module outline and the iron access strips beyond the pad rows)
@@ -635,13 +698,20 @@ def layout_checks(spec, g):
     tp = ck.get('tall_parts', {})
     u1pads = [pad_rect(q) for q in g['pads'] if q['ref'] == 'U1']
     dists = []
-    for ref in tp.get('refs', []):
+    refs = tp.get('refs', [])
+    for ref in refs:                          # a list (all at min_mm) or {ref: min_mm} for taller parts further away
+        want = refs[ref] if isinstance(refs, dict) else tp['min_mm']
         d = min(ring_ring_dist(poly[0], pr) for poly in fps[ref]['courtyard'] for pr in u1pads)
         dists.append('%s %.2f' % (ref, d))
-        if d < tp['min_mm'] - 1e-6:
-            v.append({'check': 'tall_part_near_u1', 'msg': '%s courtyard %.2f mm from a U1 pad (want >= %.1f)' % (ref, d, tp['min_mm'])})
+        if d < want - 1e-6:
+            v.append({'check': 'tall_part_near_u1', 'msg': '%s courtyard %.2f mm from a U1 pad (want >= %.1f)' % (ref, d, want)})
     if dists:
         info['tall_parts_to_u1_pads_mm'] = ', '.join(dists)
+    # every part that is on the board before U1 is soldered (placed by JLCPCB) and at least 1.5 mm high must be in the list
+    for q in spec.data['parts']:
+        h = q.get('height', q.get('box_model', {}).get('height'))
+        if tp and nl.get(q['ref'], {}).get('assembly') == 'JLC' and h is not None and h >= 1.5 and q['ref'] not in refs:
+            v.append({'check': 'tall_part_near_u1', 'msg': '%s (%.1f mm high, placed by JLCPCB) is not in checks.tall_parts' % (q['ref'], h)})
     # every JLCPCB part away from the exposed part (outside the module body) of every U1 pad: the iron access at the
     # module corners, where the U1 courtyard (a cross: body + strips across the pad rows) leaves room for parts
     ia = ck.get('iron_access')
@@ -658,7 +728,7 @@ def layout_checks(spec, g):
                           '(want >= %.2f / %.2f)' % (ref, pd, cd, ia['pad_mm'], ia['courtyard_mm'])})
         info['jlc_parts_to_u1_exposed_pads_mm'] = ', '.join('%s %.2f/%.2f' % (r, p_, c_) for p_, c_, r in sorted(near)[:5]) + \
             ' (pad/courtyard, closest 5)'
-    # solder paste only on the JLCPCB parts (the stencil): none on the user-soldered parts and the copper-only features
+    # solder paste only on the JLCPCB parts (the stencil): none on the hand-soldered parts and the copper-only features
     pasted = {q['ref'] for q in g['pads'] if q.get('paste')}
     for ref in sorted(pasted - set(jlc)):
         v.append({'check': 'paste', 'msg': '%s has solder paste openings but is not placed by JLCPCB' % ref})
@@ -699,7 +769,172 @@ def layout_checks(spec, g):
         j2 = [pad_rect(q) for q in g['pads'] if q['ref'] == 'J2']
         if j2 and holes:
             info['tht_holes_to_j2_pads_mm'] = round(min(ring_dist(q['at'][0], q['at'][1], r) - q['drill'][0] / 2 for q in holes for r in j2), 2)
+    rv, rinfo = round_board_checks(spec, g, fps)
+    v += rv
+    info.update(rinfo)
     info['board_limits'] = '; '.join('%s: %s' % kv for kv in spec.data['outline'].get('limits', {}).items())
+    return v, info
+
+
+def seg_seg_dist(a, b, c, d):
+    """Distance between the segments a-b and c-d (0 if they cross)."""
+    if segs_cross(a, b, c, d):
+        return 0.0
+    return min(seg_dist(a[0], a[1], c[0], c[1], d[0], d[1]), seg_dist(b[0], b[1], c[0], c[1], d[0], d[1]),
+               seg_dist(c[0], c[1], a[0], a[1], b[0], b[1]), seg_dist(d[0], d[1], a[0], a[1], b[0], b[1]))
+
+
+def ring_seg_dist(ring, a, b):
+    """Distance between a closed polygon and the segment a-b, 0 if they touch or a lies inside the polygon."""
+    if point_in_ring(a[0], a[1], ring) or any(segs_cross(p1, p2, a, b) for p1, p2 in zip(ring, ring[1:] + ring[:1])):
+        return 0.0
+    return min(min(seg_dist(x, y, a[0], a[1], b[0], b[1]) for x, y in ring), ring_dist(a[0], a[1], ring), ring_dist(b[0], b[1], ring))
+
+
+def round_board_checks(spec, g, fps):
+    """Every courtyard inside the board outline; the parts in checks.outer_ring outside a central circle (a round board:
+    the housing is closest to the board there); the cell's way out of its holder to the board edge (checks.battery_slot:
+    the swept band of the cell disc) free of every other courtyard (screw heads included: the mounting hole courtyards);
+    and the stack height (tallest part per side from spec "height" or the box model height, plus the board)."""
+    v, info = [], {}
+    ck = spec.data.get('checks', {})
+    ol = spec.outline()
+    io = ck.get('inside_outline')                   # {"min_mm": ..., "except": [refs whose courtyard may cross the edge]}
+    if io:
+        worst = (99.0, '')
+        for f in g['footprints']:
+            if f['ref'] in io.get('except', []):
+                continue
+            d = min((outline_inset(x, y, ol) for poly in f['courtyard'] for x, y in poly[0]), default=99.0)
+            worst = min(worst, (d, f['ref']))
+            if d < io.get('min_mm', 0.0) - 1e-6:
+                v.append({'check': 'outside_outline', 'msg': '%s courtyard %.2f mm inside the board edge (want >= %.2f)' % (
+                    f['ref'], d, io.get('min_mm', 0.0))})
+        if worst[1]:
+            info['courtyard_to_edge_min_mm'] = '%.2f %s' % worst
+    ring = ck.get('outer_ring')
+    if ring and 'circle' in ol:
+        # connectors on the outer ring: outside the central circle, at the board edge (edge_max_mm: the courtyard's outermost
+        # point at most this far inside the edge) and spread round the circle (min_spread_deg between neighbours)
+        cx, cy, rr = ol['circle']
+        dists, gaps, angles = [], [], []
+        for ref in ring['refs']:
+            d = min(ring_dist(cx, cy, poly[0]) for poly in fps[ref]['courtyard'])
+            dists.append('%s %.2f' % (ref, d))
+            if d < ring['min_radius_mm'] - 1e-6:
+                v.append({'check': 'outer_ring', 'msg': '%s courtyard %.2f mm from the board centre (want >= %.1f, outside the central %.0f mm circle)' % (
+                    ref, d, ring['min_radius_mm'], 2 * ring['min_radius_mm'])})
+            gap = rr - max(math.hypot(x - cx, y - cy) for poly in fps[ref]['courtyard'] for x, y in poly[0])
+            gaps.append('%s %.2f' % (ref, gap))
+            if gap > ring.get('edge_max_mm', 99) + 1e-6:
+                v.append({'check': 'outer_ring', 'msg': '%s courtyard %.2f mm inside the board edge (want <= %.1f: at the edge)' % (ref, gap, ring['edge_max_mm'])})
+            if gap < ring.get('edge_min_mm', -99) - 1e-6:          # room for the mated plug inside the bore
+                v.append({'check': 'outer_ring', 'msg': '%s courtyard %.2f mm inside the board edge (want >= %.1f: room for the plug)' % (ref, gap, ring['edge_min_mm'])})
+            fx, fy = fps[ref]['at']
+            angles.append((math.degrees(math.atan2(fy - cy, fx - cx)) % 360, ref))
+        angles.sort()
+        seps = [((angles[(i + 1) % len(angles)][0] - a) % 360, ref, angles[(i + 1) % len(angles)][1]) for i, (a, ref) in enumerate(angles)]
+        for s, a, b in seps:
+            if len(angles) > 1 and s < ring.get('min_spread_deg', 0) - 1e-6:
+                v.append({'check': 'outer_ring', 'msg': '%s and %s only %.0f degrees apart round the board (want >= %.0f)' % (a, b, s, ring['min_spread_deg'])})
+        info['outer_ring_courtyard_radius_mm'] = ', '.join(dists)
+        info['outer_ring_edge_gap_mm'] = ', '.join(gaps)
+        info['outer_ring_angles_deg'] = ', '.join('%s %.0f' % (r, a) for a, r in angles)
+    pk = ck.get('plug_keepout')
+    if pk:
+        # room for the mated plugs (and fingers): around each listed connector no courtyard of a part taller than low_mm
+        # (spec "height" / box model height; parts without a height count as tall) - a circle of radius r round its
+        # centre, or its courtyard grown by margin
+        heights = {q['ref']: q.get('height', q.get('box_model', {}).get('height')) for q in spec.data['parts']}
+        low = pk.get('low_mm', 1.2)
+        near = []
+        for ref, zone in sorted(pk['refs'].items()):
+            (jx, jy) = fps[ref]['at']
+            for f in g['footprints']:
+                h = heights.get(f['ref'])
+                if f['ref'] == ref or f['back'] or (h is not None and h <= low):
+                    continue
+                if 'r' in zone:
+                    d = min(ring_dist(jx, jy, poly[0]) for poly in f['courtyard']) - zone['r']
+                else:
+                    d = min(ring_ring_dist(pa[0], pb[0]) for pa in fps[ref]['courtyard'] for pb in f['courtyard']) - zone['margin']
+                near.append((round(d, 2), ref, f['ref']))
+                if d < -1e-6:
+                    v.append({'check': 'plug_keepout', 'msg': '%s (%s mm high) is %.2f mm inside the plug room of %s' % (
+                        f['ref'], 'unknown' if h is None else h, -d, ref)})
+        info['plug_keepout_closest_mm'] = ', '.join('%s-%s %.2f' % (a, b, d) for d, a, b in sorted(near)[:4])
+    bs = ck.get('battery_slot')
+    if bs:
+        (bx, by), (ux, uy) = bs['cell_center'], bs['out']
+        n = math.hypot(ux, uy)
+        ux, uy = ux / n, uy / n
+        x1, y1, x2, y2 = ol['bbox']
+        far = (bx + ux * (x2 - x1 + bs['cell_d']), by + uy * (y2 - y1 + bs['cell_d']))      # well beyond the board edge
+        half = bs['cell_d'] / 2 + bs.get('clear_mm', 0.3)
+        near = []
+        for f in g['footprints']:
+            if f['ref'] in [bs['ref']] + bs.get('ignore', []) or f['back']:      # the cell slides over the front
+                continue
+            d = min((ring_seg_dist(poly[0], (bx, by), far) for poly in f['courtyard']), default=99.0) - half
+            near.append((d, f['ref']))
+            if d < -1e-6:
+                v.append({'check': 'battery_slot', 'msg': '%s courtyard in the way of the cell sliding out of %s (%.2f mm overlap)' % (
+                    f['ref'], bs['ref'], -d)})
+        info['battery_slot_clear_mm'] = ', '.join('%s %.2f' % (r, d) for d, r in sorted(near)[:3]) + ' (closest 3)'
+        # how far the leading point of the cell sits inside the board edge (negative: it overhangs); spec "edge_mm":
+        # [min, max] keeps the cell at the edge, where a stop in the housing window holds it
+        lead = outline_inset(bx + ux * bs['cell_d'] / 2, by + uy * bs['cell_d'] / 2, ol)
+        info['battery_cell_to_edge_mm'] = round(lead, 2)
+        lo, hi = bs.get('edge_mm', [-99, 99])
+        if not lo - 1e-6 <= lead <= hi + 1e-6:
+            v.append({'check': 'battery_edge', 'msg': 'cell front %.2f mm inside the board edge (want %.2f..%.2f)' % (lead, lo, hi)})
+        # under the cell and along its way out (its + rim slides over the board): nothing on F.Cu but the holder's own pads,
+        # i.e. no track, no via and no copper fill that a scratch in the solder mask could expose to the rim. The swept
+        # area is the band of the cell disc moved from its seat to beyond the board edge: points within rc of the segment
+        # from the cell centre to `far`.
+        rc = bs['cell_d'] / 2 + bs.get('keepout_margin_mm', 0.25)
+        band = lambda x, y: seg_dist(x, y, bx, by, far[0], far[1])
+        under = []
+        for t in g['tracks']:
+            if t['layer'] != 'F.Cu':
+                continue
+            if seg_seg_dist(t['start'], t['end'], (bx, by), far) < rc + t['width'] / 2:
+                under.append('%s track' % t['net'])
+        inpad = [(q['at'], min(q['bbox']) / 2) for q in g['pads'] if q['ref'] == bs['ref']]   # vias inside the - pad are fine
+        for w in g['vias']:
+            if band(*w['at']) < rc + w['size'] / 2 and \
+                    not any(math.hypot(w['at'][0] - c[0], w['at'][1] - c[1]) + w['size'] / 2 <= rr for c, rr in inpad):
+                under.append('%s via' % w['net'])
+        # copper fill: exact. A fill outline (outer or hole) edge reaching into the band means copper in it; with no such
+        # edge the band is either all fill or all free, which its centre point decides.
+        fills = [z['filled'] for z in g['zones'] if z['layer'] == 'F.Cu']
+        edges = 0
+        for f in fills:
+            for rings in f:
+                for ring in rings:
+                    for a, c in zip(ring, ring[1:] + ring[:1]):
+                        if seg_seg_dist(a, c, (bx, by), far) < rc:
+                            edges += 1
+        if edges:
+            under.append('F.Cu fill (%d fill outline edges inside the band)' % edges)
+        elif any(in_fill(bx, by, f) for f in fills):
+            under.append('F.Cu fill (the whole band)')
+        for u in under:
+            v.append({'check': 'cell_keepout', 'msg': '%s under the cell of %s or on its way out (only its own pads may be on F.Cu there)' % (
+                u, bs['ref'])})
+    tall = {}
+    for q in spec.data['parts']:
+        h = q.get('height', q.get('box_model', {}).get('height'))
+        if h is not None:
+            side = q.get('side', 'front')
+            tall[side] = max(tall.get(side, (0.0, '')), (float(h), q['ref']))
+    if tall:
+        th = spec.data.get('board_thickness', 1.6)
+        front, back = tall.get('front', (0.0, '-')), tall.get('back', (0.0, '-'))
+        total = front[0] + th + back[0]
+        info['stack_height_mm'] = 'front %.2f (%s) + board %.1f + back %.2f (%s) = %.2f' % (front[0], front[1], th, back[0], back[1], total)
+        if total > ck.get('max_stack_mm', 99) + 1e-6:
+            v.append({'check': 'stack_height', 'msg': 'stack %.2f mm (want <= %.2f)' % (total, ck['max_stack_mm'])})
     return v, info
 
 
@@ -809,7 +1044,7 @@ def cmd_export(spec, k):
     k.cli('pcb', 'export', 'pdf', '--mode-single', '-l', 'F.Cu,F.SilkS,F.Fab,Edge.Cuts', '--drill-shape-opt', '2', '-o', front, board, cwd=spec.dir)
     k.cli('pcb', 'export', 'pdf', '--mode-single', '--mirror', '-l', 'B.Cu,B.SilkS,B.Fab,Edge.Cuts', '--drill-shape-opt', '2', '-o', back,
           board, cwd=spec.dir)
-    y2 = spec.data['outline']['rect'][3]
+    y2 = spec.outline()['bbox'][3]
     p4.print_pdf(front, back, prn / (spec.name + '-print-1to1.pdf'), 'MH probe board ' + spec.data.get('revision', ''), spec.offset[1] + y2)
     front.unlink()
     back.unlink()
@@ -898,24 +1133,71 @@ def cmd_render(spec, k):
         k.cli('pcb', 'render', '--side', side, '--width', '1600', '--height', '1300', '--quality', 'basic', '--background', 'opaque',
               '--zoom', '1.0', '-o', f, board, cwd=spec.dir)
         out.append(f)
-    # 2D plots: KiCad PDF of the copper/silk layers, rasterised by Ghostscript (in the KiCad container image when used)
+    # 2D plots: KiCad PDF of the copper/silk layers, rasterised by Ghostscript (in the KiCad container image; natively only
+    # if gs / gswin64c is on PATH). Without it the 2D previews are skipped and stale ones removed.
+    gs = 'gs' if not k.native else (shutil.which('gs') or shutil.which('gswin64c'))
     for name, layers, mirror in (('front', 'F.Cu,F.Mask,F.SilkS,Edge.Cuts', False), ('back', 'B.Cu,B.Mask,B.SilkS,Edge.Cuts', True)):
+        png = pv / ('%s-2d-%s.png' % (spec.name, name))
+        if not gs:
+            png.unlink(missing_ok=True)
+            print('2D preview %s skipped: Ghostscript not available' % name)
+            continue
         pdf = pv / ('%s-%s.pdf' % (spec.name, name))
         args = ['pcb', 'export', 'pdf', '--mode-single', '-l', layers, '--drill-shape-opt', '2', '-o', pdf, board]
         if mirror:
             args.insert(3, '--mirror')
         k.cli(*args, cwd=spec.dir)
-        png = pv / ('%s-2d-%s.png' % (spec.name, name))
-        r = k.run(['gs', '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=png16m', '-r600', '-dTextAlphaBits=4', '-dGraphicsAlphaBits=4',
+        r = k.run([gs, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=png16m', '-r600', '-dTextAlphaBits=4', '-dGraphicsAlphaBits=4',
                    '-sOutputFile=%s' % png, pdf], cwd=spec.dir, check=False)
         pdf.unlink()
         if r.returncode == 0 and png.exists():
             crop_png(png, spec)
             out.append(png)
         else:
-            print('2D preview %s skipped: Ghostscript not available' % name)
+            png.unlink(missing_ok=True)
+            print('2D preview %s skipped: Ghostscript failed' % name)
     print('rendered', ', '.join(f.name for f in out))
     return 0
+
+
+def cmd_step(spec, k):
+    """3d/<name>.step (for mechanical CAD: board body and every part's 3D model) and 3d/<name>.glb (for viewers, e.g. the
+    Windows 3D Viewer: also copper, mask and silk). Library models instead of the box models, the CR2477 cell in BT1;
+    origin at the board centre (STEP y points up, i.e. spec y is mirrored)."""
+    board = spec.file('.kicad_pcb')
+    out = spec.dir / '3d'
+    out.mkdir(exist_ok=True)
+    tmp = spec.file('-3d.kicad_pcb')            # next to the project: ${KIPRJMOD} (Probe.3dshapes) must resolve
+    k.python(HERE / 'board_tasks.py', 'step_prep', board, tmp, cwd=spec.dir)
+    ol = spec.outline()
+    cx, cy = ((ol['bbox'][0] + ol['bbox'][2]) / 2, (ol['bbox'][1] + ol['bbox'][3]) / 2) if 'circle' not in ol else ol['circle'][:2]
+    ox, oy = spec.page([cx, cy])
+    common = ['--force', '--user-origin', '%sx%smm' % (ox, oy)]
+    looks = ['--include-tracks', '--include-pads', '--include-zones', '--include-silkscreen', '--include-soldermask']
+    try:
+        # STEP: board body (with its holes) and the parts only, light enough for the housing design; GLB: everything
+        for ext, extra in (('step', []), ('glb', looks)):
+            f = out / ('%s.%s' % (spec.name, ext))
+            k.cli('pcb', 'export', ext, *common, *extra, '-o', f, tmp, cwd=spec.dir)
+            if ext == 'step':
+                p4.scrub(f)
+            else:
+                scrub_glb(f)
+            p4.privacy_scan([f])
+            print('3D: %s (%d kB)' % (f.name, f.stat().st_size // 1024))
+    finally:
+        tmp.unlink(missing_ok=True)
+        spec.file('-3d.kicad_prl').unlink(missing_ok=True)
+    return 0
+
+
+def scrub_glb(f):
+    """Fixed date in the GLB's JSON chunk ("generated_at"), as in the other outputs: same length, so the chunk sizes
+    stay valid; a reproducible build gives the same file."""
+    data = f.read_bytes()
+    out = re.sub(rb'("generated_at"\s*:\s*")\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d', rb'\g<1>2026-01-01T00:00:00', data, count=1)
+    if out != data:
+        f.write_bytes(out)
 
 
 def crop_png(png, spec):
@@ -926,7 +1208,7 @@ def crop_png(png, spec):
         return
     im = Image.open(png)
     dpi = 600 / 25.4
-    x1, y1, x2, y2 = spec.data['outline']['rect']
+    x1, y1, x2, y2 = spec.outline()['bbox']
     ox, oy = spec.offset
     m = 3
     box = [(ox + x1 - m) * dpi, (oy + y1 - m) * dpi, (ox + x2 + m) * dpi, (oy + y2 + m) * dpi]
@@ -938,11 +1220,11 @@ def crop_png(png, spec):
 
 BOM_COLS = ['Ref', 'Qty', 'Value', 'Package', 'Footprint', 'Assembled by', 'MPN', 'Maker', 'LCSC', 'JLC class', 'Stock',
             'Price', 'AliExpress search', 'Notes', 'Alternates', 'Optional']
-ASSEMBLY = {'JLC': 'JLCPCB', 'user': 'user', 'PCB': 'PCB feature'}
+ASSEMBLY = {'JLC': 'JLCPCB', 'user': 'by hand', 'PCB': 'PCB feature'}
 SECTIONS = [('JLC', 'Assembled by JLCPCB (fab/probe-jlc-bom.csv and fab/probe-jlc-cpl.csv)'),
-            ('user', 'Bought and soldered by the user (not in the JLCPCB files)'),
+            ('user', 'Bought separately and soldered by hand (not in the JLCPCB files)'),
             ('PCB', 'PCB features (copper only, nothing to buy)'),
-            ('extra', 'Bought by the user, not soldered to the board (cables, cell, holder, antenna)')]
+            ('extra', 'Bought separately, not soldered to the board (cables, cell, antenna)')]
 
 
 def cmd_bom(spec, k):
@@ -954,7 +1236,10 @@ def cmd_bom(spec, k):
     rows = []
     for key, items in sorted(groups.items(), key=lambda kv: min(order.index(r) for r, _ in kv[1])):
         refs = sorted((r for r, _ in items), key=ref_key)
-        p = items[0][1]
+        p = dict(items[0][1])
+        notes = sorted(((r, q.get('notes', '')) for r, q in items), key=lambda t: ref_key(t[0]))
+        if len({n for _, n in notes}) > 1:                    # same part, different roles (J3/J4): keep each note
+            p['notes'] = ' / '.join('%s: %s' % rn for rn in notes)
         rows.append({'Ref': ' '.join(refs), 'Qty': len(refs), 'Value': p['value'], 'Package': p.get('package', ''),
                      'Footprint': p['footprint'], 'Assembled by': ASSEMBLY.get(p.get('assembly'), '-'), 'MPN': p.get('mpn', ''),
                      'Maker': p.get('maker', ''), 'LCSC': p.get('lcsc') or '-', 'JLC class': p.get('jlc_class', '-'),
@@ -963,7 +1248,7 @@ def cmd_bom(spec, k):
                      '_section': p.get('assembly', '')})
     for p in spec.netlist.get('bom_extra', []):          # bought items that are not board parts
         rows.append({'Ref': '-', 'Qty': p.get('qty', 1), 'Value': p.get('value', ''), 'Package': p.get('package', ''), 'Footprint': '',
-                     'Assembled by': 'user (not on the board)', 'MPN': p.get('mpn', ''), 'Maker': p.get('maker', ''),
+                     'Assembled by': 'not on the board', 'MPN': p.get('mpn', ''), 'Maker': p.get('maker', ''),
                      'LCSC': p.get('lcsc') or '-', 'JLC class': '-', 'Stock': '-', 'Price': '-',
                      'AliExpress search': p.get('aliexpress', ''), 'Notes': p.get('notes', ''), 'Alternates': p.get('alternates', ''),
                      'Optional': p.get('optional', ''), '_section': 'extra'})
@@ -979,8 +1264,8 @@ def cmd_bom(spec, k):
           'the JLCPCB parts page on that date; "offline database" = the jlcpcb-parts-database snapshot (tools/jlc_db.py), not',
           'checked live. Check stock again before ordering (`tools/jlc_db.py check` with a fresh database, then the JLCPCB order',
           'page). "-" = not known or not applicable.', '',
-          '**JST GH 1.25 mm only.** J3 and J4 are JST GH sockets. Molex PicoBlade / MX1.25 and JST SH 1.0 mm plugs and cables do',
-          'NOT mate with them, although many listings call all three "1.25 mm" or "JST 1.25": the cable listing must say GH.', '']
+          '**Hirose DF13 only.** J3 and J4 are Hirose DF13 1.25 mm 2-pin headers. JST GH, Molex PicoBlade / MX1.25 and JST SH plugs',
+          'and cables do NOT mate with them, although many listings call them all "1.25 mm": the cable listing must say DF13.', '']
     for sec, title in SECTIONS:
         part = [r for r in rows if r['_section'] == sec]
         if not part:
@@ -997,19 +1282,19 @@ def cmd_bom(spec, k):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('command', choices=['footprints', 'sch', 'build', 'check', 'export', 'render', 'bom', 'all'])
+    ap.add_argument('command', choices=['footprints', 'sch', 'build', 'check', 'export', 'render', 'step', 'bom', 'all'])
     ap.add_argument('--spec', default=str(BOARD_DIR / 'spec.json'))
     ap.add_argument('-v', '--verbose', action='store_true')
     a = ap.parse_args()
     spec = Spec(a.spec)
     k = kicad(spec, a.verbose)
     print('KiCad:', k.describe())
-    steps = ['sch', 'build', 'check', 'export', 'render', 'bom'] if a.command == 'all' else [a.command]
+    steps = ['sch', 'build', 'check', 'export', 'render', 'step', 'bom'] if a.command == 'all' else [a.command]
     rc = 0
     for s in steps:
         print('== %s' % s)
         rc |= {'footprints': cmd_footprints, 'sch': cmd_sch, 'build': cmd_build, 'check': cmd_check, 'export': cmd_export,
-               'render': cmd_render, 'bom': cmd_bom}[s](spec, k)
+               'render': cmd_render, 'step': cmd_step, 'bom': cmd_bom}[s](spec, k)
         spec.file('.kicad_prl').unlink(missing_ok=True)
     return rc
 

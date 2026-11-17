@@ -46,7 +46,8 @@ extern "C" {
 #endif
 
 /* ---- Physical layer (both radios must match) ------------------------------------ */
-#define LINK_PROTO_VERSION        2u  /* 2: tolerant decoding, ACK reply flags */
+#define LINK_PROTO_VERSION        3u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
+                                         5-frame TRIGGERED burst, age_us 0xFFFF for a closure found at arming */
 #define LINK_PROTO_MIN_VERSION    1u  /* oldest probe protocol a station pairs with and serves */
 #ifndef LINK_FREQ_HZ
 #define LINK_FREQ_HZ              433920000u  /* centre frequency */
@@ -73,7 +74,7 @@ enum {
   /* probe -> station */
   LINK_T_HELLO      = 0x01, /* answer to WAKE */
   LINK_T_HEARTBEAT  = 0x02, /* periodic status, 10 Hz while active */
-  LINK_T_TRIGGERED  = 0x03, /* contact closed; repeated back to back while closed */
+  LINK_T_TRIGGERED  = 0x03, /* contact closed; LINK_TRIGGER_BURST_FRAMES back to back */
   LINK_T_RELEASED   = 0x04, /* contact opened (debounced); sent LINK_RELEASED_REPEATS times */
   LINK_T_OTA_REQ    = 0x05, /* request image bytes at offset */
   LINK_T_OTA_RESULT = 0x06, /* end of a transfer */
@@ -92,7 +93,8 @@ enum {
 #define LINK_BODY_HELLO       11u
 #define LINK_BODY_HEARTBEAT    5u
 #define LINK_BODY_TRIGGERED    5u
-#define LINK_BODY_RELEASED     5u
+#define LINK_BODY_RELEASED     5u  /* flags, trig_count, closed_ms, repeat: protocol 1 and 2, also the minimum */
+#define LINK_BODY_RELEASED_AGE 7u  /* + age_us (protocol 3): what the station needs to time a missed closure */
 #define LINK_BODY_OTA_REQ      9u
 #define LINK_BODY_OTA_RESULT   6u
 #define LINK_BODY_WAKE         1u
@@ -147,9 +149,13 @@ enum {
 #define LINK_SNIFF_WINDOW_US        12000u   /* >= one WAKE cycle + one WAKE frame */
 #define LINK_PROBE_LINK_TIMEOUT_US  30000000u /* no station reply for 30 s -> sleep */
 #define LINK_PROBE_FIRST_LINK_US    3000000u /* after boot or WAKE: first station reply within 3 s */
-#define LINK_TRIGGER_BURST_US       1000000u /* back-to-back TRIGGERED for the first 1 s */
-#define LINK_TRIGGER_SLOW_PERIOD_US 20000u   /* then one TRIGGERED every 20 ms */
-#define LINK_TRIGGER_SLOW_US        10000000u /* then heartbeats with LINK_F_CONTACT */
+/* A closure: LINK_TRIGGER_BURST_FRAMES TRIGGERED back to back (about 19 ms, carried by the
+   probe's bulk capacitor), then heartbeats with LINK_F_CONTACT. A coin cell cannot supply the
+   TX current continuously, so there is no slow repeat phase (LINK_TRIGGER_SLOW_US = 0); a
+   probe built with one sends a TRIGGERED every LINK_TRIGGER_SLOW_PERIOD_US until then. */
+#define LINK_TRIGGER_BURST_FRAMES   5u
+#define LINK_TRIGGER_SLOW_PERIOD_US 20000u
+#define LINK_TRIGGER_SLOW_US        0u
 #define LINK_RELEASE_DEBOUNCE_US    2000u    /* contact must stay open this long */
 #define LINK_RELEASED_REPEATS       3u
 #define LINK_TRIAL_CONFIRM_US       120000000u /* unconfirmed image resets after 120 s */
@@ -157,6 +163,13 @@ enum {
 #define LINK_STATION_REPLY_US       1000u    /* target for the station reply start (limit about 1.7 ms, see replyDeadline()) */
 #define LINK_STATION_READY_TIMEOUT_US 350000u /* READY drops without a valid probe frame */
 #define LINK_STATION_REWAKE_US      1000000u /* then resume WAKE after this much silence */
+/* Late-trip error: a new closure reported to the machine more than LINK_STATION_LATE_US after
+   its contact edge (frame end - air time - age_us), or without an edge estimate (age_us
+   saturated or unknown, or the closure seen only in a HELLO, HEARTBEAT, OTA frame or an older
+   probe's 5-byte RELEASED), latches an error that holds READY low until the contact has been
+   seen open for LINK_STATION_LATE_HOLD_US. */
+#define LINK_STATION_LATE_US        20000u
+#define LINK_STATION_LATE_HOLD_US   120000000u
 
 /* ---- CRC ------------------------------------------------------------------------- */
 /* CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
@@ -221,7 +234,7 @@ typedef struct {
     struct { uint8_t flags, trig_count; uint16_t battery_mv; uint32_t fw_version; uint8_t reset_reason; int8_t rssi; uint8_t proto; } hello;
     struct { uint8_t flags, trig_count; uint16_t battery_mv; int8_t rssi; } heartbeat;
     struct { uint8_t flags, trig_count; uint16_t age_us; uint8_t burst; } triggered;
-    struct { uint8_t flags, trig_count; uint16_t closed_ms; uint8_t repeat; } released;
+    struct { uint8_t flags, trig_count; uint16_t closed_ms; uint8_t repeat; uint16_t age_us; } released;  /* age_us 0xFFFF for a 5-byte body */
     struct { uint8_t flags, slot; uint32_t offset; uint32_t fw_version; } ota_req;
     struct { uint8_t flags, status; uint32_t fw_version; } ota_result;
     struct { uint8_t wflags; } wake;
@@ -263,7 +276,8 @@ static inline bool link_decode(const uint8_t *f, size_t n, link_msg_t *out) {
       out->u.triggered.age_us = link_get16(b + 2); out->u.triggered.burst = b[4]; break;
     case LINK_T_RELEASED:
       out->u.released.flags = b[0]; out->u.released.trig_count = b[1];
-      out->u.released.closed_ms = link_get16(b + 2); out->u.released.repeat = b[4]; break;
+      out->u.released.closed_ms = link_get16(b + 2); out->u.released.repeat = b[4];
+      out->u.released.age_us = body >= LINK_BODY_RELEASED_AGE ? link_get16(b + 5) : (uint16_t)0xFFFFu; break;
     case LINK_T_OTA_REQ:
       out->u.ota_req.flags = b[0]; out->u.ota_req.slot = b[1];
       out->u.ota_req.offset = link_get24(b + 2); out->u.ota_req.fw_version = link_get32(b + 5); break;
@@ -305,11 +319,13 @@ static inline size_t link_encode_triggered(uint8_t *f, uint32_t id, uint8_t seq,
   b[0] = flags; b[1] = trig_count; link_put16(b + 2, age_us); b[4] = burst;
   return link_finish(f, LINK_BODY_TRIGGERED);
 }
+/* age_us: from the closure's first edge to the start of this frame, as in TRIGGERED (0xFFFF:
+   65.535 ms or more, or unknown). A station that missed every TRIGGERED times the closure by it. */
 static inline size_t link_encode_released(uint8_t *f, uint32_t id, uint8_t seq, uint8_t flags, uint8_t trig_count,
-                                          uint16_t closed_ms, uint8_t repeat) {
+                                          uint16_t closed_ms, uint8_t repeat, uint16_t age_us) {
   uint8_t *b = link_begin(f, LINK_T_RELEASED, id, seq);
-  b[0] = flags; b[1] = trig_count; link_put16(b + 2, closed_ms); b[4] = repeat;
-  return link_finish(f, LINK_BODY_RELEASED);
+  b[0] = flags; b[1] = trig_count; link_put16(b + 2, closed_ms); b[4] = repeat; link_put16(b + 5, age_us);
+  return link_finish(f, LINK_BODY_RELEASED_AGE);
 }
 static inline size_t link_encode_ota_req(uint8_t *f, uint32_t id, uint8_t seq, uint8_t flags, uint8_t slot,
                                          uint32_t offset, uint32_t fw_version) {

@@ -23,7 +23,7 @@ A reset does not open the loop by itself. Only power-on leaves the GPIOs high im
 
 While service Wi-Fi is active, the output GPIOs stay low. After a probe is detected, Wi-Fi shuts down before the outputs can become active. During a firmware upload, both outputs remain low until restart. See [Wi-Fi updates](wifi-update.md).
 
-The station for the CC1310 probe (`firmware/station`) keeps the same output mapping, with READY high while the paired probe is linked ([probe link](probe-link.md#link-and-outputs)). Its outputs do not depend on Wi-Fi: they work the same in its service mode. They are low during a station firmware upload and after settings are saved (both until restart), while a probe bundle is written to flash, and during a probe update. See [service mode](wifi-update.md#cc1310-station-service-mode).
+The station for the CC1310 probe (`firmware/station`) keeps the same output mapping, with READY high while the paired probe is linked ([probe link](probe-link.md#link-and-outputs)). Its outputs do not depend on Wi-Fi: they work the same in its service mode. They are low during a station firmware upload and after settings are saved (both until restart), while a probe bundle is written to flash, during a probe update, and after a **late trip**: a touch reported more than 20 ms after the contact closed, or whose closure time is unknown (its 5 TRIGGERED frames lost so that only the next heartbeat, 100 ms later, reports it; a probe reset during the touch; a contact that closed while the probe was asleep), drops READY together with the trip and keeps it low until the probe has been released for 2 minutes. The position latched for such a touch may be wrong, so the machine must treat that READY loss as a failed measurement. See [service mode](wifi-update.md#cc1310-station-service-mode) and [late-trip error](probe-link.md#timing-budget).
 
 ## 24 V output stage
 
@@ -50,7 +50,7 @@ Connecting the dry contact to +24 V or 0 V depends on the machine's input circui
 
 Connect contact detection to the fast measurement input specified by the machine builder. READY is a separate input for PLC/probing-cycle logic. Substituting an ordinary PLC input for the intended measurement input can reduce measurement repeatability.
 
-Before a probing move, activate the probe and wait until READY=1 and the stylus is free. Loss of READY during measurement should cause a stop/error according to the machine program. This interlock must be implemented in the specific PLC or probing cycle; the receiver firmware does not modify the 828D PLC.
+Before a probing move, activate the probe and wait until READY=1 and the stylus is free. Loss of READY during measurement should cause a stop/error according to the machine program. With the CC1310 station READY drops at the same moment as the trip when the trip came late (see above), so the probing cycle must read READY right after the measurement, not only before it. This interlock must be implemented in the specific PLC or probing cycle; the receiver firmware does not modify the 828D PLC.
 
 A triggered probe input usually interrupts a measurement move. **Ordinary G0/G1 moves may ignore it.** Preventing movement during probing without readiness requires a separate READY interlock. The interlock should apply to probing moves, allowing normal machining with the probe switched off.
 

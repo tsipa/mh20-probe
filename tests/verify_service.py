@@ -97,16 +97,16 @@ class Station:
         return replies
 
     def press(s, t0, until, loop=True, busy=False):
-        """The probe's closure at t0 as it sends it: TRIGGERED every 20 ms for 10 s (the burst
-        is denser, which changes nothing here), then CONTACT heartbeats every 100 ms (reply
-        window on every 5th) until `until` (exclusive). Returns the replies."""
+        """The probe's closure at t0 as it sends it: 5 TRIGGERED back to back (3.8 ms apart),
+        then CONTACT heartbeats every 100 ms from t0 + 100 ms (reply window on every 5th) until
+        `until` (exclusive). Returns the replies."""
         s.trig = (s.trig + 1) % 256
-        t = t0
-        while t < min(until, t0 + 10 * S):
+        for i in range(5):
+            t = t0 + i * 3800
+            if t >= until: break
             s.frame(TRIGGERED, CONTACT, t)
             if loop: s.loop(t, busy)
-            t += 20 * MS
-        return s.run(max(t, t0 + 10 * S), until, True, loop, busy)
+        return s.run(t0 + 100 * MS, until, True, loop, busy)
 
     def release(s, t, loop=True):
         for i in range(3): s.frame(RELEASED, 0, t + i * 3600)

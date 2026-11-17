@@ -417,7 +417,7 @@ int stationState(const StationLink::Link &st, uint32_t now, bool radioAlive) {
   return guardRunning || s == -1 || s == -3 ? s : -4;
 }
 const char *stateLabel(int s) {
-  return s == 2 ? "TOUCH" : s == 1 ? "READY" : s == 3 ? "HOLD" : s == 4 ? "SLEEP" : s == 5 ? "WAKE_PAUSED" :
+  return s == 2 ? "TOUCH" : s == 1 ? "READY" : s == 3 ? "HOLD" : s == 4 ? "SLEEP" : s == 5 ? "WAKE_PAUSED" : s == 7 ? "LATE_TRIP" :
          s == 6 ? "PROBE_UPDATE" : s == -1 ? "NO_RADIO" : s == -3 ? "MAINTENANCE" : s == -4 ? "OUTPUT_GUARD_FAULT" : "NO_LINK";
 }
 
@@ -455,7 +455,8 @@ String statusJson() {
     ",\"bad\":" + String(st.stats.framesBad) + ",\"losses\":" + String(st.stats.losses) +
     ",\"bundle\":" + jsonHex(st.bundleVersion(), st.hasBundle()) + ",\"armed\":" + (st.armed ? "true" : "false") +
     ",\"ota\":\"" + otaStateName(st.otaState) + "\",\"otaOffset\":" + String(st.otaOffset) + ",\"otaSize\":" + String(st.otaSize) +
-    ",\"otaResult\":" + (result ? String("\"") + otaStatusName(st.otaStatus) + "\"" : String("null")) + "}";
+    ",\"otaResult\":" + (result ? String("\"") + otaStatusName(st.otaStatus) + "\"" : String("null")) +
+    ",\"lateError\":" + (st.lateError ? "true" : "false") + ",\"lateLeft\":" + String((st.lateLeftUs(now) + 999999u) / 1000000u) + "}";
 }
 
 void printProbeStatus() {
@@ -490,6 +491,13 @@ void printProbeStatus() {
                 (unsigned long)c.updatesOk, (unsigned long)c.updatesFailed);
   Serial.printf("Fixed latency %s budget=%lu us last=%lu us late=%lu\n", st.cfg.fixedLatency ? "on" : "off",
                 (unsigned long)st.cfg.latencyBudgetUs, (unsigned long)st.lastLatencyUs, (unsigned long)c.lateTrips);
+  // Late-trip error (StationLink::Link::lateError): READY low until the probe has been released for the hold time.
+  Serial.printf("Late trip error=%d limit=%lu us hold=%lu s left=%lu s errors=%lu", st.lateError, (unsigned long)st.lateLimitUs(),
+                (unsigned long)(st.cfg.lateHoldUs / 1000000u), (unsigned long)((st.lateLeftUs(now) + 999999u) / 1000000u),
+                (unsigned long)c.lateErrors);
+  if (!c.lateErrors) Serial.println();
+  else if (st.lateTripUs) Serial.printf(" last=%lu us\n", (unsigned long)st.lateTripUs);
+  else Serial.println(" last=edge unknown");
 }
 
 // UART "probe ..." lines (ServiceWeb hook). Returns false for other lines.
@@ -535,11 +543,12 @@ bool probeCommand(const char *line) {
   return true;
 }
 
-void publishPanel(const StationLink::Link &st, int state) {
+void publishPanel(const StationLink::Link &st, int state, uint32_t now) {
   DisplayPanel::Snapshot s;
   snprintf(s.wifiStatus, sizeof(s.wifiStatus), "%s%s", ServiceWeb::policy.serviceMode() ? "SERVICE " : "",
            ServiceWeb::displayStatus());
   s.holdSeconds = uint16_t(st.serviceHeldUs() / 1000000u);
+  s.lateSeconds = uint16_t((st.lateLeftUs(now) + 999999u) / 1000000u);
   s.state = state; s.paired = st.paired; s.probeId = st.pairedId; s.waking = st.waking();
   s.versionKnown = st.probe.versionKnown; s.fwVersion = st.probe.fwVersion; s.trigCount = st.probe.trigCount;
   s.batteryMv = st.probe.batteryMv; s.rssi = st.probe.rssi; s.probeRssi = st.probe.probeRssi;
@@ -632,12 +641,20 @@ void loop() {
                            : "Service flag cleared in the station's ACKs.");
   }
   if (st.stats.closures != seenClosures) { seenClosures = st.stats.closures; lastTouchMs = millis(); }
+  static uint32_t seenLateErrors = 0;
+  if (st.stats.lateErrors != seenLateErrors) {
+    seenLateErrors = st.stats.lateErrors;
+    if (st.lateTripUs) Serial.printf("LATE TRIP: reported %lu us after the contact edge (limit %lu us).", (unsigned long)st.lateTripUs,
+                                     (unsigned long)st.lateLimitUs());
+    else Serial.print("LATE TRIP: the contact edge time is unknown (closure missed, or found closed by the probe).");
+    Serial.printf(" READY stays low until the probe has been released for %lu s.\n", (unsigned long)(st.cfg.lateHoldUs / 1000000u));
+  }
   if (uint32_t(now - rateAt) >= 1000000) {
     framesPerSecond = uint16_t((uint64_t(rateFrames) * 1000000) / uint32_t(now - rateAt));
     rateFrames = 0; rateAt = now;
   }
   const int state = stationState(st, now, radioAlive);
-  publishPanel(st, state);
+  publishPanel(st, state, now);
   static int reported = -100;
   static uint32_t reportAt = 0;
   if (state != reported || uint32_t(now - reportAt) >= 1000000) {

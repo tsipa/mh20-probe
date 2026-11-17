@@ -446,7 +446,7 @@ class Host:
         return bytes(self.ex['memory'].read(self.store, addr, addr + n))
 
     def evd(self):
-        return dict(zip(('kind', 'edge_seen', 'edge_first_us', 'edge_us', 'closed', 'now_us'), map(self.ev, range(6))))
+        return dict(zip(('kind', 'edge_seen', 'edge_first_us', 'edge_us', 'closed', 'now_us', 'at_arm'), map(self.ev, range(7))))
 
     def wdtd(self):
         keys = ('running', 'resen', 'stall', 'locked', 'reload', 'feeds', 'starts', 'locked_writes', 'resets',
@@ -617,7 +617,7 @@ h.busy(1000)
 h.make_event(EV['contact'])
 e = h.evd()
 assert e['edge_seen'] and e['closed'] and abs(e['edge_first_us'] - t_edge) <= RTC_US + 2, (e, t_edge)
-assert e['edge_us'] == e['edge_first_us'], e
+assert e['edge_us'] == e['edge_first_us'] and not e['at_arm'], e
 t_edge = 5000000
 h.standby(t_edge - h.time_us())
 h.set_contact(0)
@@ -636,6 +636,7 @@ for dt, c in ((0, 1), (100, 0), (200, 1)):
 h.make_event(EV['contact'])
 e = h.evd()
 assert e['edge_seen'] and abs(e['edge_first_us'] - t1) <= RTC_US + 2 and abs(e['edge_us'] - t1 - 200) <= RTC_US + 2, (e, t1)
+assert not e['at_arm'], e
 h.make_event(EV['wake'])
 assert not h.evd()['edge_seen']
 # No capture for an edge (flag clear): the callback time is used, not a stale capture. A capture
@@ -662,7 +663,7 @@ h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
 h.set_contact(1)  # closed before power-on
 h.app_init()
 e = h.evd()
-assert e['kind'] == EV['boot'] and e['edge_seen'] and e['closed'] and e['edge_first_us'] == e['edge_us'], e
+assert e['kind'] == EV['boot'] and e['edge_seen'] and e['closed'] and e['edge_first_us'] == e['edge_us'] and e['at_arm'], e
 assert 0 <= e['now_us'] - e['edge_us'] < 1000, e
 h.contact_arm(0)
 h.make_event(EV['wake'])
@@ -672,6 +673,26 @@ t_arm = h.time_us()
 h.make_event(EV['wake'])
 e = h.evd()
 assert e['edge_seen'] and e['closed'] and e['edge_first_us'] == e['edge_us'] and 0 <= t_arm - e['edge_us'] < 50, (e, t_arm)
+assert e['at_arm'], e  # no real closure time: TRIGGERED will carry age_us 0xFFFF
+# A real edge after an arm edge in the same event keeps the arm time as the first edge (still
+# no closure time); the next event's edges are real again.
+h.set_contact(0)
+h.busy(200)
+h.set_contact(1)
+h.busy(200)
+h.make_event(EV['contact'])
+e = h.evd()
+assert e['edge_seen'] and not e['at_arm'], e  # the arm edge was consumed by the previous event
+h.contact_arm(0)
+h.contact_arm(1)  # closed: arm edge
+h.busy(500)
+h.set_contact(0)
+h.busy(200)  # opens: a real edge in the same batch
+h.make_event(EV['contact'])
+e = h.evd()
+assert e['edge_seen'] and e['at_arm'] and e['edge_first_us'] != e['edge_us'] and not e['closed'], e
+h.make_event(EV['wake'])
+assert not h.evd()['at_arm']
 h.contact_arm(0)
 h.set_contact(0)
 h.contact_arm(1)  # open: no edge
@@ -684,7 +705,7 @@ h.set_contact(1)
 posts = h.stat(3)
 h.execute(1, 1, 1, 3000, 0)
 e = h.evd()
-assert e['kind'] == EV['contact'] and e['edge_seen'] and e['closed'] and h.stat(3) == posts, (e, h.stat(3), posts)
+assert e['kind'] == EV['contact'] and e['edge_seen'] and e['closed'] and e['at_arm'] and h.stat(3) == posts, (e, h.stat(3), posts)
 # End to end: the probe sleeps in sniff (input disarmed), the contact closes, a WAKE arrives:
 # the first frame is TRIGGERED, not a HELLO that reports the contact open.
 h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
@@ -697,8 +718,35 @@ h.queue_wake(0)
 h.app_run(80000, 100000)
 after = h.txs(n0)
 assert h.stat(22) == 0 and after and after[0] == 0x03 and 0x01 in after and after.index(0x01) > 0, after
-print('PASS: arming: a closed contact is an edge at the arm time (boot, sniff -> active), an abortable action '
-      'ends with CONTACT before transmitting, and after a WAKE the probe sends TRIGGERED before HELLO.')
+ages = [h.tx_age(i) & 0xFFFF for i in range(n0, h.stat(2)) if h.tx_type(i) == 0x03]
+assert len(ages) == 5 and set(ages) == {0xFFFF}, ages  # closed while asleep: no closure time
+# A real closure whose edge interrupt comes just after the platform took an event (the level
+# already reads closed, the edge only arrives with the next event) is timed, never 'unknown':
+# scan the closure time across the wake-up of a HELLO slot, with a 3 and a 30 us interrupt latency.
+def first_ages(t_close, latency):
+    g = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+    g.set_edge_latency(latency)
+    g.app_init()
+    g.app_run(200, 1000000)
+    g.contact_at(t_close, 1)
+    g.app_run(400, 1000000)
+    return [g.tx_age(i) & 0xFFFF for i in range(g.stat(2)) if g.tx_type(i) == 0x03]
+g = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+g.app_init()
+g.app_run(400, 1000000)
+hello = [g.tx_time(i) for i in range(g.stat(2)) if g.tx_type(i) == 0x01 and g.tx_time(i) > 250000][0]
+race = []
+for latency in (3, 30):
+    for t in range(hello - 1200, hello - 1000, 2):
+        a = first_ages(t, latency)
+        assert a, (latency, t)
+        if 0xFFFF in a:
+            race.append((latency, t - hello, a))
+assert not race, race[:5]
+print('PASS: arming: a closed contact is an edge at the arm time, flagged edge_at_arm (no closure time; real edges, also '
+      'in the same event, are not) (boot, sniff -> active), an abortable action ends with CONTACT before transmitting, '
+      'and after a WAKE the probe sends TRIGGERED (age_us 0xFFFF) before HELLO; a closure whose edge interrupt comes '
+      'just after an event is timed (200 closure times across a wake-up, 3 and 30 us interrupt latency).')
 
 # -- Battery voltage under TX load (LOWBAT) --
 h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
@@ -767,7 +815,7 @@ for ppm in (0, 500, -500, 2000, -2000):
     res = [a - age - e * age for age, a in trig]  # what is left after the LF error e * age
     # The first two frames carry the TX lead estimates (cold, then the first hot TX); after that
     # the residual is RTC quantisation (edge capture and now).
-    assert len(trig) >= 18 and all(abs(r) <= 170 for r in res[:2]) and all(abs(r) <= 2 * RTC_TICK for r in res[2:]), \
+    assert len(trig) == 5 and all(abs(r) <= 170 for r in res[:2]) and all(abs(r) <= 2 * RTC_TICK for r in res[2:]), \
         (ppm, [round(r) for r in res])
 print('PASS: RC LF clock: with SCLK_LF off by 0 / +-500 / +-2000 ppm, HELLO and sniff periods scale by 1/(1+e), reply '
       'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks from the third '

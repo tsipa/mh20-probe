@@ -251,7 +251,7 @@ int advance(uint64_t until) {
   ev.kind = kind; ev.now_us = clock32(te); ev.tx_start_us = clock32(last_tx_start);
   if (armed) {
     ev.contact_closed = level_at(te);
-    if (arm_t != NEVER) { ev.edge_seen = true; ev.edge_first_us = ev.edge_us = clock32(arm_t); }
+    if (arm_t != NEVER) { ev.edge_seen = ev.edge_at_arm = true; ev.edge_first_us = ev.edge_us = clock32(arm_t); }
     for (int i = edge_cur; i < nedges && edges[i] <= te; ++i) {
       if (!ev.edge_seen) ev.edge_first_us = clock32(edges[i]);
       ev.edge_seen = true; ev.edge_us = clock32(edges[i]);
@@ -333,7 +333,7 @@ void init(unsigned slot, unsigned reset_reason) {
   memset(&ev, 0, sizeof ev);
   ev.kind = PROBE_EV_BOOT; ev.now_us = clock32(now_t); ev.contact_closed = level_at(now_t);
   // Armed before the first sample: a closed contact is an edge at the arm time.
-  ev.edge_seen = ev.contact_closed; ev.edge_first_us = ev.edge_us = ev.now_us;
+  ev.edge_seen = ev.edge_at_arm = ev.contact_closed; ev.edge_first_us = ev.edge_us = ev.now_us;
   arm_t = NEVER;
   step(&ev);
 }

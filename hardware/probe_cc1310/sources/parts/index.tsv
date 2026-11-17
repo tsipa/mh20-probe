@@ -32,3 +32,5 @@ C411300	E70-433T30S	EBYTE(亿佰特)	WIRELM-SMD_E70-433T30S	WIRELM-SMD_E70-433T3
 C5333979	E70-433MT14S	EBYTE(亿佰特)	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	step pdf	datasheet.pdf (Ebyte user manual) and ebyte-E70-433MT14S.PcbLib (Ebyte Altium library) added by hand; the LCSC link gave no datasheet, see https://www.lcsc.com/product-detail/C5333979.html
 C5333980	E70-900MT14S	EBYTE(亿佰特)	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	WIRELM-SMD_20P-L10.0-W10.0-P1.27-TL	step	no datasheet (1 links tried), see https://www.lcsc.com/product-detail/C5333980.html
 C2980724	E70-900T14S	EBYTE(亿佰特)	WIRELM-SMD_E70-900T14S	WIRELM-SMD_E70-900T14S	step pdf	
+C2979175	MY-2477-02	MYOUNG	BAT-SMD_MY-2477-02	BAT-SMD_MY-2477-02	step pdf	fetched 2026-11-13
+C116899	DF13C-2P-1.25V(21)	HRS	CONN-SMD_DF13C-P1.25-LS-2P	CONN-SMD_DF13C-P1.25-LS-2P	step pdf	fetched 2026-11-13
