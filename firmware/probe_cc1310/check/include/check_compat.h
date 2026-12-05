@@ -9,7 +9,4 @@
    PRCMMcuPowerOff() is in prcm.h and AON_EVENT_O_AUXWUSEL in hw_aon_event.h. */
 #define AON_EVENT_O_AUXWUSEL 0x00000004
 #define PRCMMcuPowerOff() ((void)0)
-/* CC13x0 pwr_ctrl.h: opens the I/O pad sleep latch (AON_SYSCTL SLEEPCTL) and the AON_IOC latch
-   (bootloader/boot.c ios_init). The CC13x2 driverlib has the two halves under these names. */
-#define PowerCtrlIOFreezeDisable() (PowerCtrlPadSleepDisable(), AONIOCFreezeDisable())
 #endif

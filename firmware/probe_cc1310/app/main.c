@@ -266,6 +266,8 @@ static RF_Object rf_obj;
 static RF_Handle rf;
 static bool rf_need_fs = true;   /* radio powered down (or failed) since the last CMD_FS */
 static volatile bool rf_done, rf_tx_done;
+#define RF_STATUS_PROP_DONE_OK 0x3400u  /* rf_prop_mailbox.h PROP_DONE_OK */
+static volatile bool rf_tx_busy;  /* a CMD_PROP_TX is posted and its end has not been seen */
 static volatile uint32_t rf_tx_end_us;
 /* Lowest BATMON reading (raw, 3.8 V fixed point) taken at the end of a TX since the last
    plat_battery_mv() call; VDDS_NONE = no TX since then. */
@@ -284,7 +286,11 @@ static int8_t rx_rssi;
 
 static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
   (void)h; (void)ch;
-  if (e & RF_EventTxDone) {
+  /* CMD_PROP_TX raises no TX_DONE interrupt (seen on a CC1310): its end is a command-done
+     event with its own status set. The CMD_FS in front of it also raises command-done. */
+  if (rf_tx_busy && (e & (RF_EventCmdDone | RF_EventLastCmdDone)) &&
+      *(volatile uint16_t *)&RF_cmdPropTx.status == RF_STATUS_PROP_DONE_OK) {
+    rf_tx_busy = false;
     rf_tx_end_us = now_us();
     rf_tx_done = true;
     /* VDDS under load: BATMON measures continuously, so the value read right at the end of
@@ -332,6 +338,7 @@ static bool rx_entry_take(void) {
    its end; on false the radio queue was flushed. *aborted = stopped by a contact edge. */
 static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborted) {
   *aborted = false;
+  rf_tx_busy = op == (RF_Op *)&RF_cmdPropTx;
   bool with_fs = rf_need_fs;
   if (with_fs) {
     RF_cmdFs.status = IDLE;
@@ -341,7 +348,7 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
   }
   rf_done = rf_tx_done = false;
   const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
-                                     RF_EventLastCmdDone | RF_EventTxDone | RF_EventRxEntryDone |
+                                     RF_EventLastCmdDone | RF_EventCmdDone | RF_EventRxEntryDone |
                                      RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
   if (ch < 0) { rf_need_fs = true; LOG_MSG("rf post", (uint32_t)ch); return false; }
   rf_need_fs = false;

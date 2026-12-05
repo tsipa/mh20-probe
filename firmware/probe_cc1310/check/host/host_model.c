@@ -339,7 +339,7 @@ void AONWUCAuxWakeupEvent(uint32_t mode) {
 uint32_t AONWUCPowerStatusGet(void) { return aux_on ? AONWUC_AUX_POWER_ON : 0u; }
 void AONWUCShutDownEnable(void) { shutdown_latched = true; pad_sleep = io_frozen = true; op(OP_SHUTDOWN_EN); }
 void AONIOCFreezeDisable(void) { io_frozen = false; op(OP_IOC_UNLATCH); }  /* IOCLATCH only */
-void PowerCtrlIOFreezeDisable(void) { pad_sleep = io_frozen = false; op(OP_IO_UNFREEZE); }
+void PowerCtrlPadSleepDisable(void) { pad_sleep = false; op(OP_IO_UNFREEZE); }  /* SLEEPCTL only */
 void AUXWUCPowerCtrl(uint32_t mode) { if (mode == AUX_WUC_POWER_OFF) { aux_on = false; op(OP_AUX_POWER_OFF); } }
 
 static uint32_t handoff_sp, handoff_pc, handoff_vtor;
@@ -448,7 +448,7 @@ static void rf_fire(void) {
     rf.tx_pending = false;
     RF_cmdPropTx.status = 0x3400u;  /* PROP_DONE_OK */
     in_tx_end = true;
-    rf.cb(rf.h, 0, RF_EventTxDone);
+    rf.cb(rf.h, 0, RF_EventCmdDone);  /* CMD_PROP_TX raises no TX_DONE */
     in_tx_end = false;
     return;
   }

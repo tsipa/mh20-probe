@@ -46,12 +46,12 @@ typedef char smartrf_freq_check[(SMARTRF_FREQ_MHZ == 0x01B1u && SMARTRF_FREQ_FRA
 typedef char smartrf_frontend_check[(BOARD_RF_FRONTEND_MODE <= 2 && BOARD_RF_BIAS_MODE <= 1) ? 1 : -1];
 
 /* TX power register value (CC13x0 format: [5:0] IB, [7:6] GC, [8] boost, [15:9] tempCoeff).
-   VERIFY: these are the CC1310 868 MHz PA table values. The 433 MHz table is different;
-   take the +10 dBm entry from SmartRF Studio for the 433 MHz band. */
+   0 and 10 dBm are TI's 433 MHz PA table entries (CC13x0 SDK 4.20.02.07, CC1350_LAUNCHXL_433
+   examples). VERIFY: the 14 dBm value is still from the 868 MHz table. */
 #if BOARD_TX_POWER_DBM == 10
-#define SMARTRF_TX_POWER 0x38D3u
+#define SMARTRF_TX_POWER 0x46CBu  /* PA entry (11, 3, 0, 35) */
 #elif BOARD_TX_POWER_DBM == 0
-#define SMARTRF_TX_POWER 0x0041u
+#define SMARTRF_TX_POWER 0x0EC1u  /* PA entry (1, 3, 0, 7) */
 #elif BOARD_TX_POWER_DBM == 14
 /* +14 dBm also needs CCFG_FORCE_VDDR_HH = 1 in the CCFG and the PA trim override below. */
 #define SMARTRF_TX_POWER 0xA73Fu
@@ -72,9 +72,7 @@ static uint32_t pOverrides[] = {
   // override_use_patch_prop_genfsk.xml
   // PHY: Use MCE ROM bank 4, RFE RAM patch
   MCE_RFE_OVERRIDE(0, 4, 0, 1, 0, 0),
-  // VERIFY (433 MHz band): SmartRF Studio uses the synth override file for the 430-510 MHz
-  // band with divider 10 here (override_synth_prop_430_510_div10.xml). The entries below
-  // are the 863-930 MHz div5 set from the 868 MHz export.
+  // override_synth_prop_430_510_div10.xml (as in the CC13x0 SDK's CC1350_LAUNCHXL_433 examples)
   // Synth: Set recommended RTRIM to 7
   HW_REG_OVERRIDE(0x4038, 0x0037),
   // Synth: Set Fref to 4 MHz
@@ -101,6 +99,11 @@ static uint32_t pOverrides[] = {
   (uint32_t)0x00108463,
   // Synth: Increase synth programming timeout (0x04B0 RAT ticks = 300 us)
   (uint32_t)0x04B00243,
+  // override_synth_disable_bias_div10.xml
+  // Synth: Set divider bias to disabled
+  HW32_ARRAY_OVERRIDE(0x405C, 1),
+  // Synth: Set divider bias to disabled (specific for loDivider=10)
+  (uint32_t)0x18000280,
   // override_phy_rx_aaf_bw_0xd.xml
   // Rx: Set anti-aliasing filter bandwidth to 0xD (in ADI0, set IFAMPCTL3[7:4]=0xD)
   ADI_HALFREG_OVERRIDE(0, 61, 0xF, 0xD),
@@ -112,15 +115,14 @@ static uint32_t pOverrides[] = {
   // Rx: Freeze RSSI on sync found event
   HW_REG_OVERRIDE(0x6084, 0x35F1),
   // override_phy_gfsk_pa_ramp_agc_reflevel_0x1a.xml
-  // VERIFY (433 MHz band): PA ramp and AGC reference level.
   // Tx: Enable PA ramping (0x41). Rx: Set AGC reference level to 0x1A.
   HW_REG_OVERRIDE(0x6088, 0x411A),
   // Tx: Configure PA ramping setting
   HW_REG_OVERRIDE(0x608C, 0x8213),
-  // override_phy_rx_rssi_offset_5db.xml
-  // VERIFY (front end): RSSI offset, trimmed for the LaunchPad front end.
-  // Rx: Set RSSI offset to adjust reported RSSI by +5 dB
-  (uint32_t)0x00FB88A3,
+  // override_phy_rx_rssi_offset_neg2db.xml
+  // VERIFY (front end): RSSI offset, trimmed for the 433 MHz LaunchPad front end.
+  // Rx: Set RSSI offset to adjust reported RSSI by -2 dB
+  (uint32_t)0x000288A3,
 #if BOARD_TX_POWER_DBM == 14
   // Tx: Set PA trim to max (in ADI0, set PACTL0=0xF8), only for +14 dBm
   ADI_REG_OVERRIDE(0, 12, 0xF8),

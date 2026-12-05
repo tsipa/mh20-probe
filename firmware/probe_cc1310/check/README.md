@@ -185,8 +185,8 @@ Further model features:
 - **Pad latches.** Two latches hold the pads: I/O pad sleep (AON_SYSCTL SLEEPCTL), which
   shutdown sets and the boot ROM keeps after a wake-up from shutdown by an IO edge or a
   debugger, and the AON_IOC IO latch. `AONWUCShutDownEnable` closes both;
-  `PowerCtrlIOFreezeDisable` and `PIN_init` open both, `AONIOCFreezeDisable` only the AON_IOC
-  latch. A test can start with either closed, as after such a wake-up; LED writes while one
+  `PIN_init` opens both, `PowerCtrlPadSleepDisable` only the pad sleep latch and
+  `AONIOCFreezeDisable` only the AON_IOC latch. A test can start with either closed, as after such a wake-up; LED writes while one
   is closed are counted.
 - **LF clock error.** `set_lf_ppm` makes the RTC, its capture and ClockP run fast or slow
   by that many ppm. The radio timer (RX windows) and air times stay exact.

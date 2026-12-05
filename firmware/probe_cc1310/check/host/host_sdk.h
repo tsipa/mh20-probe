@@ -113,7 +113,7 @@ void VIMSLineBufEnable(uint32_t base);
 void GPIO_writeDio(uint32_t dio, uint32_t value);
 void IOCPortConfigureSet(uint32_t dio, uint32_t port, uint32_t config);
 void AONIOCFreezeDisable(void);
-void PowerCtrlIOFreezeDisable(void);
+void PowerCtrlPadSleepDisable(void);
 void IOCPinTypeGpioOutput(uint32_t dio);
 void IOCPinTypeUart(uint32_t base, uint32_t rx, uint32_t tx, uint32_t cts, uint32_t rts);
 void PRCMPowerDomainOn(uint32_t domains);
@@ -184,7 +184,7 @@ typedef struct { uint32_t nInactivityTimeout; } RF_Params;
 typedef struct { uint8_t rfMode; void (*cpePatchFxn)(void); void (*mcePatchFxn)(void); void (*rfePatchFxn)(void); } RF_Mode;
 typedef union { rfc_CMD_PROP_RADIO_DIV_SETUP_t prop_div; } RF_RadioSetup;
 #define RF_EventLastCmdDone      ((RF_EventMask)1 << 1)
-#define RF_EventTxDone           ((RF_EventMask)1 << 3)
+#define RF_EventCmdDone          ((RF_EventMask)1 << 0)
 #define RF_EventRxEntryDone      ((RF_EventMask)1 << 6)
 #define RF_EventCmdCancelled     ((RF_EventMask)1 << 62)
 #define RF_EventCmdAborted       ((RF_EventMask)1 << 61)

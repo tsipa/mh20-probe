@@ -88,9 +88,8 @@ static bool program_word(uint32_t addr, uint32_t value) {
    path is visible however the chip woke. Today no wake-up source is configured, so every
    exit from shutdown is a cold reset; this keeps a later contact wake-up from shutdown safe.
    VERIFY (CC13x0 SDK): IOCPortConfigureSet() and the IOC_* flags as in the CC13x2 driverlib
-   that `make check` uses; PowerCtrlIOFreezeDisable() in pwr_ctrl.h (CC13x0: writes SLEEPCTL
-   and IOCLATCH; the CC13x2 driverlib splits it into PowerCtrlPadSleepDisable() and
-   AONIOCFreezeDisable(), see check/include/check_compat.h). */
+   that `make check` uses. PowerCtrlPadSleepDisable() (pwr_ctrl.h) opens SLEEPCTL and
+   AONIOCFreezeDisable() (aon_ioc.h) opens IOCLATCH, as in the CC13x0 SDK 4.20.02.07. */
 static void ios_init(void) {
   for (uint32_t dio = 0; dio < BOARD_DIO_COUNT; ++dio)
     if (BOARD_UNUSED_DIOS & BOARD_DIO_BIT(dio))
@@ -98,7 +97,8 @@ static void ios_init(void) {
                           IOC_IOMODE_NORMAL | IOC_NO_WAKE_UP | IOC_NO_EDGE | IOC_INT_DISABLE | IOC_IOPULL_DOWN |
                           IOC_INPUT_DISABLE | IOC_HYST_DISABLE | IOC_SLEW_DISABLE | IOC_CURRENT_2MA |
                           IOC_STRENGTH_AUTO);
-  PowerCtrlIOFreezeDisable();
+  PowerCtrlPadSleepDisable();
+  AONIOCFreezeDisable();
 }
 
 /* ---- No bootable image: SOS, then shutdown ---------------------------------------------- */

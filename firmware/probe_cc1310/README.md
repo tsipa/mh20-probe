@@ -131,7 +131,7 @@ anything inside the module that drives the line high.
 - The bootloader parks them first thing in `main()` (`ios_init()` in
   [bootloader/boot.c](bootloader/boot.c)); only the reset handler's `SetupTrimDevice` and
   `.data`/`.bss` setup run before it. It then releases the pad latches
-  (`PowerCtrlIOFreezeDisable()`: I/O pad sleep and the AON IO latch). Shutdown holds the pads
+  (`PowerCtrlPadSleepDisable()` and `AONIOCFreezeDisable()`: I/O pad sleep and the AON IO latch). Shutdown holds the pads
   by pad sleep, and the boot ROM releases it after a power-on or pin reset but not after a
   wake-up from shutdown by an IO edge or a debugger. No wake-up source is configured today, so
   every exit from shutdown is a cold reset; the release keeps the SOS of the no-image path

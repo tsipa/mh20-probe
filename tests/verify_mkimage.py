@@ -540,7 +540,7 @@ assert h.halts('boot_main') == HALT['deep_sleep']
 OPS = ['AON_SYNC', 'AUX_WAKE', 'AUX_ALLOW_SLEEP', 'AUX_POWER_OFF', 'SHUTDOWN_EN', 'MCU_POWER_OFF', 'DOMAINS_OFF',
        'DEEP_SLEEP', 'IO_UNFREEZE', 'IOC_UNLATCH']
 ops = [OPS[h.op_at(i) - 1] for i in range(h.stat(6))]
-assert ops == ['IO_UNFREEZE', 'AUX_WAKE', 'AUX_POWER_OFF', 'AUX_ALLOW_SLEEP', 'AON_SYNC', 'SHUTDOWN_EN', 'AON_SYNC', 'MCU_POWER_OFF',
+assert ops == ['IO_UNFREEZE', 'IOC_UNLATCH', 'AUX_WAKE', 'AUX_POWER_OFF', 'AUX_ALLOW_SLEEP', 'AON_SYNC', 'SHUTDOWN_EN', 'AON_SYNC', 'MCU_POWER_OFF',
                'DOMAINS_OFF', 'DEEP_SLEEP'], ops
 assert h.stat(7) == 0x1F and h.stat(8) == 1 and h.stat(21) == 0  # RFCORE|SERIAL|PERIPH|VIMS|CPU off, IOs latched, AUX off
 assert h.stat(30) == 1  # shutdown holds the pads by I/O pad sleep
