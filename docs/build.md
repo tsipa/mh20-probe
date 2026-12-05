@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Sketch 
 
 Output goes to `build/esp32-station/`. Without `-Sketch`, the script still builds `probe_rx` into `build/esp32/`. The station stores probe update bundles (`probe_bundle.bin`) raw in the `spiffs` partition, so it uses no file system. Upload a bundle on the service page, which runs after power-up until the probe is heard and in service mode (hold the probe contact closed for 1 minute; see [service mode](wifi-update.md#cc1310-station-service-mode)). Over UART, `probe help` lists the probe commands; [probe-link.md](probe-link.md#link-and-outputs) describes them.
 
-The station logic (`StationLink.h`, `ProbeBundleStore.h`), the CC1101 register table and SPI helpers and the station's radio task (`Cc1101Packet.h`) have host tests: `tests/station_link_wasm.cpp` and `tests/cc1101_regs_wasm.cpp`. The sketch itself has not yet been compiled with arduino-cli or run on hardware.
+The station logic (`StationLink.h`, `ProbeBundleStore.h`), the CC1101 register table and SPI helpers and the station's radio task (`Cc1101Packet.h`) have host tests: `tests/station_link_wasm.cpp` and `tests/cc1101_regs_wasm.cpp`. The sketch builds with arduino-cli (ESP32 core 3.3.12) and runs on the ESP32 + CC1101 prototype; see [testing status](validation.md#cc1310-probe-bench-run).
 
 The CC1310 probe firmware is built with GNU make and the TI CC13x0 SDK; see [firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md).
 

@@ -6,18 +6,27 @@
 | P4 firmware changes (first CONTACT frame, output guard, task watchdog) | Host tests only | `scripts/test.py` | Pass; not yet compiled with arduino-cli or run on hardware |
 | P4 carrier PCB | Design checks only | KiCad DRC (with schematic parity) and ERC | Clean; not fabricated or assembled |
 | 24 V supply, PhotoMOS outputs, SINUMERIK 828D inputs | No | | Not verified on the machine |
-| CC1310 probe firmware for the E70-433MT14S boards P2 and P3 ([probe-link.md](probe-link.md)) | Host tests, SDK-less build check (also the debug-UART, crystal + DC/DC and front-end variants) | `scripts/test.py`, `make check` in `firmware/probe_cc1310` | Pass; not built against the CC13x0 SDK, not run on a CC1310 or an E70 module |
-| Station firmware for the CC1310 probe (`firmware/station`) | Host tests of the headers only (`StationLink.h`, `ServicePolicy.h`, `Cc1101Packet.h`, `LinkProtocol.h`, `ProbeImageFormat.h`, `ProbeBundleStore.h`, and the portable part of `MachineOutputs.h`: `levels()` is exercised, `Guard` only compiles there and is identical to the receiver's tested `Guard`); `WifiConfig.h` and `DisplayRaster.h` are identical to the tested receiver copies. `station.ino`, `ServiceWeb.h`, `DisplayPanel.h` and the ARDUINO-only part of `MachineOutputs.h` (`forceLow()`, `write()`) have never been compiled | `scripts/test.py` | Pass; not compiled with arduino-cli or run on hardware |
-| ESP32 + CC1101 + display board that the station runs on | Yes, with the receiver firmware (`probe_rx`) | Breadboard prototype, see [Bench prototype](#bench-prototype) | Assembled and works; not yet run with the station firmware |
+| CC1310 probe firmware for the E70-433MT14S boards P2 and P3 ([probe-link.md](probe-link.md)) | Host tests, SDK-less build check, CC13x0 SDK 4.20.02.07 build, bench run on one E70 module | `scripts/test.py`, `make check`, [bench run](#cc1310-probe-bench-run) | Pass; boots, links and reports contacts |
+| Station firmware for the CC1310 probe (`firmware/station`) | Host tests of the headers, arduino-cli build, bench run | `scripts/test.py`, [bench run](#cc1310-probe-bench-run) | Pass; pairs, READY, contacts counted. Outputs not measured |
+| ESP32 + CC1101 + display board that the station runs on | Yes, with the receiver and the station firmware | Prototype, see [Bench prototype](#bench-prototype) and [bench run](#cc1310-probe-bench-run) | Works |
 | P3 probe radio board (`hardware/probe_cc1310`, round, 49 mm) | Design checks only | KiCad ERC, DRC (with schematic parity) and the extra checks in `tools/probe.py check` | Clean; not fabricated or assembled ([VERIFY list](../hardware/probe_cc1310/README.md#verify-not-proven-yet)) |
 | Station service mode (Wi-Fi on demand, probe fast blink) | Host tests and co-simulation | `tests/verify_service.py`, `tests/verify_station_link.py`, `tests/verify_probe_core.py`, `tests/verify_link_sim.py` | Pass; page not run in a browser, Wi-Fi not run on the ESP32 |
-| Probe link end to end (probe + station) | Co-simulation only | `tests/link_sim_wasm.cpp` | Pass; no radio in the loop |
+| Probe link end to end (probe + station) | Co-simulation and a short bench run | `tests/link_sim_wasm.cpp`, [bench run](#cc1310-probe-bench-run) | Pass at short range |
 
 ## Bench prototype
 
 A 45-second UART log from the breadboard prototype contains **864 accepted messages, 23 contacts, 1 link loss and 0 edge queue overflows**. CC1101 returned VERSION 0x14. All three display states (red, green, blue) were seen. The single link loss was not investigated; longer runs are needed to judge reliability.
 
 Files: [receiver-check.json](../evidence/working/receiver-check.json), [UART log](../evidence/working/uart.log), [upload status](../evidence/working/arduino-upload-status.json).
+
+## CC1310 probe bench run
+
+2026-12-04: one E70-433MT14S, powered with 3.3 V from a CC1310 LaunchPad, and the ESP32 + CC1101 prototype with the station firmware, on the same bench. The probe image was built with `-DBOARD_DCDC=1 -DBOOT_WRITE_PROTECT=0`.
+
+- The flash read back identical to `probe_factory.hex`. The probe boots without a reset loop, sends 10 frames per second for 3 s and then sleeps (next sniff 60 s later).
+- The station paired with it at the first HELLO. In the last reading, 1019 frames had been received, 0 bad, 0 lost, at -41 to -60 dBm.
+- Contacts arrive: the station counted 2 closures, the probe 3. The difference was not investigated (possibly a bounce). Latency of the last one, as estimated by the station: 5.5 ms.
+- Factory settings read from the module before the erase: debug port open, chip erase allowed, SCLK_LF from RCOSC_LF, DC/DC on, front end 0 (differential) with external bias, crystal cap-array delta 0.
 
 ## Host tests
 
@@ -51,11 +60,11 @@ The [test recordings](../fixtures/README.md) are real SDR captures. Recorded sig
 - Station service mode on hardware: Wi-Fi coexistence with the radio task on the ESP32 (Wi-Fi start and PHY calibration may access NVS while the radio task runs; which core handles the Wi-Fi interrupts when `esp_wifi_init` runs from `loop()` on core 1; how long `WiFi.mode(WIFI_OFF)` blocks `loop()`; `WebServer::begin()` after `stop()`, all VERIFY against the ESP32 core), the page's JavaScript in a browser, the 60 s gesture at the machine, the CC1310 receiving the 3-byte ACK from the CC1101, and how visible the fast blink is.
 - CC1101 acquisition across the whole sweep, range with a matched antenna, interference.
 - Minimum accepted contact, end-to-end latency and measurement repeatability.
-- The CC1310 probe: SDK build (the driverlib name `IOCPortConfigureSet` and the `SET_CCFG_MODE_CONF_DCDC_*` names were checked only against the CC13x2 sources; `PowerCtrlIOFreezeDisable` is not in them at all: `make check` maps it to `PowerCtrlPadSleepDisable()` and `AONIOCFreezeDisable()` in `check/include/check_compat.h`, so the CC13x0 name is unverified, like the stubbed `aon_wuc.h`/`aux_wuc.h` shutdown names), RF settings from SmartRF Studio for 433.92 MHz (values marked `VERIFY`), current draw (estimated with the LDO: about 20 mA TX at 10 dBm, 8–9 mA RX, from the CC1310 datasheet and the Ebyte figures) and battery life, battery voltage under load, the watchdog and the shutdown sequence, bootloader and OTA on real flash, range and loss in the machine.
+- The CC1310 probe: the 14 dBm PA value and the RSSI offset for the E70 (marked `VERIFY`), the LED, current draw (estimated with the LDO: about 20 mA TX at 10 dBm, 8–9 mA RX) and battery life, battery voltage under load from a cell, the watchdog and the shutdown sequence, trial boot and OTA on real flash, range and loss in the machine.
 - The P3 probe radio board: fabrication, JLCPCB assembly, hand soldering of U1, and every item of the board's [VERIFY list](../hardware/probe_cc1310/README.md#verify-not-proven-yet).
-- E70-433MT14S bring-up: reading Ebyte's factory flash and CCFG before the first erase (debug lock, whether chip erase is allowed, so check the first board of a batch), the RF front-end mode and bias, whether the module has the DC/DC inductor, that the parked DIOs (DIO6/DIO7 LNA_EN/PA_EN) need nothing, that the bootloader's release of the pad latches works after a wake-up from shutdown (a debugger attach to a shut-down chip shows it), and what the parked pins draw. The factory read-out should also note Ebyte's 24 MHz crystal cap-array trim (`mkimage.py dump` prints it) and, optionally, the IO configuration of the factory firmware.
+- E70-433MT14S: that the parked DIOs (DIO6/DIO7 LNA_EN/PA_EN) cost no range, what the parked pins draw, and that the bootloader's release of the pad latches works after a wake-up from shutdown. Only one module has been read and programmed, so check the first board of a batch for a debug lock.
 - RCOSC_LF: the standby current against a crystal, the time each calibration adds at a radio start, and the real timing error (the co-simulation assumes up to ±500 ppm, ±2000 ppm as a stress case).
-- The station sketch compiled and running with a CC1101 in packet mode; the real reply turnaround (the probe's window allows up to about 1.7 ms after its frame) and calibration time.
+- The station's real reply turnaround (the probe's window allows up to about 1.7 ms after its frame) and calibration time.
 - The co-simulation models time in whole microseconds and assumes the radio timings in `tests/link_sim_wasm.cpp`; real CC1310 and CC1101 timings must be measured. It does not model the ESP32's Wi-Fi, flash stalls or the web server.
 
 Known limits of the station's service mode (by design, to be watched on hardware):

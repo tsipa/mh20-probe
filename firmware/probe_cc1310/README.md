@@ -7,18 +7,15 @@ holder on the board. The probe reports a contact to the station over the probe l
 is in [firmware/station](../station). The shared formats are in
 [LinkProtocol.h](../station/LinkProtocol.h) and [ProbeImageFormat.h](../station/ProbeImageFormat.h).
 
-> **Status.** None of this firmware has run on a CC1310 yet. The platform code, bootloader,
-> linker scripts and image tools compile, link and pass `make check` (see
-> [check/README.md](check/README.md)) and the host tests; the platform code and the
-> bootloader also run in the host tests against a model of the SDK drivers. The release
-> build against the TI CC13x0 SDK has **not** been compiled. Open points for the E70 board:
+> **Status.** Runs on one E70-433MT14S: it boots, links to the station and reports contacts
+> ([bench run](../../docs/validation.md#cc1310-probe-bench-run)). Built with CC13x0 SDK
+> 4.20.02.07 and GCC 15.2. Open points:
 >
-> - The RF settings in [app/smartrf_settings.c](app/smartrf_settings.c) still contain values
->   marked `VERIFY`. They must come from SmartRF Studio for 433.92 MHz.
-> - The module's RF front end (front-end mode, bias) and whether it has a DC/DC inductor are
->   not documented by Ebyte. The defaults are reasoned guesses; see "RF bring-up" and "DC/DC".
-> - Other CC13x0 SDK calls were written from memory of the SDK (bootloader IO set-up and
->   shutdown, RTC capture register, pin mux). They are marked `VERIFY (CC13x0 SDK)`.
+> - The RF settings in [app/smartrf_settings.c](app/smartrf_settings.c) follow TI's 433 MHz
+>   examples; some values are still marked `VERIFY` (14 dBm PA entry, RX bandwidth, IF,
+>   front-end trims).
+> - The battery, the LED, current draw, OTA, the watchdog and the shutdown sequence have not
+>   been tested on hardware.
 
 ## Layout
 
@@ -233,6 +230,9 @@ to be measured through JP1):
    and draws about 6 mA instead of 9 mA in RX (inductor present), or it resets in a loop
    (chip erase, back to 0).
 
+**Result (one module).** Ebyte's CCFG has the DC/DC on, and this firmware runs with
+`BOARD_DCDC=1`, so the inductor is there. The default is still 0.
+
 `BOARD_DCDC` is a CCFG option: build bundles with the value of the factory image. The Makefile
 decodes the CCFG of every factory HEX it builds (`make`, `make factory` and `make check`;
 `make bootloader` alone does not) with `mkimage.py verify --dcdc`, `--sclk-lf`. It fails if
@@ -348,8 +348,8 @@ Leave out `ARM_PREFIX` if `arm-none-eabi-gcc` is in `PATH`. Outputs go to
 Single targets: `make bootloader`, `app_a`, `app_b`, `bundle`, `factory`, `sizes` (flash and
 RAM use), `check` (see below), `clean`.
 
-**SDK library names.** The Makefile links the prebuilt libraries below. They have not been
-checked against an SDK 4.20 installation:
+**SDK library names.** The Makefile links the prebuilt libraries below (names as in SDK
+4.20.02.07):
 
 - `source/ti/drivers/rf/lib/rf_singleMode_cc13x0.am3g`
 - `source/ti/drivers/lib/drivers_cc13x0.am3g`
@@ -564,8 +564,8 @@ the forced mass erase. For bench and development units, build with
 
 ### Writing the factory HEX
 
-All of the tools below program `build/probe_cc1310/release/probe_factory.hex`. None of the
-procedures has been tried with this firmware yet.
+All of the tools below program `build/probe_cc1310/release/probe_factory.hex`. Only
+UniFlash (its `DSLite` command line, XDS110 firmware 3.0.0.45) has been used with this firmware.
 
 **TI XDS110 + UniFlash.**
 

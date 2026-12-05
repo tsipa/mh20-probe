@@ -21,7 +21,7 @@ history.
 | Receiver firmware changes for P4 | Host tests pass; not compiled with arduino-cli, not run on hardware |
 | SINUMERIK 828D connection | Not verified on the machine |
 | P3 probe radio board | Designed; KiCad ERC, DRC and the project's extra checks clean; not fabricated |
-| CC1310 probe and station firmware | Host tests and link co-simulation pass; probe firmware not built with the TI CC13x0 SDK, station sketch not compiled |
+| CC1310 probe and station firmware | Work on the bench: an E70 module links to the station and contacts arrive; not run from a battery or in the machine |
 
 Details: [testing status](docs/validation.md).
 
