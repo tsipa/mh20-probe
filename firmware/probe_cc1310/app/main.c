@@ -558,6 +558,47 @@ static void execute(const probe_action_t *a, probe_event_t *ev) {
   make_event(ev, kind, frame);
 }
 
+/* ---- ClockP guard ---------------------------------------------------------------------------
+   On the probe the ClockP timer (RTC channel 0) has stopped waking the chip: a RAM dump of a
+   hung probe showed the main loop sleeping on a ClockP timeout, the RTC compare programmed for
+   the next ClockP tick, and that tick never serviced, with the chip in standby (no watchdog)
+   until a reset. The cause is not known. RTC channel 2 runs independently in continuous mode
+   (the hardware adds the increment after each match, so it never needs re-arming) and wakes
+   the MCU every CLOCKP_GUARD_PERIOD through MCU wake-up WU2 and the AON_PROG0 interrupt. If
+   ClockP's scheduled tick is overdue then (ClockP_getTicksUntilInterrupt() == 0), the guard
+   posts the RTC interrupt: ClockP services the overdue timeouts and programs a new compare.
+   A late tick costs at most one guard period. A tick that is merely due at that moment is
+   serviced once; ClockP ignores the second interrupt as spurious. */
+#define CLOCKP_GUARD_PERIOD 0x8000u  /* RTC compare units (1/65536 s): 0.5 s */
+static HwiP_Struct guard_hwi;
+static volatile uint32_t clockp_rescues;  /* overdue ticks the guard has kicked (debugger) */
+
+static void clockp_guard_isr(uintptr_t arg) {
+  (void)arg;
+  AONRTCEventClear(AON_RTC_CH2);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);  /* the clear reaches AON before returning */
+  if (ClockP_getTicksUntilInterrupt() == 0u) {
+    clockp_rescues++;
+    HwiP_post(INT_AON_RTC_COMB);
+  }
+}
+
+static void clockp_guard_start(void) {
+  HwiP_Params hp;
+  HwiP_Params_init(&hp);
+  hp.priority = (uint32_t)~0;  /* lowest, like the ClockP RTC interrupt */
+  HwiP_construct(&guard_hwi, INT_AON_PROG0, clockp_guard_isr, &hp);
+  AONRTCChannelDisable(AON_RTC_CH2);
+  AONRTCEventClear(AON_RTC_CH2);
+  AONRTCModeCh2Set(AON_RTC_MODE_CH2_CONTINUOUS);
+  AONRTCIncValueCh2Set(CLOCKP_GUARD_PERIOD);
+  AONRTCCompareValueSet(AON_RTC_CH2, AONRTCCurrentCompareValueGet() + CLOCKP_GUARD_PERIOD);
+  AONEventMcuSet(AON_EVENT_MCU_EVENT0, AON_EVENT_RTC_CH2);
+  AONEventMcuWakeUpSet(AON_EVENT_MCU_WU2, AON_EVENT_RTC_CH2);
+  AONRTCChannelEnable(AON_RTC_CH2);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
+}
+
 static void platform_init(void) {
   pins = PIN_open(&pin_state, pin_list);
   if (!pins) SysCtrlSystemReset();
@@ -579,6 +620,7 @@ static void platform_init(void) {
   cp.startFlag = false;
   cp.period = 0;
   clk = ClockP_construct(&clk_struct, clk_fxn, 1, &cp);
+  clockp_guard_start();
 
   RF_Params rp;
   RF_Params_init(&rp);

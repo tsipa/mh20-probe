@@ -46,6 +46,10 @@ uint32_t ClockP_getSystemTickPeriod(void) { return 10; }
 
 uintptr_t HwiP_disable(void) { return 0; }
 void HwiP_restore(uintptr_t key) { (void)key; }
+void HwiP_Params_init(HwiP_Params *p) { (void)p; }
+HwiP_Handle HwiP_construct(HwiP_Struct *s, int n, HwiP_Fxn f, HwiP_Params *p) { (void)n; (void)f; (void)p; return (HwiP_Handle)s; }
+void HwiP_post(int n) { (void)n; }
+uint32_t ClockP_getTicksUntilInterrupt(void) { return 1u; }
 
 void RF_Params_init(RF_Params *p) { (void)p; }
 RF_Handle RF_open(RF_Object *o, RF_Mode *m, RF_RadioSetup *s, RF_Params *p) { (void)m; (void)s; (void)p; return o; }

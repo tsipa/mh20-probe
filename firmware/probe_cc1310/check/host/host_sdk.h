@@ -29,6 +29,7 @@ volatile uint32_t *host_reg(uint32_t addr);
 #define AON_RTC_O_CTL                0x00u
 #define AON_RTC_O_EVFLAGS            0x04u
 #define AON_RTC_O_CH1CAPT            0x28u
+#define AON_RTC_O_SYNC               0x2Cu
 #define AON_RTC_CTL_COMB_EV_MASK_CH1 0x00020000u
 #define AON_RTC_EVFLAGS_CH1          0x00000100u
 #define AON_EVENT_O_MCUWUSEL         0x00u
@@ -41,6 +42,22 @@ volatile uint32_t *host_reg(uint32_t addr);
 #define AON_RTC_CH1               0x2u
 #define AON_RTC_MODE_CH1_CAPTURE  1u
 #define AON_EVENT_IO              0x1Fu
+/* ClockP guard (app/main.c): RTC channel 2 in continuous mode, AON_PROG0 interrupt. The model
+   has no ClockP stall, so the guard never fires there (no channel 2 events). */
+#define AON_RTC_CH2                  0x4u
+#define AON_RTC_MODE_CH2_CONTINUOUS  1u
+#define AON_EVENT_RTC_CH2            37u
+#define AON_EVENT_MCU_EVENT0         0u
+#define AON_EVENT_MCU_WU2            2u
+#define INT_AON_RTC_COMB             20
+#define INT_AON_PROG0                45
+void AONRTCChannelDisable(uint32_t channel);
+void AONRTCModeCh2Set(uint32_t mode);
+void AONRTCIncValueCh2Set(uint32_t inc);
+void AONRTCCompareValueSet(uint32_t channel, uint32_t value);
+uint32_t AONRTCCurrentCompareValueGet(void);
+void AONEventMcuSet(uint32_t mcu_event, uint32_t source);
+void AONEventMcuWakeUpSet(uint32_t wu, uint32_t source);
 uint64_t AONRTCCurrent64BitValueGet(void);
 bool AONRTCActive(void);
 void AONRTCEnable(void);
@@ -206,6 +223,14 @@ int Power_setDependency(unsigned resource);
 int Power_releaseDependency(unsigned resource);
 uintptr_t HwiP_disable(void);
 void HwiP_restore(uintptr_t key);
+typedef void (*HwiP_Fxn)(uintptr_t arg);
+typedef struct { uintptr_t arg; uint32_t priority; } HwiP_Params;
+typedef struct { uint32_t data[4]; } HwiP_Struct;
+typedef HwiP_Struct *HwiP_Handle;
+void HwiP_Params_init(HwiP_Params *p);
+HwiP_Handle HwiP_construct(HwiP_Struct *s, int interruptNum, HwiP_Fxn fxn, HwiP_Params *p);
+void HwiP_post(int interruptNum);
+uint32_t ClockP_getTicksUntilInterrupt(void);
 
 /* Driver configuration types of board/board.c (the model does not use the values). */
 typedef struct {

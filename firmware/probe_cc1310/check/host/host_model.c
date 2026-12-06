@@ -162,6 +162,18 @@ void AONRTCEventClear(uint32_t channel) {
   if (channel & AON_RTC_CH1) HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS) &= ~AON_RTC_EVFLAGS_CH1;
 }
 void AONEventRtcSet(uint32_t event) { rtc_event = event; }
+/* ClockP guard: configured, never fires in the model (ClockP here cannot stall). */
+void AONRTCChannelDisable(uint32_t channel) { (void)channel; }
+void AONRTCModeCh2Set(uint32_t mode) { (void)mode; }
+void AONRTCIncValueCh2Set(uint32_t inc) { (void)inc; }
+void AONRTCCompareValueSet(uint32_t channel, uint32_t value) { (void)channel; (void)value; }
+uint32_t AONRTCCurrentCompareValueGet(void) { return (uint32_t)(AONRTCCurrent64BitValueGet() >> 16); }
+void AONEventMcuSet(uint32_t mcu_event, uint32_t source) { (void)mcu_event; (void)source; }
+void AONEventMcuWakeUpSet(uint32_t wu, uint32_t source) { (void)wu; (void)source; }
+void HwiP_Params_init(HwiP_Params *p) { p->arg = 0; p->priority = ~0u; }
+HwiP_Handle HwiP_construct(HwiP_Struct *s, int n, HwiP_Fxn f, HwiP_Params *p) { (void)n; (void)f; (void)p; return s; }
+void HwiP_post(int n) { (void)n; }
+uint32_t ClockP_getTicksUntilInterrupt(void) { return 1u; }
 
 /* ---- BATMON ------------------------------------------------------------------------------------ */
 static uint32_t vdds_idle_mv = 3000, vdds_tx_mv = 3000;
