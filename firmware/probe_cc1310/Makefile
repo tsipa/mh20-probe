@@ -66,7 +66,17 @@ SDK_LIBS  ?= $(CC13X0_SDK)/source/ti/drivers/rf/lib/rf_singleMode_cc13x0.am3g \
 # smartrf_settings.o (PATCH_FUN_SPEC defined empty).
 RF_PATCH_SRCS = $(wildcard $(SDK_DEV)/rf_patches/rf_patch_cpe_genfsk.c $(SDK_DEV)/rf_patches/rf_patch_rfe_genfsk.c)
 
-APP_OBJS   = $(APP_SRCS:%.c=$(OUT)/app/%.o) $(patsubst %.c,$(OUT)/sdk/%.o,$(notdir $(RF_PATCH_SRCS)))
+# SDK fix: the NoRTOS TimerP of the CC13x0 SDK 4.20 truncates the RTC compare value (16.16 s)
+# below the 64-bit threshold of the next ClockP tick. A compare that matches while the CPU is
+# awake can run the RTC interrupt before that tick: ClockP_workFuncDynamic() then takes it for
+# a spurious interrupt and returns without programming a new compare, and the chip sleeps in
+# standby (where the watchdog stops) until the RTC compare wraps after 18 h. Seen on the
+# probe: no ClockP timeout ever fired again, the threshold one RTC step after the compare.
+# The patched copy rounds the compare value up; it replaces the library's TimerP object.
+TIMERP_SDK = $(CC13X0_SDK)/kernel/nortos/dpl/TimerPCC26XX_nortos.c
+TIMERP_FIX = $(OUT)/sdkfix/TimerPCC26XX_nortos.c
+
+APP_OBJS   = $(APP_SRCS:%.c=$(OUT)/app/%.o) $(patsubst %.c,$(OUT)/sdk/%.o,$(notdir $(RF_PATCH_SRCS)))              $(OUT)/sdkfix/TimerPCC26XX_nortos.o
 BOOT_OBJS  = $(BOOT_SRCS:%.c=$(OUT)/boot/%.o)
 
 .PHONY: all bootloader app_a app_b bundle factory sizes check check-variants clean sdk-guard check-guard FORCE
@@ -93,6 +103,12 @@ $(OUT)/app/%.o: %.c | sdk-guard
 $(OUT)/sdk/%.o: $(SDK_DEV)/rf_patches/%.c | sdk-guard
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(SDK_INC) -c $< -o $@
+$(TIMERP_FIX): $(TIMERP_SDK) Makefile | sdk-guard
+	@mkdir -p $(dir $@)
+	@grep -q 'next = (uint32_t)(newThreshold >> 16);' $< || { echo "$<: TimerP_setNextTick changed, review the compare rounding fix"; exit 1; }
+	sed 's/next = (uint32_t)(newThreshold >> 16);/next = (uint32_t)((newThreshold + 0xFFFFu) >> 16);  \/* probe fix: round up *\//' $< > $@
+$(OUT)/sdkfix/TimerPCC26XX_nortos.o: $(TIMERP_FIX)
+	$(CC) $(CFLAGS) $(SDK_INC) -isystem $(CC13X0_SDK)/kernel/nortos/dpl -c $< -o $@
 $(OUT)/boot/%.o: %.c | sdk-guard
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -DSTARTUP_BOOTLOADER $(INC) $(SDK_INC) -MMD -MP -c $< -o $@
