@@ -397,7 +397,7 @@ def build_host(name, defines):
 
 HOST_BUILDS = (('probe_host', []),
                ('probe_host_dbg', ['BOARD_DEBUG_UART=1', 'BOARD_EDGE_RTC_CAPTURE=0', 'BOARD_FAULT_HALT=1',
-                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1']))
+                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0']))
 HOST_MODULES = {name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_BUILDS}
 # Fuel-limited instances for code that may loop without advancing model time (fault handler).
 FUEL_CONFIG = wasmtime.Config()

@@ -9,7 +9,7 @@
 
 /* ---- Pins (CC1310 DIO numbers, IOID_n in driverlib) ------------------------------------
    E70-433MT14S pad and its factory-firmware name in brackets (Ebyte manual, section 3.4). */
-#define BOARD_CONTACT_DIO      0u   /* pad 20 (M0): switch to GND via ESD + 1 kOhm, 1 nF at the DIO, active low */
+#define BOARD_CONTACT_DIO      0u   /* pad 20 (M0): switch to GND via ESD + 1 kOhm, 1 nF at the DIO */
 #define BOARD_LED_DIO          1u   /* pad 19 (M1): 330 Ohm to the LED, high = on */
 #define BOARD_UART_TX_DIO      3u   /* pad 12 (TXD): debug UART TX, only with BOARD_DEBUG_UART */
 
@@ -34,6 +34,15 @@
 #define BOARD_APP_PARKED_DIOS  (BOARD_UNUSED_DIOS | (BOARD_DEBUG_UART ? 0u : BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
 
 /* ---- Build options (override with -D on the make command line) ---------------------- */
+
+/* Probe switch type. 1 = normally closed: the switch to GND opens when the stylus deflects,
+   so a touch reads high. 0 = normally open: a touch closes it and reads low. While the input
+   is armed (active mode) a closed switch draws the pull-up current; in sniff the input has a
+   pull-down and draws nothing. Application only: an update bundle can change it. */
+#ifndef BOARD_CONTACT_NC
+#define BOARD_CONTACT_NC       1
+#endif
+#define BOARD_CONTACT_TOUCH_LEVEL (BOARD_CONTACT_NC ? 1u : 0u)  /* input level of a touch */
 
 /* LF clock (SCLK_LF). 1 = the internal RC oscillator RCOSC_LF: the E70-433MT14S has no
    32.768 kHz crystal (the CC1310's X32K_Q1/X32K_Q2 pins are on module pads 10/9, unconnected

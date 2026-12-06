@@ -168,16 +168,17 @@ static void contact_arm(bool on) {
   if (!on) return;
   PIN_setInterrupt(pins, id | PIN_IRQ_BOTHEDGES);
   key = HwiP_disable();
-  if (!edge_pending && PIN_getInputValue(id) == 0) {
+  if (!edge_pending && PIN_getInputValue(id) == BOARD_CONTACT_TOUCH_LEVEL) {
     edge_first_us = edge_last_us = now_us();
     edge_pending = edge_at_arm = true;
   }
   HwiP_restore(key);
 }
 
-/* Disarmed, the pin reads low through the pull-down: that is not a closed contact. */
+/* Disarmed, the input is not sampled (it reads low through the pull-down). "Closed" means a
+   touch, whatever the switch type (BOARD_CONTACT_NC). */
 static bool contact_closed(void) {
-  return contact_armed && PIN_getInputValue(PIN_ID(BOARD_CONTACT_DIO)) == 0;
+  return contact_armed && PIN_getInputValue(PIN_ID(BOARD_CONTACT_DIO)) == BOARD_CONTACT_TOUCH_LEVEL;
 }
 
 static bool contact_abort_pending(bool abortable) { return abortable && edge_pending; }

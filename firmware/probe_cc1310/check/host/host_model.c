@@ -225,14 +225,16 @@ static bool io_frozen;             /* AON_IOC IO latch closed */
 static uint32_t frozen_led_writes;  /* LED writes that a latch kept off the pad */
 static PIN_IntCb pin_cb;
 static PIN_Handle pin_handle;
-static bool contact_closed;      /* the switch: closed = DIO to GND */
+static bool contact_closed;      /* the probe is touched; the switch then connects the DIO to GND
+                                    if BOARD_CONTACT_NC is 0, and opens if it is 1 */
 static bool io_event;            /* AON_EVENT_IO high: an IOC edge flag is pending */
 static bool cb_pending;
 static uint64_t cb_at;
 static uint32_t edge_latency_us = 30, led_writes, tx_pin_lows;
 
 static uint32_t contact_level(void) {
-  return pin[BOARD_CONTACT_DIO].pull == 2u ? 0u : contact_closed ? 0u : 1u;
+  const bool to_gnd = BOARD_CONTACT_NC ? !contact_closed : contact_closed;
+  return pin[BOARD_CONTACT_DIO].pull == 2u ? 0u : to_gnd ? 0u : 1u;
 }
 /* Level of the debug TX line: 1 idle/high, 0 low, 2 floating. */
 static uint32_t tx_pin_level(void) {

@@ -106,7 +106,7 @@ does not document is listed as such.
 
 | Function | CC1310 pin | E70 pad | Notes |
 |---|---|---|---|
-| CONTACT (input, active low) | DIO0 | 20 (M0) | to the switch through ESD protection and 1 kΩ, 1 nF at the DIO |
+| CONTACT (input; a touch reads high with `BOARD_CONTACT_NC=1`, low with 0) | DIO0 | 20 (M0) | to the switch through ESD protection and 1 kΩ, 1 nF at the DIO |
 | LED (output, high = on) | DIO1 | 19 (M1) | 330 Ω to the LED |
 | Debug UART TX | DIO3 | 12 (TXD) | only with `BOARD_DEBUG_UART=1`; J2 pad TXD |
 | cJTAG TMSC / TCKC | TMS / TCK | 5 / 4 | J2 |
@@ -379,6 +379,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_RF_FRONTEND_MODE` | 0 | `frontEndMode`: 0 differential, 1 single-ended RF_P, 2 single-ended RF_N. See "RF front end". |
 | `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
 | `BOARD_DEBUG_UART` | 0 | 1 = one log line per event on DIO3 (J2 pad TXD) at 115200 8N1. Bench use only: it changes the timing. |
+| `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
 | `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
