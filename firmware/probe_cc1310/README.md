@@ -640,6 +640,14 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   while it is; the end of the debug window requests it off (`BOARD_JTAG_PD_OFF`, default 1;
   a debugger that connects later powers it up again). On the bench it was already off
   after an app-only flash followed by a pin reset.
+- **Bench caution: end every debugger session with a pin reset.** A DSLite connect (flash,
+  memory read, Test Connection) resets the chip and leaves the JTAG power domain on; the
+  firmware cannot switch it off then. While it is on, a software reset (the station's
+  `probe reset`, the reboot after an OTA update, a trial timeout) stops in the boot ROM
+  waiting for the debugger: no banner, no radio, until a pin reset (XDS110 RST) or a power
+  cycle. Seen on the bench on 2026-12-07; the same `probe reset` with no session since the
+  last pin reset rebooted at once. The reboot log line says when the domain is on. In the
+  field there is no debugger, so this is a bench-only trap.
   Each line carries the time of its event. Mode and link changes (noted after every core
   step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
   their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf fs`,

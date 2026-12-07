@@ -988,12 +988,19 @@ static uint16_t plat_battery_mv(void *ctx) {
   return (uint16_t)((v * 1000u) >> 8);
 }
 
+/* Software reset (OTA, trial timeout, the station's RESET). Bench finding (2026-12-07): after
+   a debugger session (a DSLite connect resets the chip and leaves the JTAG power domain on,
+   which AONWUCJtagPowerOff() cannot clear) a system reset stops in the boot ROM, waiting for
+   the debugger, until a pin reset or a power cycle; without a session it reboots at once.
+   In the field there is no debugger. On the bench every DSLite session must end with a pin
+   reset; the log line below says when the domain is on so a missing banner is explained. */
 static void plat_reboot(void *ctx) {
   (void)ctx;
 #if BOARD_UART_LOG
   log_flush(false);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
 #endif
-  LOG_MSG("reboot", 0);
+  LOG_MSG(jtag_pd_on() ? "reboot with the JTAG power domain on (debugger session since the last pin reset: "
+                         "the ROM may wait for the debugger; pin reset to recover)" : "reboot", 0);
   SysCtrlSystemReset();
   for (;;) {}
 }
