@@ -46,8 +46,10 @@ enum Param { P_LEAD_COLD, P_LEAD_HOT, P_RX_LEAD, P_IRQ_LAT, P_BATTERY, P_ERASE_U
              P_PROG_FAIL_ADDR, P_STUCK_ADDR, P_PROBE_ID, P_PROG_FAIL_SKIP, P_FIRST_SKEW,
              // Chatter: pulses of P_CHATTER_WIDTH us every P_CHATTER_PERIOD us (each a level
              // toggle and back) from P_CHATTER_T0 until P_CHATTER_T1 (simulated time).
-             P_CHATTER_T0, P_CHATTER_T1, P_CHATTER_PERIOD, P_CHATTER_WIDTH, P_COUNT };
-enum Bits { B_LED = 1, B_IRQ = 2, B_ABORT = 4, B_LONG = 8, B_ABORTED = 16, B_GOT = 32 };
+             P_CHATTER_T0, P_CHATTER_T1, P_CHATTER_PERIOD, P_CHATTER_WIDTH,
+             // probe_platform_t.tx_sched_us (0 = no scheduling); take effect at the next init().
+             P_SCHED_HOT, P_SCHED_COLD, P_COUNT };
+enum Bits { B_LED = 1, B_IRQ = 2, B_ABORT = 4, B_LONG = 8, B_ABORTED = 16, B_GOT = 32, B_SCHED = 64 };
 
 struct Entry {        // one action returned by probe_step; layout mirrored in Python
   uint64_t t_issue;   // simulated time the action was returned
@@ -164,7 +166,7 @@ void log_action(const probe_action_t *a) {
   e.wake_at = a->wake_at_us; e.rx_window = a->rx_window_us;
   e.kind = (uint8_t)a->kind; e.tx_len = a->tx_len;
   e.bits = (uint8_t)((a->led_on ? B_LED : 0) | (a->contact_irq ? B_IRQ : 0) | (a->abort_on_contact ? B_ABORT : 0) |
-                     (a->long_sleep ? B_LONG : 0));
+                     (a->long_sleep ? B_LONG : 0) | (a->tx_at_valid ? B_SCHED : 0));
   e.mode = (uint8_t)probe_mode(&core); e.trig = probe_trig_count(&core);
   if (a->kind == PROBE_ACT_TX) memcpy(e.tx, a->tx, a->tx_len);
 }
@@ -211,6 +213,10 @@ int advance(uint64_t until) {
     if (te > until) return 0;
   } else if (a.kind == PROBE_ACT_TX && !awaiting) {
     ts = issue_t + param[prev_sleep ? P_LEAD_COLD : P_LEAD_HOT];
+    if (a.tx_at_valid) {  // scheduled start: not before tx_at_us (a time already passed: at once)
+      const int32_t d = (int32_t)(a.tx_at_us - clock32(issue_t));
+      if (d > 0) ts = later(ts, issue_t + (uint64_t)d);
+    }
     const uint64_t tend = ts + air_us(a.tx[0] + 1u);
     if (armed && a.abort_on_contact && e <= tend) { kind = PROBE_EV_CONTACT; te = abort_t; aborted = true; }
     else if (!a.rx_window_us) { kind = PROBE_EV_TX_DONE; te = tend; }
@@ -285,11 +291,13 @@ void reset(unsigned start, unsigned closed) {
   reply_len = cyc_len = 0;
   plat.ctx = nullptr; plat.flash = flash; plat.flash_erase = f_erase; plat.flash_program = f_program;
   plat.battery_mv = f_battery; plat.reboot = f_reboot;
+  plat.tx_sched_us[0] = plat.tx_sched_us[1] = 0;
 }
 void set_param(unsigned id, unsigned value) {
   if (id >= P_COUNT) return;
   param[id] = value;
-  if (id >= P_CHATTER_T0) { gen_t = param[P_CHATTER_T0]; gen_back = false; }  // (re)starts the generator
+  if (id == P_SCHED_HOT || id == P_SCHED_COLD) plat.tx_sched_us[id == P_SCHED_COLD] = (uint16_t)value;
+  if (id >= P_CHATTER_T0 && id <= P_CHATTER_WIDTH) { gen_t = param[P_CHATTER_T0]; gen_back = false; }  // (re)starts the generator
 }
 void set_cfg(unsigned index, unsigned value) {
   if (index < sizeof cfg / sizeof(uint32_t)) reinterpret_cast<uint32_t *>(&cfg)[index] = value;

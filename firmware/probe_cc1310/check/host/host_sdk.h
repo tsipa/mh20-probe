@@ -163,14 +163,16 @@ void UARTCharPut(uint32_t base, uint8_t c);
 #define DONE_OK             0x0400u
 #define COND_ALWAYS         0u
 #define COND_NEVER          1u
+#define TRIG_NOW            0u
 #define TRIG_REL_START      2u
+#define TRIG_ABSTIME        3u
 #define DATA_ENTRY_PENDING  0u
 #define DATA_ENTRY_FINISHED 3u
 #define DATA_ENTRY_TYPE_GEN 0u
 typedef struct rfc_radioOp_s rfc_radioOp_t;
 #define HOST_RADIO_OP_HEADER \
   uint16_t commandNo; uint16_t status; rfc_radioOp_t *pNextOp; uint32_t startTime; \
-  struct { uint8_t triggerType; } startTrigger; struct { uint8_t rule; } condition;
+  struct { uint8_t triggerType; uint8_t pastTrig; } startTrigger; struct { uint8_t rule; } condition;
 struct rfc_radioOp_s { HOST_RADIO_OP_HEADER };
 typedef struct { HOST_RADIO_OP_HEADER } rfc_CMD_FS_t;
 typedef struct { HOST_RADIO_OP_HEADER } rfc_CMD_PROP_RADIO_DIV_SETUP_t;
@@ -215,6 +217,7 @@ RF_Handle RF_open(RF_Object *o, RF_Mode *mode, RF_RadioSetup *setup, RF_Params *
 RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op, RF_Priority pri, RF_Callback cb, RF_EventMask mask);
 RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode);
 void RF_yield(RF_Handle h);
+uint32_t RF_getCurrentTime(void);  /* radio timer, 4 MHz */
 
 /* ---- Power driver, DPL HwiP ------------------------------------------------------------------ */
 #define Power_SOK                  0

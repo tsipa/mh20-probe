@@ -858,10 +858,10 @@ for ppm in (0, 500, -500, 2000, -2000):
         (ppm, sniff)
     trig = [(t - t_edge, a) for k, t, a in tx if k == 3 and a != 0xFFFF]
     res = [a - age - e * age for age, a in trig]  # what is left after the LF error e * age
-    # The first two frames carry the TX lead estimates (cold, then the first hot TX); after that
-    # the residual is RTC quantisation (edge capture and now).
-    assert len(trig) == 5 and all(abs(r) <= 170 for r in res[:2]) and all(abs(r) <= 2 * RTC_TICK for r in res[2:]), \
+    # The first frame is scheduled (exact start); the second carries the first hot TX lead
+    # estimate; otherwise the residual is RTC quantisation (edge capture and now).
+    assert len(trig) == 5 and abs(res[1]) <= 170 and all(abs(r) <= 2 * RTC_TICK for r in res[:1] + res[2:]), \
         (ppm, [round(r) for r in res])
 print('PASS: RC LF clock: with SCLK_LF off by 0 / +-500 / +-2000 ppm, HELLO and sniff periods scale by 1/(1+e), reply '
-      'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks from the third '
-      'frame on (the first two, which carry the TX lead estimates, within 170 us).')
+      'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks (the first, '
+      'scheduled frame too; the second, which carries the first hot TX lead estimate, within 170 us).')

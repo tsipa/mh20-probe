@@ -303,6 +303,7 @@ static probe_action_t *act(probe_core_t *c, probe_act_kind_t kind) {
   probe_action_t *a = &c->act;
   a->kind = kind; a->tx_len = 0; a->rx_window_us = 0; a->abort_on_contact = false;
   a->wake_at_us = 0; a->contact_irq = !c->sniff; a->led_on = false; a->long_sleep = false;
+  a->tx_at_valid = false; a->tx_at_us = 0;
   return a;
 }
 
@@ -317,7 +318,7 @@ static const probe_action_t *act_tx(probe_core_t *c, uint32_t now, bool cold, si
                                     bool abort, bool led) {
   probe_action_t *a = act(c, PROBE_ACT_TX);
   a->tx_len = (uint8_t)n; a->rx_window_us = window; a->abort_on_contact = abort; a->led_on = led;
-  c->seq++; c->issue_us = now; c->tx_cold = cold; c->tx_slow = c->slow_step;
+  c->seq++; c->issue_us = now; c->tx_cold = cold; c->tx_slow = c->slow_step; c->tx_sched = false;
   return a;
 }
 
@@ -335,15 +336,23 @@ static const probe_action_t *sniff_sleep(probe_core_t *c) {
 }
 
 static const probe_action_t *tx_triggered(probe_core_t *c, uint32_t now, bool cold) {
-  /* age_us: edge -> start of this frame, using the learned TX start-up delay; saturated at
-     0xFFFF (65.535 ms or more, or no real edge time), never wrapped. The edge is at most
-     trigger_slow_us + EDGE_HOLD_US old (active_next), so since() cannot overflow here. */
-  const uint16_t age = c->edge_unknown ? 0xFFFFu : sat16(since(now, c->edge_us) + (int32_t)c->tx_lead_us[cold]);
+  /* age_us: edge -> start of this frame; saturated at 0xFFFF (65.535 ms or more, or no real
+     edge time), never wrapped. The first frame of a closure is scheduled when the platform
+     can (tx_sched_us): it starts exactly at now + that lead, so its age_us is exact and the
+     station's fixed-latency trip does not jitter with the radio start-up. The other frames
+     (and platforms without scheduling) start as soon as possible and use the learned TX
+     start-up delay. The edge is at most trigger_slow_us + EDGE_HOLD_US old (active_next), so
+     since() cannot overflow here. */
+  const uint16_t sched = c->burst || c->edge_unknown ? 0u : c->plat.tx_sched_us[cold];
+  const uint32_t start = now + (sched ? sched : c->tx_lead_us[cold]);
+  const uint16_t age = c->edge_unknown ? 0xFFFFu : sat16(since(start, c->edge_us));
   const bool led = led_due(c, now, c->cfg.led_period_closed_us);
   const size_t n = link_encode_triggered(c->act.tx, c->id.probe_id, c->seq, flags(c), c->trig_count, age, c->burst);
   if (c->burst != 0xFFu) c->burst++;
   c->trig_tx_us = now;
-  return act_tx(c, now, cold, n, 0, false, led);  /* never aborted: latency comes first */
+  const probe_action_t *a = act_tx(c, now, cold, n, 0, false, led);  /* never aborted: latency comes first */
+  if (sched) { c->act.tx_at_valid = true; c->act.tx_at_us = start; c->tx_sched = true; }
+  return a;
 }
 
 static const probe_action_t *tx_released(probe_core_t *c, uint32_t now, bool cold) {
@@ -496,9 +505,10 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
     activate(c, now);
   } else if (c->act.kind == PROBE_ACT_TX && ev->kind >= PROBE_EV_TX_DONE) {
     /* Not learned from a TX issued by a step that erased or programmed flash: that busy
-       time is not part of the radio start-up and would make the next age_us too high. */
+       time is not part of the radio start-up and would make the next age_us too high. Nor
+       from a scheduled TX: it waited for its start time on purpose. */
     const uint32_t lead = ev->tx_start_us - c->issue_us;  /* unsigned: negative -> huge */
-    if (!c->tx_slow && lead <= TX_LEAD_MAX_US) c->tx_lead_us[c->tx_cold] = (uint16_t)lead;
+    if (!c->tx_slow && !c->tx_sched && lead <= TX_LEAD_MAX_US) c->tx_lead_us[c->tx_cold] = (uint16_t)lead;
   }
   if (armed && !c->sniff) contact_update(c, ev, now);
   if (ev->kind == PROBE_EV_RX_FRAME) on_frame(c, ev, now);

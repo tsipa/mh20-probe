@@ -35,6 +35,13 @@ typedef struct {
   uint16_t (*battery_mv)(void *ctx);
   /* System reset. Does not return on the target; tests record it and stop stepping. */
   void (*reboot)(void *ctx);
+  /* TX start scheduling, [radio on, from sleep]; 0 = not supported. A platform that can start
+     a TX at an absolute time (probe_action_t.tx_at_us) sets the lead it needs after
+     probe_step returns, covering its slowest radio start. The core then schedules the first
+     TRIGGERED of every closure at now + lead and sends the exact edge -> TX start time as its
+     age_us, instead of an estimate from the learned lead (tx_lead_us), which misses by the
+     start-up jitter of the radio (measured on a CC1310: 60 us typical, up to about 0.5 ms). */
+  uint16_t tx_sched_us[2];
 } probe_platform_t;
 
 /* ---- Identity of the running image, filled by the platform at boot ----------------- */
@@ -143,6 +150,8 @@ typedef struct {
                              an edge at the arm time (see probe_event_t.edge_seen) */
   bool led_on;            /* LED level while this action runs (also through a SLEEP) */
   bool long_sleep;        /* SLEEP hint: sniff mode, the platform may power down fully */
+  bool tx_at_valid;       /* TX: start the first preamble bit at tx_at_us (at once if that */
+  uint32_t tx_at_us;      /* has already passed); only with probe_platform_t.tx_sched_us */
 } probe_action_t;
 
 /* ---- Observable state (tests, debug UART) ------------------------------------------- */
@@ -169,6 +178,7 @@ typedef struct {
   int8_t last_rssi;        /* RSSI of the last station frame addressed to us */
   bool sniff, linked, trial, contact, releasing, hello_pending, ota_active;
   bool reboot_pending, rebooted, tx_cold;
+  bool tx_sched;           /* the last TX was scheduled (tx_at_us): its start teaches no lead */
   bool trial_expired;      /* trial time is up; the reset waits for the end of a closure */
   bool unsettled;          /* contact opened and has not been quiet and closed since */
   bool edge_unknown;       /* the current closure has no real edge time (edge_at_arm): age_us = 0xFFFF */

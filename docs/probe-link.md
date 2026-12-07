@@ -356,13 +356,25 @@ its flashes in service mode.
 ### Timing budget
 
 - **Latency from contact closure to the end of TRIGGERED at the station:**
-  - interrupt and radio start-up: about 1 ms;
+  - interrupt and radio start-up: measured on the CC1310 bench (contact simulator, 616
+    touches) 1.67 ms typical and at most 2.07 ms from the edge to the first preamble bit
+    from sleep, about 0.56 ms with the radio on;
+  - the first TRIGGERED of a closure is therefore scheduled (`probe_platform_t.tx_sched_us`):
+    it starts exactly 2.3 ms (radio on: 0.6 ms) after the core step that saw the edge, and
+    its `age_us` is the exact edge -> TX start time. Without scheduling `age_us` came from
+    the learned start-up delay and missed by 60 µs typical, up to 0.46 ms (the station's
+    fixed-latency trip jittered by that much). Measured with scheduling: `age_us` within
+    -24 to +20 µs of the TX start (one RTC tick), and in fixed-latency mode (9 ms) all 550
+    trips of a bench run, the four with a first TRIGGERED lost to the station's ACK included,
+    at exactly 9000 µs. The cost is a constant 0.6 ms (edge to station about 5.8 ms);
   - frame air time: 3.52 ms.
   - Worst case without loss, about 7.7 ms: a station receiver that is busy when the first
     TRIGGERED starts misses it, and the back-to-back second one trips. The receiver is busy
     if it is sending a reply, or if it has locked onto the sync word of a heartbeat that the
     closure cut short (it keeps clocking in L bytes). The co-simulation measures 3.96 to
-    7.74 ms. Each further lost TRIGGERED adds about 3.8 ms.
+    7.74 ms. Each further lost TRIGGERED adds about 3.8 ms. On the bench about 0.7 % of
+    touches hit the station's ACK (a 3 ms reply every 500 ms) and tripped after 8.04 to
+    8.07 ms instead of 5.1 ms; `probe status` counts them (`first_lost`, `burst`).
   - The station recalibrates its synthesizer (RX deaf for about 0.8 ms) at most every
     5 minutes while linked: 10 ms after its ACK to a quiet heartbeat (the probe sends
     nothing for about 100 ms after it unless the contact closes), and only if no sync word
@@ -411,7 +423,13 @@ its flashes in service mode.
 - **Fixed-latency mode at the station** (`probe latency <us>`): the station can delay its
   output so that the total latency becomes a constant. It subtracts the frame's `age_us`
   and air time from a fixed budget (default 8 ms). The budget must exceed the worst case
-  above; 12 ms also covers one lost TRIGGERED and the recalibration case. A TRIGGERED frame
+  above: use at least 9 ms (`probe latency 9000`), which covers a first TRIGGERED lost to
+  the station's ACK; 12 ms also covers a second lost TRIGGERED and the recalibration case.
+  For the machine a constant latency L is an overtravel of feed × L in the probing
+  direction: calibration sees it as a smaller effective stylus radius (or shifted trigger
+  points) and removes it, as long as measuring uses the same feed as calibrating (another
+  feed shifts every point by the feed difference × L). Only latency that varies scatters
+  the points: 1 ms is 1.7 µm at 100 mm/min. A TRIGGERED frame
   with a valid `age_us` that arrives after edge + budget trips at once and is counted as
   late; a closure without an edge estimate (saturated `age_us`, or seen only in a HELLO,
   HEARTBEAT, OTA frame or an old probe's RELEASED) also trips at once but is not counted. Both

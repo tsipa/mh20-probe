@@ -632,8 +632,13 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   ```
   Each line carries the time of its event. Mode and link changes (noted after every core
   step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
-  their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf guard`,
-  `rf retry`) and `reboot` are logged; the 10 Hz heartbeats are not. Events are recorded in
+  their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf fs`,
+  `rf guard`, `rf retry`, `tx late`: a scheduled TRIGGERED that started late, its `age_us`
+  short by that many microseconds) and `reboot` are logged; the 10 Hz heartbeats are not.
+  Every closure adds one timing line for its first TRIGGERED, e.g.
+  `trig edge>step 21 step>tx 2280 cold age sent 2301 true 2282 us`: contact edge -> core
+  step, step -> TX start, whether the radio had to start, the `age_us` sent and the real
+  edge -> TX start (sent - true is the station's error in placing the edge). Events are recorded in
   a small ring and printed at the start of the next sleep with at least 30 ms to spare (and
   before a reboot), so no line delays a TX, a reply window or a sniff RX; a contact edge
   stops the printing, so a touch waits for at most one line (about 4 ms). On the air, the

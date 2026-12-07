@@ -21,10 +21,10 @@ ID, OTHER = 0x12345678, 0x12345679
 SLEEP_A, TX_A, RX_A = 0, 1, 2
 EV_BOOT, EV_WAKE, EV_CONTACT, EV_TX_DONE, EV_RX_FRAME, EV_RX_TIMEOUT = range(6)
 M_SNIFF, M_ACTIVE, M_TRIGGERED, M_RELEASING, M_OTA = range(5)
-B_LED, B_IRQ, B_ABORT, B_LONG, B_ABORTED, B_GOT = 1, 2, 4, 8, 16, 32
+B_LED, B_IRQ, B_ABORT, B_LONG, B_ABORTED, B_GOT, B_SCHED = 1, 2, 4, 8, 16, 32, 64
 (P_LEAD_COLD, P_LEAD_HOT, P_RX_LEAD, P_IRQ_LAT, P_BATTERY, P_ERASE_US, P_ERASE_FAIL_AT,
  P_PROG_FAIL_ADDR, P_STUCK_ADDR, P_PROBE_ID, P_PROG_FAIL_SKIP, P_FIRST_SKEW,
- P_CHATTER_T0, P_CHATTER_T1, P_CHATTER_PERIOD, P_CHATTER_WIDTH) = range(16)
+ P_CHATTER_T0, P_CHATTER_T1, P_CHATTER_PERIOD, P_CHATTER_WIDTH, P_SCHED_HOT, P_SCHED_COLD) = range(18)
 # probe_config_t word indices for set_cfg (see test_default_config)
 CFG_LINK_TIMEOUT, CFG_TRIAL_CONFIRM = 7, 13
 LEAD_COLD, LEAD_HOT, RX_LEAD, IRQ, ERASE_US = 900, 150, 300, 25, 8000
@@ -550,6 +550,72 @@ def test_glitch_and_aborts():
         assert tr.t == k + IRQ and tr.ts == tr.t + LEAD_HOT
         assert abs(tr.m['age'] - (tr.ts - k)) <= 50  # hot start-up not measured yet: default guess
         assert all(a.m['age'] == a.ts - k for a in s.tx(pl.TRIGGERED)[1:5])  # learned after one frame
+
+
+SCHED_HOT, SCHED_COLD = 600, 2300  # the CC1310 platform's TX_SCHED_HOT_US / TX_SCHED_COLD_US
+
+
+def sched_sim(base=0, hot=SCHED_HOT, cold=SCHED_COLD, link=True, **kw):
+    """A platform that schedules TX starts (probe_platform_t.tx_sched_us)."""
+    s = new_sim(base, **kw)
+    s.param(P_SCHED_HOT, hot)
+    s.param(P_SCHED_COLD, cold)
+    s.boot()
+    if link:
+        s.run(2050 * MS, acker())
+        assert s.u('linked')
+    return s
+
+
+def test_scheduled_tx(base):
+    """probe_platform_t.tx_sched_us: the first TRIGGERED of a closure starts exactly at the
+    core step + the lead (from sleep: cold; after an aborted heartbeat or reply window: hot)
+    and carries the exact age_us; the rest of the burst and RELEASED start at once with the
+    learned lead, which a scheduled TX does not change; a closure without an edge time is not
+    scheduled; a schedule the platform misses leaves age_us short (the platform logs it)."""
+    s = sched_sim(base)
+    T = 2050 * MS + 37  # asleep between heartbeats
+    s.edge(T, T + 40 * MS)  # 40 ms closure: RELEASED still carries an unsaturated age
+    s.run(T + 300 * MS, acker())
+    trig = s.tx(pl.TRIGGERED)
+    first = trig[0]
+    assert first.bits & B_SCHED and first.t == T + IRQ and first.ts == first.t + SCHED_COLD
+    assert first.m['age'] == first.ts - T == IRQ + SCHED_COLD and first.m['burst'] == 0
+    assert len(trig) == 5 and not any(a.bits & B_SCHED for a in trig[1:])
+    for prev, a in zip(trig, trig[1:]):
+        assert a.t == prev.te and a.ts == a.t + LEAD_HOT
+    # Frame 1 is the first hot TX (default guess, 50 us off), then the learned lead is exact.
+    assert trig[1].m['age'] == trig[1].ts - T + 50 and all(a.m['age'] == a.ts - T for a in trig[2:])
+    rel = s.tx(pl.RELEASED)
+    assert len(rel) == 3 and not any(a.bits & B_SCHED for a in rel)
+    # The first RELEASED starts from sleep (debounce): the cold lead learned from the heartbeats
+    # (900 us simulated), not the scheduled 2.3 ms of the first TRIGGERED.
+    cold = [a for a in rel if s.acts[s.acts.index(a) - 1].kind == SLEEP_A]
+    assert cold and all(a.ts == a.t + LEAD_COLD and a.m['age'] == a.ts - T for a in cold)
+    s.check_clock()
+    # A closure that aborts a heartbeat TX (radio on): scheduled with the hot lead.
+    s = sched_sim(base)
+    s.run(2500 * MS - 1, acker())
+    hb_t = 2500 * MS  # this heartbeat has ACKWIN
+    k = hb_t + LEAD_COLD + 1000
+    s.edge(k)
+    s.run(hb_t + 30 * MS, acker())
+    hb = [a for a in s.acts if a.t == hb_t][0]
+    assert hb.aborted and hb.te == k + IRQ
+    tr = s.tx(pl.TRIGGERED)[0]
+    assert tr.bits & B_SCHED and tr.t == k + IRQ and tr.ts == tr.t + SCHED_HOT and tr.m['age'] == tr.ts - k
+    # A contact closed at boot has no edge time (age_us 0xFFFF): sent at once, not scheduled.
+    s = sched_sim(base, closed=True, link=False)
+    s.run(200 * MS, acker())
+    tr = s.tx(pl.TRIGGERED)
+    assert tr and tr[0].m['age'] == 0xFFFF and not any(a.bits & B_SCHED for a in tr)
+    # A lead shorter than the platform's start-up: the TX starts late and age_us is short by
+    # that much (the CC1310 platform logs "tx late"; its leads cover the measured start-up).
+    s = sched_sim(base, cold=100)
+    s.edge(T)
+    s.run(T + 100 * MS, acker())
+    tr = s.tx(pl.TRIGGERED)[0]
+    assert tr.bits & B_SCHED and tr.ts == tr.t + LEAD_COLD and tr.m['age'] == tr.t + 100 - T
 
 
 def test_first_and_last_edge():
@@ -1426,8 +1492,11 @@ def main():
         test_sleep_command(base)
         test_trigger_cycle(base)
         test_bounces(base)
+        test_scheduled_tx(base)
     print('PASS: boot HELLO (repeated until linked), heartbeat cadence, reply windows, LED, first-link and link timeouts, SLEEP, '
-          'TRIGGERED latency, 5-frame burst, CONTACT heartbeats, bounce, debounce and RELEASED across clock wrap.')
+          'TRIGGERED latency, 5-frame burst, CONTACT heartbeats, bounce, debounce and RELEASED across clock wrap; '
+          'scheduled first TRIGGERED (exact age_us, cold and hot lead, not for the rest of the burst, RELEASED or a '
+          'closure without an edge time, learned lead untouched, a missed schedule).')
     for base in BASES:
         test_service_blink(base)
     test_service_flag_clears()

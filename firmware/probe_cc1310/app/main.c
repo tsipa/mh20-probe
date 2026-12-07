@@ -71,6 +71,29 @@ extern const uint8_t __slot_base[];
 #define RX_REOPEN_MAX      4u
 /* RAT ticks per microsecond (radio timer runs at 4 MHz). */
 #define RAT_PER_US         4u
+/* Scheduled TX start (probe_platform_t.tx_sched_us): the first TRIGGERED of a closure starts
+   exactly this long after the core step, so its age_us is exact. Measured on the bench (rig,
+   616 touches): step -> TX start from sleep (radio power-up, setup, CMD_FS) at most 1.95 ms;
+   with the radio on, after aborting a reply window, at most 0.44 ms. The leads cover that
+   with margin; a start that is late anyway goes out at once and is logged ("tx late"). The
+   cost is a constant delay: about 0.65 ms more than the average radio start. */
+#ifndef TX_SCHED_HOT_US
+#define TX_SCHED_HOT_US    600u
+#endif
+#ifndef TX_SCHED_COLD_US
+#define TX_SCHED_COLD_US   2300u
+#endif
+/* Start trigger -> TX start as this platform measures it (TX end in the radio callback minus
+   the air time): 0.318 ms on the bench, the same from sleep and with the radio on, within one
+   RTC tick. It holds the radio's TX start-up after the trigger and the callback delay. The
+   trigger is set this much before tx_at_us, so a scheduled frame starts at tx_at_us on the
+   same time reference as the learned lead of the other frames: a trip by the second frame of
+   the burst (the first lost) then places the edge exactly like one by the first. */
+#ifndef TX_START_LAG_US
+#define TX_START_LAG_US    320u
+#endif
+/* A scheduled TX that started this much after its time is logged. */
+#define TX_LATE_LOG_US     100u
 
 /* Command status codes (rf_mailbox.h / rf_prop_mailbox.h): 0x08xx and 0x38xx are errors. */
 static inline bool rf_status_error(uint16_t st) {
@@ -280,11 +303,11 @@ static const char *mode_name(probe_mode_t m) {
    ever sits inside a radio action, between a wake-up and its TX or RX, or between an event
    and the core step that takes its time as "now". When full, the oldest event is dropped
    and counted. */
-enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE };
+enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG };
 typedef struct {
   uint64_t rtc;
   const char *text;
-  uint32_t value;
+  uint32_t value, value2;
   uint8_t kind, aux;
 } log_rec_t;
 #define LOG_RING 32u
@@ -294,7 +317,7 @@ static volatile uint16_t log_dropped;
 
 /* May be called from a ClockP callback (the contact simulator) as well as the main loop:
    the ring indices change with interrupts masked. */
-static void log_push(uint8_t kind, const char *text, uint32_t value, uint8_t aux) {
+static void log_push2(uint8_t kind, const char *text, uint32_t value, uint32_t value2, uint8_t aux) {
   const uint64_t rtc = AONRTCCurrent64BitValueGet();
   const uintptr_t key = HwiP_disable();
   if (log_count == LOG_RING) {
@@ -306,10 +329,14 @@ static void log_push(uint8_t kind, const char *text, uint32_t value, uint8_t aux
   r->rtc = rtc;
   r->text = text;
   r->value = value;
+  r->value2 = value2;
   r->kind = kind;
   r->aux = aux;
   log_count++;
   HwiP_restore(key);
+}
+static void log_push(uint8_t kind, const char *text, uint32_t value, uint8_t aux) {
+  log_push2(kind, text, value, 0u, aux);
 }
 
 static void log_rec(const log_rec_t *r) {
@@ -322,6 +349,11 @@ static void log_rec(const log_rec_t *r) {
     case LOG_K_WINDOW: log_str("debug window closed: standby allowed"); break;
     case LOG_K_SIM: log_str("sim touch #"); log_dec(r->value); log_str(" "); log_str(r->text); break;
     case LOG_K_SIM_DONE: log_str("sim "); log_str(r->text); log_str(" done: "); log_dec(r->value); log_str(" touches"); break;
+    case LOG_K_TRIG:  /* see log_trig() */
+      log_str("trig edge>step "); log_dec(r->value >> 16); log_str(" step>tx "); log_dec(r->value & 0xFFFFu);
+      log_str(r->aux & 1u ? " cold" : " hot"); log_str(" age sent "); log_dec(r->value2 >> 16);
+      log_str(" true "); log_dec(r->value2 & 0xFFFFu); log_str(" us");
+      break;
     default: log_str(r->text); log_kv(" ", r->value, 8); break;
   }
 }
@@ -335,7 +367,7 @@ static void log_flush(bool stop_on_edge) {
     uintptr_t key = HwiP_disable();
     const uint16_t dropped = log_dropped;
     log_dropped = 0;
-    log_rec_t r = {0u, NULL, 0u, 0u, 0u};
+    log_rec_t r = {0u, NULL, 0u, 0u, 0u, 0u};
     const bool have = log_count != 0;
     if (have && !dropped) {          /* take the oldest record off the ring */
       r = log_ring[log_head];
@@ -382,6 +414,7 @@ static void log_step(const probe_event_t *ev, const probe_action_t *a, const pro
 static RF_Object rf_obj;
 static RF_Handle rf;
 static bool rf_need_fs = true;   /* radio powered down (or failed) since the last CMD_FS */
+static bool rf_last_cold;        /* the last do_radio() had to start the radio (bring-up log) */
 static volatile bool rf_done, rf_tx_done;
 #define RF_STATUS_PROP_DONE_OK 0x3400u  /* rf_prop_mailbox.h PROP_DONE_OK */
 static volatile bool rf_tx_busy;  /* a CMD_PROP_TX is posted and its end has not been seen */
@@ -450,49 +483,74 @@ static bool rx_entry_take(void) {
   return true;
 }
 
-/* Posts op (chained after CMD_FS when the synthesizer must be programmed) and waits for the
-   end, a contact edge (if abortable) or the guard time. Returns true if the operation ran to
-   its end; on false the radio queue was flushed. *aborted = stopped by a contact edge. */
-static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborted) {
-  *aborted = false;
-  rf_tx_busy = op == (RF_Op *)&RF_cmdPropTx;
-  bool with_fs = rf_need_fs;
-  if (with_fs) {
-    RF_cmdFs.status = IDLE;
-    RF_cmdFs.pNextOp = (rfc_radioOp_t *)op;
-    RF_cmdFs.condition.rule = COND_ALWAYS;
-    op = (RF_Op *)&RF_cmdFs;
-  }
-  rf_done = rf_tx_done = false;
+/* Posts op and waits for its end, a contact edge (if abortable) or the guard time. On the
+   edge or the guard everything queued is aborted hard (the callback reports it). Returns 0
+   when the command ended, 1 on a contact edge, 2 on the guard time or a post error. */
+static int rf_exec(RF_Op *op, uint32_t guard_us, bool abortable) {
+  rf_done = false;
   const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
                                      RF_EventLastCmdDone | RF_EventCmdDone | RF_EventRxEntryDone |
                                      RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
-  if (ch < 0) { rf_need_fs = true; LOG_RF("rf post", (uint32_t)ch); return false; }
-  rf_need_fs = false;
-  timer_start(expected_us + RF_STARTUP_US + RF_GUARD_US);
+  if (ch < 0) { LOG_RF("rf post", (uint32_t)ch); return 2; }
+  timer_start(guard_us);
   IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
   ClockP_stop(clk);
-  if (rf_done) {
-    if (with_fs && rf_status_error(RF_cmdFs.status)) rf_need_fs = true;
-    return true;
-  }
-  *aborted = contact_abort_pending(abortable);
-  /* Hard abort of everything queued; the callback reports the abort. A synthesizer that was
-     programmed stays programmed after it. But rf_need_fs was cleared when the chain was
-     posted: an abort before its CMD_FS ended (a touch during the cold start after a sleep,
-     radio power-up + setup + synthesizer, about 3 ms) leaves the synthesizer unprogrammed.
-     On the bench (contact simulator, about 550 touches per run, the same 4 touches in every
-     run) the TRIGGERED after such an abort went out without CMD_FS, failed with
-     PROP_ERROR_NO_FS and took the retry in do_radio. So the next command programs the
-     synthesizer unless this CMD_FS had finished. The touch still waits for the radio start
-     (8.0-8.8 ms edge to output in those cases instead of 5.06 ms), but without the failed
-     TX in between. A guard time-out (a fault) always programs it again. */
+  if (rf_done) return 0;
+  const int why = contact_abort_pending(abortable) ? 1 : 2;
   RF_flushCmd(rf, RF_CMDHANDLE_FLUSH_ALL, 0);
   const uint32_t t0 = now_us();
   while (!rf_done && now_us() - t0 < 3000u) {}
-  if (with_fs && RF_cmdFs.status != DONE_OK) rf_need_fs = true;
-  if (!*aborted) { rf_need_fs = true; LOG_RF("rf guard", expected_us); }
-  return false;
+  return why;
+}
+
+/* Runs op, after the radio start (power-up, setup and CMD_FS) when the synthesizer must be
+   programmed, and waits for its end, a contact edge (if abortable) or the guard time.
+   Returns true if the operation ran to its end; on false the radio queue was flushed.
+   *aborted = stopped by a contact edge.
+   The radio start is a command of its own that a contact edge does not stop: a touch during
+   it waits for its end (at most about 2 ms) and then skips the operation, so the TRIGGERED
+   that follows goes out hot and the touch costs no more than the radio start every TRIGGERED
+   from a powered-down radio needs anyway; chained in front of the operation and aborted with
+   it, the start would be lost and had to be repeated. A hard abort of the operation itself
+   (TX or RX) leaves the synthesizer programmed. (The 8 ms trips of about 0.7 % of touches
+   seen on the bench have another cause: a TRIGGERED sent while the station transmits its ACK
+   is lost, and the trip comes with the second frame of the burst; docs/probe-link.md.) */
+static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborted, const uint32_t *start_at) {
+  *aborted = false;
+  rf_tx_busy = false;
+  rf_tx_done = false;
+  if (rf_need_fs) {
+    RF_cmdFs.status = IDLE;
+    RF_cmdFs.pNextOp = NULL;
+    RF_cmdFs.condition.rule = COND_NEVER;
+    if (rf_exec((RF_Op *)&RF_cmdFs, RF_STARTUP_US + RF_GUARD_US, false) != 0 || RF_cmdFs.status != DONE_OK) {
+      LOG_RF("rf fs", RF_cmdFs.status);  /* rf_need_fs stays set: the next command starts again */
+      return false;
+    }
+    rf_need_fs = false;
+  }
+  if (contact_abort_pending(abortable)) { *aborted = true; return false; }  /* touched during the start */
+  rf_tx_busy = op == (RF_Op *)&RF_cmdPropTx;
+  if (start_at) {
+    /* Absolute start on the radio timer, set after the radio start so the RAT is running
+       (the driver posts a command due this soon at once; the radio core waits for the
+       time). pastTrig: a time already passed starts at once instead of failing. */
+    const uintptr_t key = HwiP_disable();
+    const uint32_t rat = RF_getCurrentTime(), t = now_us();
+    HwiP_restore(key);
+    const int32_t ahead = (int32_t)(*start_at - t) - (int32_t)TX_START_LAG_US;
+    op->startTrigger.triggerType = TRIG_ABSTIME;
+    op->startTrigger.pastTrig = 1;
+    op->startTime = rat + (ahead > 0 ? (uint32_t)ahead * RAT_PER_US : 0u);
+  }
+  switch (rf_exec(op, expected_us + RF_STARTUP_US + RF_GUARD_US, abortable)) {
+    case 0: return true;
+    case 1: *aborted = true; return false;
+    default:  /* guard time-out or post error: a fault, start the radio again next time */
+      rf_need_fs = true;
+      LOG_RF("rf guard", expected_us);
+      return false;
+  }
 }
 
 /* Executes a TX (with optional reply window) or an RX action. */
@@ -503,6 +561,7 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
   const bool cold = rf_need_fs;
   bool aborted = false;
   *got_frame = false;
+  rf_last_cold = cold;
   if (contact_abort_pending(abortable)) return PROBE_EV_CONTACT;
 
   uint8_t len = 0;
@@ -516,7 +575,14 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     RF_cmdPropTx.pPkt = tx_buf;
     RF_cmdPropTx.pNextOp = rx ? (rfc_radioOp_t *)&RF_cmdPropRx : NULL;
     RF_cmdPropTx.condition.rule = rx ? COND_ALWAYS : COND_NEVER;
+    RF_cmdPropTx.startTrigger.triggerType = TRIG_NOW;  /* rf_run() sets a scheduled start */
+    RF_cmdPropTx.startTrigger.pastTrig = 0;
+    RF_cmdPropTx.startTime = 0;
     expected += link_airtime_us(len);
+    if (a->tx_at_valid) {  /* the wait for the start time, bounded by the core's lead */
+      const int32_t ahead = (int32_t)(a->tx_at_us - now_us());
+      if (ahead > 0) expected += (uint32_t)ahead;
+    }
   }
   if (rx) {
     rx_entry_reset();
@@ -530,8 +596,9 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     expected += a->rx_window_us + link_airtime_us(LINK_MAX_LEN);
   }
   RF_Op *op = tx ? (RF_Op *)&RF_cmdPropTx : (RF_Op *)&RF_cmdPropRx;
+  const uint32_t *start_at = tx && a->tx_at_valid ? &a->tx_at_us : NULL;
   const uint32_t t_post = now_us();
-  bool ok = rf_run(op, expected, abortable, &aborted);
+  bool ok = rf_run(op, expected, abortable, &aborted, start_at);
   if (ok && !rf_need_fs && rf_status_error(tx ? RF_cmdPropTx.status : RF_cmdPropRx.status)) {
     /* The command failed although the synthesizer was assumed programmed: retry once with
        CMD_FS in front. */
@@ -539,9 +606,14 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     rf_need_fs = true;
     if (rx) rx_entry_reset();
     RF_cmdPropTx.status = RF_cmdPropRx.status = IDLE;
-    ok = rf_run(op, expected, abortable, &aborted);
+    ok = rf_run(op, expected, abortable, &aborted, start_at);
   }
-  if (rf_tx_done) last_tx_start_us = rf_tx_end_us - link_airtime_us(len);
+  if (rf_tx_done) {
+    last_tx_start_us = rf_tx_end_us - link_airtime_us(len);
+    /* A scheduled start that came late: the frame's age_us is short by that much. */
+    if (start_at && (int32_t)(last_tx_start_us - *start_at) > (int32_t)TX_LATE_LOG_US)
+      LOG_RF("tx late", last_tx_start_us - *start_at);
+  }
   if (aborted) return PROBE_EV_CONTACT;
   if (!rx) return PROBE_EV_TX_DONE;
   if (!ok) return PROBE_EV_RX_TIMEOUT;
@@ -557,7 +629,7 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     rx_entry_reset();
     RF_cmdPropRx.status = IDLE;
     RF_cmdPropRx.endTime = (uint32_t)left * RAT_PER_US;
-    if (!rf_run((RF_Op *)&RF_cmdPropRx, (uint32_t)left + link_airtime_us(LINK_MAX_LEN), abortable, &aborted))
+    if (!rf_run((RF_Op *)&RF_cmdPropRx, (uint32_t)left + link_airtime_us(LINK_MAX_LEN), abortable, &aborted, NULL))
       return aborted ? PROBE_EV_CONTACT : PROBE_EV_RX_TIMEOUT;
   }
 }
@@ -1008,6 +1080,19 @@ static void log_note_mode(void) {
   noted_linked = linked;
   log_push(LOG_K_MODE, NULL, (uint32_t)m, linked);
 }
+/* Timing of the first TRIGGERED of a closure: contact edge -> core step, step -> TX start,
+   whether the radio had to start (cold), the age_us sent and the true edge -> TX start time.
+   The station places the edge by the age sent, so "sent - true" is its error and "true" plus
+   the air time is the real latency. The TX start comes from the TX end (callback) minus the
+   air time. Frame bytes: [1] type, [9..10] age_us, [11] burst index. */
+#define LOG_C16(x) ((x) > 0xFFFFu ? 0xFFFFu : (x))
+static void log_trig(const probe_action_t *a, bool edge, uint32_t edge_us, uint32_t step_us) {
+  if (a->kind != PROBE_ACT_TX || !edge || a->tx_len < 12u || a->tx[1] != LINK_T_TRIGGERED || a->tx[11] != 0u ||
+      !rf_tx_done) return;
+  const uint32_t e2s = step_us - edge_us, s2t = last_tx_start_us - step_us, truth = last_tx_start_us - edge_us;
+  const uint32_t sent = (uint32_t)a->tx[9] | (uint32_t)a->tx[10] << 8;
+  log_push2(LOG_K_TRIG, NULL, LOG_C16(e2s) << 16 | LOG_C16(s2t), sent << 16 | LOG_C16(truth), rf_last_cold ? 1u : 0u);
+}
 #define LOG_BOOT(r) log_boot(r)
 #define LOG_NOTE_MODE() log_note_mode()
 #else
@@ -1038,6 +1123,7 @@ static void app_init(probe_event_t *ev) {
     .flash_program = plat_flash_program,
     .battery_mv = plat_battery_mv,
     .reboot = plat_reboot,
+    .tx_sched_us = {TX_SCHED_HOT_US, TX_SCHED_COLD_US},  /* rf_run(): absolute TX start */
   };
   const probe_identity_t id = {
     .probe_id = probe_id,
@@ -1074,8 +1160,13 @@ static void app_step(probe_event_t *ev) {
      the core takes as "now" (TRIGGERED age, TX lead estimate). A contact edge stops the
      printing (log_flush), so a touch is not held up by more than one line. */
   if (a->kind == PROBE_ACT_SLEEP && (int32_t)(a->wake_at_us - now_us()) > LOG_ROOM_US) log_flush(true);
+  const uint32_t step_us = ev->now_us, edge_us = ev->edge_first_us;
+  const bool edge = ev->edge_seen;
 #endif
   execute(a, ev);
+#if BOARD_UART_LOG
+  log_trig(a, edge, edge_us, step_us);
+#endif
 }
 
 int main(void) {

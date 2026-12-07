@@ -422,6 +422,7 @@ static struct {
   uint64_t tx_end, end;
   uint32_t posts, flushes;
 } rf;
+#define HOST_TX_START_LAG_US 320u  /* start trigger -> first preamble bit (main.c TX_START_LAG_US) */
 static uint8_t rx_queued[LINK_FRAME_MAX];  /* frame for the next RX window, [0] = length byte */
 static bool rx_is_queued;
 static int8_t rx_rssi = -60;
@@ -446,6 +447,15 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
     if (op_ == (RF_Op *)&RF_cmdFs) {
       rf.has_fs = true; t += 100u;
     } else if (op_ == (RF_Op *)&RF_cmdPropTx) {
+      /* Absolute start (rf_run's scheduled TX): the radio waits for the radio timer, then
+         needs HOST_TX_START_LAG_US to the first preamble bit (main.c TX_START_LAG_US, measured
+         on the CC1310); a time already passed starts at once (pastTrig). The RAT is taken as
+         true time here. */
+      if (RF_cmdPropTx.startTrigger.triggerType == TRIG_ABSTIME) {
+        const int32_t ahead = (int32_t)(RF_cmdPropTx.startTime - RF_getCurrentTime()) / 4;
+        const uint64_t at = t_us + (ahead > 0 ? (uint64_t)ahead : 0u) + HOST_TX_START_LAG_US;
+        if (at > t) t = at;
+      }
       if (ntx < NTX) {
         const uint8_t *f = RF_cmdPropTx.pPkt;  /* frame after its length byte: type, id[4], seq, body */
         tx_type[ntx] = RF_cmdPropTx.pktLen ? f[0] : 0u;
@@ -506,6 +516,11 @@ RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode) {
   return RF_StatSuccess;
 }
 void RF_yield(RF_Handle h) { (void)h; if (!rf.busy) rf.powered = false; }
+/* Radio timer (4 MHz) from the RTC, as the driver computes it while the radio is off. */
+uint32_t RF_getCurrentTime(void) {
+  const uint64_t v = AONRTCCurrent64BitValueGet();
+  return (uint32_t)((v >> 32) * 4000000u + (((v & 0xFFFFFFFFu) * 4000000u) >> 32));
+}
 
 /* ---- Event delivery, idle ------------------------------------------------------------------ */
 static bool delivering;
