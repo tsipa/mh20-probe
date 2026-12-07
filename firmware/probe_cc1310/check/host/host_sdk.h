@@ -36,6 +36,7 @@ volatile uint32_t *host_reg(uint32_t addr);
 #define AON_EVENT_O_AUXWUSEL         0x04u
 #define FCFG1_O_MAC_BLE_0            0x2E8u
 #define FCFG1_O_MAC_15_4_0           0x2F0u
+#define FCFG1_O_ICEPICK_DEVICE_ID    0x318u
 
 /* ---- AON RTC, AON event fabric, BATMON ----------------------------------------------------- */
 #define AON_RTC_CH0               0x1u
@@ -159,6 +160,7 @@ void UARTCharPut(uint32_t base, uint8_t c);
 /* ---- RF core commands and data queues (rf_mailbox.h, rf_common_cmd.h, rf_prop_cmd.h,
         rf_data_entry.h): the radio operation header shared by every command ------------ */
 #define IDLE                0x0000u
+#define DONE_OK             0x0400u
 #define COND_ALWAYS         0u
 #define COND_NEVER          1u
 #define TRIG_REL_START      2u
@@ -217,10 +219,14 @@ void RF_yield(RF_Handle h);
 /* ---- Power driver, DPL HwiP ------------------------------------------------------------------ */
 #define Power_SOK                  0
 #define PowerCC26XX_PERIPH_UART0   5u
+#define PowerCC26XX_DISALLOW_STANDBY 2u  /* values as in the SDK's PowerCC26XX.h */
+#define PowerCC26XX_DISALLOW_IDLE    3u
 int Power_init(void);
 void Power_idleFunc(void);
 int Power_setDependency(unsigned resource);
 int Power_releaseDependency(unsigned resource);
+int Power_setConstraint(unsigned constraint);
+int Power_releaseConstraint(unsigned constraint);
 uintptr_t HwiP_disable(void);
 void HwiP_restore(uintptr_t key);
 typedef void (*HwiP_Fxn)(uintptr_t arg);

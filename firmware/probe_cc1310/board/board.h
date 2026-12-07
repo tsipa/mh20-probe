@@ -11,7 +11,7 @@
    E70-433MT14S pad and its factory-firmware name in brackets (Ebyte manual, section 3.4). */
 #define BOARD_CONTACT_DIO      0u   /* pad 20 (M0): switch to GND via ESD + 1 kOhm, 1 nF at the DIO */
 #define BOARD_LED_DIO          1u   /* pad 19 (M1): 330 Ohm to the LED, high = on */
-#define BOARD_UART_TX_DIO      3u   /* pad 12 (TXD): debug UART TX, only with BOARD_DEBUG_UART */
+#define BOARD_UART_TX_DIO      3u   /* pad 12 (TXD): debug UART TX, only with BOARD_UART_LOG */
 
 /* The CC1310F128RSM has DIO0..DIO9. The board leaves every other DIO unconnected: DIO2 (pad 13,
    RXD), DIO4 (pad 11, AUX), DIO5 (pad 18, M2), DIO6 (pad 14, LNA_EN), DIO7 (pad 15, PA_EN),
@@ -31,7 +31,7 @@
   (((1u << BOARD_DIO_COUNT) - 1u) &                                                         \
    ~(BOARD_DIO_BIT(BOARD_CONTACT_DIO) | BOARD_DIO_BIT(BOARD_LED_DIO) | BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
 /* The application also parks the debug TX pin when the debug UART is off. */
-#define BOARD_APP_PARKED_DIOS  (BOARD_UNUSED_DIOS | (BOARD_DEBUG_UART ? 0u : BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
+#define BOARD_APP_PARKED_DIOS  (BOARD_UNUSED_DIOS | (BOARD_UART_LOG ? 0u : BOARD_DIO_BIT(BOARD_UART_TX_DIO)))
 
 /* ---- Build options (override with -D on the make command line) ---------------------- */
 
@@ -94,6 +94,30 @@
 #endif
 #define BOARD_DEBUG_UART_BAUD  115200u
 
+/* 1 = bring-up mode, while new hardware is brought up: an event log ("dmesg") on the debug
+   UART pin (boot banner, debug window, mode and link changes, long sleeps and wake-ups,
+   radio errors, reboots; one timestamped line per event, not per step, so the link timing
+   is kept) and a longer debug window after start (BOARD_BOOT_AWAKE_MS 120 s). The HELLO the
+   probe sends right after every start (firmware version, reset reason, battery) is the
+   sign of life on the air. Set to 0 once the hardware runs reliably. */
+#ifndef BOARD_BRINGUP
+#define BOARD_BRINGUP          1
+#endif
+/* The debug UART TX pin (DIO3) is used by the per-step log or the bring-up event log. */
+#define BOARD_UART_LOG         (BOARD_DEBUG_UART || BOARD_BRINGUP)
+
+/* 1 = contact simulator, bench only: the probe "touches" its own contact by driving DIO0 high
+   (overriding the closed NC switch through R1) in a loop of scenarios (clean touches, bounce
+   on make and break, glitches, fast repeats, random phase), each touch in the event log, so
+   the station's counters can be checked against it with no wiring. Needs BOARD_CONTACT_NC=1
+   and the event log (BOARD_UART_LOG). Never for the field. */
+#ifndef BOARD_CONTACT_SIM
+#define BOARD_CONTACT_SIM      0
+#endif
+#if BOARD_CONTACT_SIM && !(BOARD_CONTACT_NC && BOARD_UART_LOG)
+#error "BOARD_CONTACT_SIM needs BOARD_CONTACT_NC=1 (a closed NC switch on J3) and the event log"
+#endif
+
 /* 1 = timestamp contact edges in hardware with AON RTC channel 1 in capture mode (event
    AON_EVENT_IO). Without it the edge time is read in the interrupt callback, which is late
    by the standby wake-up time (up to about 1 ms) when the edge wakes the MCU. */
@@ -108,6 +132,23 @@
 #ifndef BOARD_FAULT_HALT
 #define BOARD_FAULT_HALT       0
 #endif
+
+/* Debug window after every start of the application: for this many milliseconds the chip
+   sleeps only in WFI with the CPU power domain on (no standby and no TI idle mode, which both
+   switch the CPU domain off), so a debugger can always connect then, without the RST line.
+   With the CPU domain off every connect fails (DSLite "Error -242 ... router subpath could
+   not be accessed"). WFI sleeps count for the watchdog, so the application sleeps in chunks
+   of at most BOARD_BOOT_AWAKE_CHUNK_US during the window and feeds it between them. Cost:
+   WFI instead of standby current (about 1-2 mA) for the window, once per start.
+   0 = no window; at most 2147483 ms (the window end is compared as a signed 32-bit
+   microsecond difference). */
+#ifndef BOARD_BOOT_AWAKE_MS
+#define BOARD_BOOT_AWAKE_MS    (BOARD_BRINGUP ? 120000u : 30000u)
+#endif
+#if BOARD_BOOT_AWAKE_MS > 2147483u
+#error "BOARD_BOOT_AWAKE_MS: at most 2147483 ms"
+#endif
+#define BOARD_BOOT_AWAKE_CHUNK_US 1000000u  /* well below the 4 s watchdog reset */
 
 /* ---- Timing constants ------------------------------------------------------------------ */
 #define BOARD_CPU_HZ           48000000u /* RCOSC_HF, trimmed by SetupTrimDevice() */

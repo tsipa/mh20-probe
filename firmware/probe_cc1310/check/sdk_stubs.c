@@ -32,6 +32,8 @@ int_fast16_t Power_init(void) { return Power_SOK; }
 void Power_idleFunc(void) {}
 int_fast16_t Power_setDependency(uint_fast16_t r) { (void)r; return Power_SOK; }
 int_fast16_t Power_releaseDependency(uint_fast16_t r) { (void)r; return Power_SOK; }
+int_fast16_t Power_setConstraint(uint_fast16_t c) { (void)c; return Power_SOK; }
+int_fast16_t Power_releaseConstraint(uint_fast16_t c) { (void)c; return Power_SOK; }
 void PowerCC26XX_standbyPolicy(void) {}
 bool PowerCC26XX_calibrate(unsigned int arg) { (void)arg; return false; }
 

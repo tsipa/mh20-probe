@@ -35,7 +35,7 @@ const PowerCC26XX_Config PowerCC26XX_config = {
 /* ---- PIN ----------------------------------------------------------------------------------
    Initial state of every DIO at boot (PIN_init). LED off. CONTACT disarmed (pull-down, no
    interrupt), so that a closed contact draws no current; app/main.c switches it to pull-up +
-   both-edge interrupt while the probe is active. With BOARD_DEBUG_UART the debug TX pin idles
+   both-edge interrupt while the probe is active. With BOARD_UART_LOG the debug TX pin idles
    high as a GPIO (the UART idle level); app/main.c muxes it to UART0 only while it sends a
    line. Every other DIO (BOARD_APP_PARKED_DIOS) is parked as described in board.h, the same
    state the bootloader gave the unused ones. The table lists every DIO of the package, so
@@ -48,7 +48,7 @@ const PIN_Config *board_pin_init_table(void) {
   unsigned n = 0;
   pin_init_table[n++] = PIN_ID(BOARD_LED_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_LOW | PIN_PUSHPULL | PIN_DRVSTR_MIN;
   pin_init_table[n++] = PIN_ID(BOARD_CONTACT_DIO) | PIN_INPUT_EN | PIN_PULLDOWN | PIN_HYSTERESIS | PIN_IRQ_DIS;
-#if BOARD_DEBUG_UART
+#if BOARD_UART_LOG
   pin_init_table[n++] = PIN_ID(BOARD_UART_TX_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_HIGH | PIN_PUSHPULL;
 #endif
   for (unsigned dio = 0; dio < BOARD_DIO_COUNT; ++dio)

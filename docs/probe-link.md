@@ -156,7 +156,7 @@ Pin assignment, in `firmware/probe_cc1310/board/board.h`:
 |---|---|---|
 | CONTACT (input, active low) | DIO0 | 20 (M0) |
 | LED (output, high = on) | DIO1 | 19 (M1) |
-| Debug UART TX (`BOARD_DEBUG_UART=1` only; no debug RX) | DIO3 | 12 (TXD) |
+| Debug UART TX (bring-up event log `BOARD_BRINGUP=1`, the default for now, or `BOARD_DEBUG_UART=1`; no debug RX) | DIO3 | 12 (TXD) |
 | cJTAG TMSC / TCKC | TMS / TCK | 5 / 4 |
 | nRESET | RESET_N | 3 |
 | RF | ANT | 6, to the board's antenna connector |

@@ -39,6 +39,8 @@ typedef uint8_t PIN_Id;
 #define PIN_DRVSTR_MAX       (PIN_GEN | (0x3u << 8))
 #define PIN_BM_GPIO_OUTPUT_EN  (1u << 23)
 #define PIN_BM_GPIO_OUTPUT_VAL (1u << 22)
+#define PIN_BM_OUTPUT_BUF      (0x3u << 25)
+#define PIN_BM_DRVSTR          (0xFu << 8)
 
 #define PIN_IRQ_DIS          (PIN_GEN | (0x0u << 16))
 #define PIN_IRQ_NEGEDGE      (PIN_GEN | (0x4u << 16))
@@ -68,6 +70,7 @@ extern void PIN_close(PIN_Handle handle);
 extern PIN_Status PIN_registerIntCb(PIN_Handle handle, PIN_IntCb callbackFxn);
 extern uint_t PIN_getInputValue(PIN_Id pinId);
 extern PIN_Status PIN_setOutputValue(PIN_Handle handle, PIN_Id pinId, uint_t val);
+extern PIN_Status PIN_setOutputEnable(PIN_Handle handle, PIN_Id pinId, bool outputEnable);
 extern PIN_Status PIN_setInterrupt(PIN_Handle handle, PIN_Config pinCfg);
 extern PIN_Status PIN_clrPendInterrupt(PIN_Handle handle, PIN_Id pinId);
 extern PIN_Status PIN_setConfig(PIN_Handle handle, PIN_Config bmMask, PIN_Config pinCfg);

@@ -70,7 +70,10 @@ halts the CPU.
   core's 120 s trial reset covers that case for an unconfirmed image only if its timer
   still works. A sleep that cannot enter standby (a driver keeping a standby constraint) is
   counted, so one longer than the 4 s time-out (the 60 s sniff sleep) ends in a watchdog
-  reset; the sleeps while awake (at most 100 ms, until the next heartbeat) do not.
+  reset; the sleeps while awake (at most 100 ms, until the next heartbeat) do not. The
+  debug window after start (`BOARD_BOOT_AWAKE_MS`, 120 s in bring-up mode, else 30 s) is spent in WFI on purpose, so the
+  application splits sleeps inside it into chunks of at most 1 s and feeds the watchdog
+  before each.
 - The bootloader starts the watchdog before it jumps to a trial image, so a trial image
   that hangs even before its own `main()` resets too. The trial ends at the first station
   reply, normally the ACK to the image's first HELLO, long before the first watchdog reset
@@ -108,7 +111,7 @@ does not document is listed as such.
 |---|---|---|---|
 | CONTACT (input; a touch reads high with `BOARD_CONTACT_NC=1`, low with 0) | DIO0 | 20 (M0) | to the switch through ESD protection and 1 kΩ, 1 nF at the DIO |
 | LED (output, high = on) | DIO1 | 19 (M1) | 330 Ω to the LED |
-| Debug UART TX | DIO3 | 12 (TXD) | only with `BOARD_DEBUG_UART=1`; J2 pad TXD |
+| Debug UART TX | DIO3 | 12 (TXD) | bring-up event log (`BOARD_BRINGUP=1`) or `BOARD_DEBUG_UART=1`; J2 pad TXD |
 | cJTAG TMSC / TCKC | TMS / TCK | 5 / 4 | J2 |
 | nRESET | RESET_N | 3 | J2 |
 | RF | ANT | 6 | J1 (MCX jack) |
@@ -135,8 +138,9 @@ anything inside the module that drives the line high.
   visible should a contact wake-up from shutdown be added. The shutdown latches the parked
   state again.
 - The application's `PIN_init` table ([board/board.c](board/board.c)) lists every DIO of the
-  package: LED off, CONTACT disarmed (pull-down, no interrupt), the debug TX pin high with
-  `BOARD_DEBUG_UART` or parked without it, and the unused DIOs parked again. Nothing
+  package: LED off, CONTACT disarmed (pull-down, no interrupt), the debug TX pin high when a
+  log uses it (`BOARD_BRINGUP` or `BOARD_DEBUG_UART`) or parked otherwise, and the unused DIOs
+  parked again. Nothing
   reconfigures them later. Standby and shutdown keep the IO configuration.
 - CONTACT, LED and TX keep their reset state (input buffer off, no pull, not driven) until the
   application configures them. The no-image path drives only the LED.
@@ -378,10 +382,12 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_DCDC` | 0 | 1 = use the DC/DC converter (needs the inductor in the module); 0 = global LDO. CCFG option. See "DC/DC". |
 | `BOARD_RF_FRONTEND_MODE` | 0 | `frontEndMode`: 0 differential, 1 single-ended RF_P, 2 single-ended RF_N. See "RF front end". |
 | `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
-| `BOARD_DEBUG_UART` | 0 | 1 = one log line per event on DIO3 (J2 pad TXD) at 115200 8N1. Bench use only: it changes the timing. |
+| `BOARD_BRINGUP` | 1 | Bring-up mode while new hardware is brought up: event log ("dmesg") on DIO3 (J2 pad TXD) at 115200 8N1, one timestamped line per event (boot banner, debug window, mode and link changes, long sleeps, radio errors, reboots), and a 120 s debug window after start. Set to 0 once the hardware runs reliably (DIO3 parked, 30 s window). Application only. See "After programming". |
+| `BOARD_DEBUG_UART` | 0 | 1 = in addition, one log line per core step on DIO3. Bench use only: it changes the timing. |
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
+| `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window, at most 2147483. Application only. |
 | `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
 
 **Options that live in the CCFG must match the factory image.** The CCFG is part of the
@@ -402,7 +408,7 @@ image:
 - `BOOT_WRITE_PROTECT` only affects the CCFG.
 
 The other options (`BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE`, `BOARD_DEBUG_UART`,
-`BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`) are application-only and may differ between
+`BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`, `BOARD_BOOT_AWAKE_MS`, `BOARD_BRINGUP`) are application-only and may differ between
 bundles. `make bundle` and `make check` check that the application binary contains a
 `CMD_PROP_RADIO_DIV_SETUP` with the configured front end (`mkimage.py dump --rf-frontend
 --rf-bias`).
@@ -613,11 +619,29 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
 
 - The bootloader starts slot A, the probe goes to ACTIVE and sends HELLO with the 3 s
   first-link timeout. With no station in range, it falls back to SNIFF.
-- **Debug log.** Build with `OPTS="-DBOARD_DEBUG_UART=1"` and read J2 TXD (DIO3) at 115200
-  8N1 with a 3.3 V UART. With the LaunchPad wiring above, it is the XDS110's backchannel UART
-  (the "Application/User UART" serial port). Each core step prints one line of hex fields.
-  A line `boot <id>` appears after reset. Logging changes the timing; do not use it for
-  timing measurements.
+- **Bring-up log (default while `BOARD_BRINGUP=1`).** Read J2 TXD (DIO3) at 115200 8N1 with a
+  3.3 V UART; with the LaunchPad wiring above it is the XDS110's backchannel UART (the
+  "Application/User UART" serial port). One timestamped line per event, like `dmesg`:
+  ```
+  [0.000] mh20 probe boot: fw 00000006, slot A, reset: pin or watchdog, id 12345678
+  [0.006] vdds 3320 mV, chip id 2b9be02f, radio open, contact NC
+  [0.011] debug window: no standby for 120 s, a debugger can connect without RST
+  [0.012] mode ACTIVE, not linked
+  [0.410] mode ACTIVE, linked
+  [120.000] debug window closed: standby allowed
+  ```
+  Each line carries the time of its event. Mode and link changes (noted after every core
+  step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
+  their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf guard`,
+  `rf retry`) and `reboot` are logged; the 10 Hz heartbeats are not. Events are recorded in
+  a small ring and printed at the start of the next sleep with at least 30 ms to spare (and
+  before a reboot), so no line delays a TX, a reply window or a sniff RX; a contact edge
+  stops the printing, so a touch waits for at most one line (about 4 ms). On the air, the
+  HELLO the probe sends after every start carries the firmware version, the reset reason
+  and the battery voltage; the station prints them.
+- **Debug log.** Build with `OPTS="-DBOARD_DEBUG_UART=1"`: in addition, each core step prints
+  one line of hex fields. Logging every step changes the timing (the link may not hold); do
+  not use it for timing measurements.
 - The probe id is the low 32 bits of the factory IEEE MAC address. The station shows it
   after the first link.
 - `HELLO.reset_reason` is `SysCtrlResetSourceGet()`, with these values:

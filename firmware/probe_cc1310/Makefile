@@ -88,6 +88,7 @@ app_b: $(OUT)/probe_b.img
 bundle: $(OUT)/probe_bundle.bin
 	$(MKIMAGE) verify $<
 	$(MKIMAGE) dump $(RF_EXPECT) $(OUT)/app_a.bin
+	@$(if $(filter 0,$(call board_opt,BOARD_BRINGUP)),,echo "NOTE: bench bring-up build (BOARD_BRINGUP=1: event log on DIO3, 120 s debug window); build with OPTS=-DBOARD_BRINGUP=0 for the field.")
 factory: $(OUT)/probe_factory.hex
 	$(MKIMAGE) verify $(CCFG_EXPECT) $<
 sizes: $(OUT)/bootloader.elf $(OUT)/app_a.elf $(OUT)/app_b.elf
@@ -187,6 +188,11 @@ $(CHK)/app_%.elf: $(CHK_APP_OBJS) $(CHK)/driverlib.a linker/app_slot_%.ld linker
 # proves that the CCFG options reach the CCFG fields; an invalid front-end mode must not compile.
 check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DEBUG_UART=1 -DBOARD_EDGE_RTC_CAPTURE=0 -DBOARD_FAULT_HALT=1 app/main.c board/board.c linker/startup_gcc.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 app/main.c board/board.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 -DBOARD_BOOT_AWAKE_MS=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 -DBOARD_CONTACT_NC=0 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=2147484u app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DSTARTUP_BOOTLOADER -DBOARD_FAULT_HALT=1 linker/startup_gcc.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=14 app/smartrf_settings.c bootloader/ccfg.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=0 app/smartrf_settings.c

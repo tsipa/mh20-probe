@@ -37,10 +37,6 @@
 #include DeviceFamily_constructPath(driverlib/rf_data_entry.h)
 #include DeviceFamily_constructPath(driverlib/rf_mailbox.h)
 #include DeviceFamily_constructPath(driverlib/sys_ctrl.h)
-#if BOARD_DEBUG_UART
-#include DeviceFamily_constructPath(driverlib/ioc.h)
-#include DeviceFamily_constructPath(driverlib/uart.h)
-#endif
 #include <ti/drivers/dpl/ClockP.h>
 #include <ti/drivers/dpl/HwiP.h>
 #include <ti/drivers/PIN.h>
@@ -50,6 +46,10 @@
 #include <ti/drivers/rf/RF.h>
 
 #include "board.h"
+#if BOARD_UART_LOG
+#include DeviceFamily_constructPath(driverlib/ioc.h)
+#include DeviceFamily_constructPath(driverlib/uart.h)
+#endif
 #include "flash_ops.h"
 #include "probe_core.h"
 #include "smartrf_settings.h"
@@ -100,7 +100,7 @@ static volatile uint32_t edge_first_us, edge_last_us;
 static const PIN_Config pin_list[] = {
   PIN_ID(BOARD_LED_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_LOW | PIN_PUSHPULL | PIN_DRVSTR_MIN,
   PIN_ID(BOARD_CONTACT_DIO) | PIN_INPUT_EN | PIN_PULLDOWN | PIN_HYSTERESIS | PIN_IRQ_DIS,
-#if BOARD_DEBUG_UART
+#if BOARD_UART_LOG
   /* Debug TX idles as a GPIO driven high; muxed to UART0 only while a line is sent. */
   PIN_ID(BOARD_UART_TX_DIO) | PIN_GPIO_OUTPUT_EN | PIN_GPIO_HIGH | PIN_PUSHPULL,
 #endif
@@ -209,7 +209,7 @@ static void timer_start(uint32_t us) {
   }
 
 /* ---- Debug UART ---------------------------------------------------------------------------- */
-#if BOARD_DEBUG_UART
+#if BOARD_UART_LOG
 /* Polled TX with driverlib. The UART is powered (SERIAL domain + clock through the power
    driver) only while a line is sent, and the line is drained before returning, so standby
    never cuts a transmission. Between lines the TX pin is a GPIO driven high (the UART idle
@@ -236,7 +236,128 @@ static void log_hex(uint32_t v, unsigned digits) {
   while (digits--) UARTCharPut(UART0_BASE, (uint8_t)"0123456789abcdef"[(v >> (4u * digits)) & 15u]);
 }
 static void log_kv(const char *k, uint32_t v, unsigned digits) { log_str(k); log_hex(v, digits); }
+static void log_dec(uint32_t v) {
+  char d[10];
+  unsigned n = 0;
+  do { d[n++] = (char)('0' + v % 10u); v /= 10u; } while (v && n < sizeof d);
+  while (n) UARTCharPut(UART0_BASE, (uint8_t)d[--n]);
+}
+/* "[seconds.milliseconds] " of an AON RTC value (uptime since the RTC was enabled). */
+static void log_ts_at(uint64_t v) {
+  const uint32_t ms = (uint32_t)(((uint64_t)(uint32_t)v * 1000u) >> 32);
+  log_str("[");
+  log_dec((uint32_t)(v >> 32));
+  UARTCharPut(UART0_BASE, (uint8_t)'.');
+  UARTCharPut(UART0_BASE, (uint8_t)('0' + ms / 100u));
+  UARTCharPut(UART0_BASE, (uint8_t)('0' + ms / 10u % 10u));
+  UARTCharPut(UART0_BASE, (uint8_t)('0' + ms % 10u));
+  log_str("] ");
+}
+/* One timestamped event line ("dmesg"): EVLOG(log_str("..."); log_dec(x); ...) stamps it
+   now, EVLOG_AT(rtc, ...) with the RTC value of the event. A line costs about 4 ms of UART
+   time with the CPU awake. Printed at once only where no timing depends on it (start-up,
+   a sniff sleep, a reboot); everything else goes through the event ring below. */
+#define EVLOG_AT(rtc, ...) do { log_begin(); log_ts_at(rtc); __VA_ARGS__; log_str("\r\n"); log_end(); } while (0)
+#define EVLOG(...) EVLOG_AT(AONRTCCurrent64BitValueGet(), __VA_ARGS__)
+static void log_msg(const char *s, uint32_t v) { EVLOG(log_str(s); log_kv(" ", v, 8)); }
+#define LOG_MSG(s, v) log_msg(s, v)
 
+static const char *mode_name(probe_mode_t m) {
+  switch (m) {
+    case PROBE_MODE_SNIFF: return "SNIFF";
+    case PROBE_MODE_ACTIVE: return "ACTIVE";
+    case PROBE_MODE_TRIGGERED: return "TRIGGERED";
+    case PROBE_MODE_RELEASING: return "RELEASING";
+    case PROBE_MODE_OTA: return "OTA";
+  }
+  return "?";
+}
+
+/* Event ring: events are recorded with their RTC time where they happen (mode and link
+   changes after every core step, sleep wake-ups, the end of the debug window, radio errors)
+   and printed later by log_flush(), at the start of a sleep the core has scheduled with
+   room to spare (app_step) and before a reboot. Recording costs no UART time, so no line
+   ever sits inside a radio action, between a wake-up and its TX or RX, or between an event
+   and the core step that takes its time as "now". When full, the oldest event is dropped
+   and counted. */
+enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE };
+typedef struct {
+  uint64_t rtc;
+  const char *text;
+  uint32_t value;
+  uint8_t kind, aux;
+} log_rec_t;
+#define LOG_RING 32u
+static log_rec_t log_ring[LOG_RING];
+static volatile uint8_t log_head, log_count;
+static volatile uint16_t log_dropped;
+
+/* May be called from a ClockP callback (the contact simulator) as well as the main loop:
+   the ring indices change with interrupts masked. */
+static void log_push(uint8_t kind, const char *text, uint32_t value, uint8_t aux) {
+  const uint64_t rtc = AONRTCCurrent64BitValueGet();
+  const uintptr_t key = HwiP_disable();
+  if (log_count == LOG_RING) {
+    log_head = (uint8_t)((log_head + 1u) % LOG_RING);
+    log_count--;
+    if (log_dropped < 0xFFFFu) log_dropped++;
+  }
+  log_rec_t *r = &log_ring[(log_head + log_count) % LOG_RING];
+  r->rtc = rtc;
+  r->text = text;
+  r->value = value;
+  r->kind = kind;
+  r->aux = aux;
+  log_count++;
+  HwiP_restore(key);
+}
+
+static void log_rec(const log_rec_t *r) {
+  switch (r->kind) {
+    case LOG_K_MODE:
+      log_str("mode "); log_str(mode_name((probe_mode_t)r->value)); log_str(r->aux ? ", linked" : ", not linked");
+      break;
+    case LOG_K_WAKE: log_str("wake: "); log_str(r->text); break;
+    case LOG_K_SLEEP: log_str("sleep "); log_dec(r->value); log_str(" ms"); break;
+    case LOG_K_WINDOW: log_str("debug window closed: standby allowed"); break;
+    case LOG_K_SIM: log_str("sim touch #"); log_dec(r->value); log_str(" "); log_str(r->text); break;
+    case LOG_K_SIM_DONE: log_str("sim "); log_str(r->text); log_str(" done: "); log_dec(r->value); log_str(" touches"); break;
+    default: log_str(r->text); log_kv(" ", r->value, 8); break;
+  }
+}
+
+/* Prints the recorded events in order. With stop_on_edge it stops before the next line as
+   soon as a contact edge is pending (the rest stays recorded), so a touch waits for at most
+   the line being printed (about 4 ms) before its TRIGGERED burst. */
+static void log_flush(bool stop_on_edge) {
+  for (;;) {
+    if (stop_on_edge && contact_armed && edge_pending) return;
+    uintptr_t key = HwiP_disable();
+    const uint16_t dropped = log_dropped;
+    log_dropped = 0;
+    log_rec_t r = {0u, NULL, 0u, 0u, 0u};
+    const bool have = log_count != 0;
+    if (have && !dropped) {          /* take the oldest record off the ring */
+      r = log_ring[log_head];
+      log_head = (uint8_t)((log_head + 1u) % LOG_RING);
+      log_count--;
+    }
+    HwiP_restore(key);
+    if (dropped) EVLOG(log_str("("); log_dec(dropped); log_str(" older events dropped)"));
+    else if (have) EVLOG_AT(r.rtc, log_rec(&r));
+    else return;
+  }
+}
+#define LOG_EVENT(kind, text, value, aux) log_push((kind), (text), (value), (aux))
+#define LOG_RF(text, value) log_push(LOG_K_RF, (text), (value), 0)
+#else
+#define EVLOG(...) ((void)0)
+#define LOG_MSG(s, v) ((void)0)
+#define LOG_EVENT(kind, text, value, aux) ((void)0)
+#define LOG_RF(text, value) ((void)0)
+#endif
+
+#if BOARD_DEBUG_UART
 /* One line per step: time, event (kind, contact, edge, rx length), action (kind, length,
    window or wake time, flags), core mode. */
 static void log_step(const probe_event_t *ev, const probe_action_t *a, const probe_core_t *c) {
@@ -252,14 +373,9 @@ static void log_step(const probe_event_t *ev, const probe_action_t *a, const pro
   log_str("\r\n");
   log_end();
 }
-static void log_msg(const char *s, uint32_t v) {
-  log_begin(); log_str(s); log_kv(" ", v, 8); log_str("\r\n"); log_end();
-}
 #define LOG_STEP(ev, a, c) log_step(ev, a, c)
-#define LOG_MSG(s, v) log_msg(s, v)
 #else
 #define LOG_STEP(ev, a, c) ((void)0)
-#define LOG_MSG(s, v) ((void)0)
 #endif
 
 /* ---- Radio ------------------------------------------------------------------------------- */
@@ -351,7 +467,7 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
   const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
                                      RF_EventLastCmdDone | RF_EventCmdDone | RF_EventRxEntryDone |
                                      RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
-  if (ch < 0) { rf_need_fs = true; LOG_MSG("rf post", (uint32_t)ch); return false; }
+  if (ch < 0) { rf_need_fs = true; LOG_RF("rf post", (uint32_t)ch); return false; }
   rf_need_fs = false;
   timer_start(expected_us + RF_STARTUP_US + RF_GUARD_US);
   IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
@@ -361,13 +477,21 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
     return true;
   }
   *aborted = contact_abort_pending(abortable);
-  /* Hard abort of everything queued; the callback reports the abort. The synthesizer stays
-     programmed after an abort, so no CMD_FS is forced (a failed next command retries with
-     one, see do_radio). */
+  /* Hard abort of everything queued; the callback reports the abort. A synthesizer that was
+     programmed stays programmed after it. But rf_need_fs was cleared when the chain was
+     posted: an abort before its CMD_FS ended (a touch during the cold start after a sleep,
+     radio power-up + setup + synthesizer, about 3 ms) leaves the synthesizer unprogrammed.
+     On the bench (contact simulator, about 550 touches per run, the same 4 touches in every
+     run) the TRIGGERED after such an abort went out without CMD_FS, failed with
+     PROP_ERROR_NO_FS and took the retry in do_radio. So the next command programs the
+     synthesizer unless this CMD_FS had finished. The touch still waits for the radio start
+     (8.0-8.8 ms edge to output in those cases instead of 5.06 ms), but without the failed
+     TX in between. A guard time-out (a fault) always programs it again. */
   RF_flushCmd(rf, RF_CMDHANDLE_FLUSH_ALL, 0);
   const uint32_t t0 = now_us();
   while (!rf_done && now_us() - t0 < 3000u) {}
-  if (!*aborted) { rf_need_fs = true; LOG_MSG("rf guard", expected_us); }
+  if (with_fs && RF_cmdFs.status != DONE_OK) rf_need_fs = true;
+  if (!*aborted) { rf_need_fs = true; LOG_RF("rf guard", expected_us); }
   return false;
 }
 
@@ -411,7 +535,7 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
   if (ok && !rf_need_fs && rf_status_error(tx ? RF_cmdPropTx.status : RF_cmdPropRx.status)) {
     /* The command failed although the synthesizer was assumed programmed: retry once with
        CMD_FS in front. */
-    LOG_MSG("rf retry", tx ? RF_cmdPropTx.status : RF_cmdPropRx.status);
+    LOG_RF("rf retry", tx ? RF_cmdPropTx.status : RF_cmdPropRx.status);
     rf_need_fs = true;
     if (rx) rx_entry_reset();
     RF_cmdPropTx.status = RF_cmdPropRx.status = IDLE;
@@ -444,21 +568,238 @@ static void rf_sleep(void) {
   rf_need_fs = true;
 }
 
+/* ---- Debug window after start ---------------------------------------------------------------
+   For BOARD_BOOT_AWAKE_MS after app_init() the chip neither enters standby nor TI's idle mode:
+   both power down the CPU domain (the NoRTOS policy's idle path calls
+   PRCMPowerDomainOff(PRCM_DOMAIN_CPU) before PRCMDeepSleep()), and with it the debug access
+   port, so a cJTAG connect fails (board.h). With DISALLOW_STANDBY and DISALLOW_IDLE held the
+   policy only executes WFI (PRCMSleep()) with the CPU domain on, and a debugger can always
+   connect without the RST line. The first loop step or sleep chunk after the window releases
+   both constraints. */
+static bool boot_awake;            /* the two constraints are held */
+static uint32_t boot_awake_end_us;
+
+static void boot_awake_start(void) {
+#if BOARD_BOOT_AWAKE_MS
+  Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
+  Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
+  boot_awake = true;
+  boot_awake_end_us = now_us() + (uint32_t)BOARD_BOOT_AWAKE_MS * 1000u;
+  EVLOG(log_str("debug window: no standby for "); log_dec((uint32_t)BOARD_BOOT_AWAKE_MS / 1000u);
+        log_str(" s, a debugger can connect without RST"));
+#endif
+}
+
+static void boot_awake_poll(void) {
+  if (boot_awake && (int32_t)(now_us() - boot_awake_end_us) >= 0) {
+    Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
+    Power_releaseConstraint(PowerCC26XX_DISALLOW_STANDBY);
+    boot_awake = false;
+    LOG_EVENT(LOG_K_WINDOW, NULL, 0, 0);
+  }
+}
+
+/* ---- Contact simulator (BOARD_CONTACT_SIM, bench only) --------------------------------------
+   The probe touches its own contact: DIO0 driven high as an output (maximum drive strength)
+   overrides the closed NC switch through R1 (1 kohm, about 3.3 mA), exactly as if the switch
+   opened; output off lets the switch pull the input low again. The edges take the real path:
+   pad, PIN interrupt, RTC capture, core, radio, station. A ClockP-timed player runs the
+   scenario table in a loop, logging every touch and the end of every scenario, so the
+   station's counters (closures, late trips) can be checked against the log. Bounce pulses
+   are busy-waited in the ClockP callback (a few ms at most). The input must stay armed (the
+   probe linked and awake): touches while it sleeps are not seen, by design. */
+#if BOARD_CONTACT_SIM
+typedef struct {
+  const char *name;
+  uint16_t hold_ms;     /* 0: no hold, the bounce burst alone (a glitch) */
+  uint16_t hold_rnd_ms; /* hold + random(0..rnd) */
+  uint16_t pulse_us;    /* bounce pulse width (+-50 %, random) */
+  uint16_t gap_ms, gap_rnd_ms;  /* pause before the next touch: gap + random(0..rnd) */
+  uint8_t make_n, break_n;      /* bounce pulses; with rnd_bounce random 0..n each */
+  uint8_t rnd_bounce, count;
+} sim_scn_t;
+static const sim_scn_t sim_table[] = {
+  /* name              hold  rnd pulse  gap   rnd make brk rndb  n */
+  {"fixed-50ms-1s",      50,   0,    0, 950,    0,  0,  0,  0, 30},
+  {"clean-5ms",           5,   0,    0, 800,  700,  0,  0,  0,  6},
+  {"clean-20ms",         20,   0,    0, 800,  700,  0,  0,  0,  6},
+  {"clean-100ms",       100,   0,    0, 800,  700,  0,  0,  0,  6},
+  {"clean-1s",         1000,   0,    0, 800,  700,  0,  0,  0,  3},
+  {"make-bounce",       100,   0,   80, 800,  700,  5,  0,  0, 10},
+  {"make-bounce-slow",  100,   0,  400, 800,  700,  4,  0,  0, 10},
+  {"break-bounce",      100,   0,   80, 800,  700,  0,  5,  0, 10},
+  {"break-bounce-slow", 100,   0,  400, 800,  700,  0,  4,  0, 10},
+  {"both-bounce",        50,   0,  150, 800,  700,  3,  3,  0, 10},
+  {"glitch-20us",         0,   0,   20, 800,  700,  1,  0,  0, 10},
+  {"glitch-200us",        0,   0,  200, 800,  700,  1,  0,  0, 10},
+  {"glitch-1ms",          1,   0,    0, 800,  700,  0,  0,  0, 10},
+  {"rapid-100ms",        30,   0,    0,  70,    0,  0,  0,  0, 20},
+  {"rapid-250ms",        50,   0,    0, 200,    0,  0,  0,  0, 20},
+  {"random",              5, 495,  150, 200, 1500,  3,  3,  1, 60},
+};
+#define SIM_N        (sizeof sim_table / sizeof sim_table[0])
+#define SIM_START_MS 15000u  /* after start: time to link */
+#define SIM_PAUSE_MS 3000u   /* between scenarios: the station's counters settle */
+static ClockP_Struct sim_clk_struct;
+static ClockP_Handle sim_clk;
+static uint8_t sim_scn, sim_left;
+static uint16_t sim_rng = 0xACE1u;
+static uint32_t sim_seq;
+
+static uint16_t sim_rand(void) {  /* 16-bit Galois LFSR */
+  const uint16_t lsb = (uint16_t)(sim_rng & 1u);
+  sim_rng = (uint16_t)(sim_rng >> 1);
+  if (lsb) sim_rng ^= 0xB400u;
+  return sim_rng;
+}
+static void sim_level(bool touch) { PIN_setOutputEnable(pins, PIN_ID(BOARD_CONTACT_DIO), touch); }
+
+/* A touch is planned as a list of steps (level, then wait) and played without blocking: each
+   wait of SIM_BUSY_US or more is a ClockP timeout, so the main loop runs between the
+   transitions exactly as with a real bouncing switch (busy-waiting a whole burst would hold
+   up the TRIGGERED TX and skew the latency). Only shorter waits (glitches, the fastest
+   bounce) are busy-waited. ClockP timing is about +-30 us (RTC ticks), fine for bounce. */
+#define SIM_MAX_STEPS 24u
+#define SIM_BUSY_US   60u
+static uint32_t sim_wait_us[SIM_MAX_STEPS];
+static bool sim_level_at[SIM_MAX_STEPS];
+static uint8_t sim_nsteps, sim_step;
+
+static void sim_add(bool level, uint32_t wait_us) {
+  if (sim_nsteps == SIM_MAX_STEPS) return;
+  sim_level_at[sim_nsteps] = level;
+  sim_wait_us[sim_nsteps++] = wait_us;
+}
+/* n bounce pulses of about width_us (+-50 %). On make: touch pulses separated by releases of
+   half that; on break (after the release): short re-closures separated by full releases. */
+static void sim_add_burst(uint8_t n, uint16_t width_us, bool make) {
+  for (uint8_t i = 0; i < n; ++i) {
+    const uint32_t w = width_us / 2u + sim_rand() % (width_us + 1u);
+    sim_add(true, make ? w : w / 2u + 1u);
+    sim_add(false, make ? w / 2u + 1u : w);
+  }
+}
+static void sim_plan_touch(const sim_scn_t *s) {
+  sim_nsteps = sim_step = 0;
+  const uint8_t mk = s->rnd_bounce ? (uint8_t)(sim_rand() % (s->make_n + 1u)) : s->make_n;
+  const uint8_t bk = s->rnd_bounce ? (uint8_t)(sim_rand() % (s->break_n + 1u)) : s->break_n;
+  sim_add_burst(mk, s->pulse_us, true);  /* bounce on make, or the glitch itself */
+  if (s->hold_ms) {
+    sim_add(true, 1000u * (s->hold_ms + (s->hold_rnd_ms ? sim_rand() % (s->hold_rnd_ms + 1u) : 0u)));
+    sim_add(false, 0u);
+    sim_add_burst(bk, s->pulse_us, false);
+  }
+}
+static void sim_after_us(uint32_t us) {
+  uint32_t ticks = us / ClockP_getSystemTickPeriod();
+  if (ticks == 0) ticks = 1;
+  ClockP_stop(sim_clk);
+  ClockP_setTimeout(sim_clk, ticks);
+  ClockP_start(sim_clk);
+}
+static void sim_after(uint32_t ms) { sim_after_us(ms * 1000u); }
+static void sim_touch_done(void) {
+  const sim_scn_t *s = &sim_table[sim_scn];
+  if (--sim_left) {
+    sim_after(s->gap_ms + (s->gap_rnd_ms ? sim_rand() % s->gap_rnd_ms : 0u));
+    return;
+  }
+  log_push(LOG_K_SIM_DONE, s->name, s->count, 0);
+  sim_scn = (uint8_t)((sim_scn + 1u) % SIM_N);
+  sim_left = sim_table[sim_scn].count;
+  sim_after(SIM_PAUSE_MS);
+}
+/* Plays steps until a wait needs a timeout; at the end of the list the touch is done (every
+   plan ends released). */
+static void sim_run(void) {
+  while (sim_step < sim_nsteps) {
+    sim_level(sim_level_at[sim_step]);
+    const uint32_t w = sim_wait_us[sim_step++];
+    if (sim_step == sim_nsteps) break;
+    if (w < SIM_BUSY_US) {
+      if (w) CPUdelay(BOARD_DELAY_US(w));  /* CPUdelay(0) would count down from 2^32 (minutes) */
+      continue;
+    }
+    sim_after_us(w);
+    return;
+  }
+  sim_nsteps = sim_step = 0;
+  sim_touch_done();
+}
+static void sim_fxn(uintptr_t arg) {
+  (void)arg;
+  if (sim_step < sim_nsteps) {  /* the current touch goes on */
+    sim_run();
+    return;
+  }
+  const sim_scn_t *s = &sim_table[sim_scn];
+  log_push(LOG_K_SIM, s->name, ++sim_seq, 0);
+  sim_plan_touch(s);
+  sim_run();
+}
+static void sim_start(void) {
+  const PIN_Id id = PIN_ID(BOARD_CONTACT_DIO);
+  PIN_setOutputEnable(pins, id, false);
+  PIN_setConfig(pins, PIN_BM_GPIO_OUTPUT_VAL | PIN_BM_OUTPUT_BUF | PIN_BM_DRVSTR,
+                id | PIN_GPIO_HIGH | PIN_PUSHPULL | PIN_DRVSTR_MAX);
+  ClockP_Params p;
+  ClockP_Params_init(&p);
+  p.startFlag = false;
+  p.period = 0;
+  sim_clk = ClockP_construct(&sim_clk_struct, sim_fxn, 1, &p);
+  sim_rng ^= (uint16_t)(probe_id | 1u);
+  sim_left = sim_table[0].count;
+  EVLOG(log_str("contact simulator: "); log_dec((uint32_t)SIM_N);
+        log_str(" scenarios in a loop, first touch in 15 s"));
+  sim_after(SIM_START_MS);
+}
+#endif
+
 /* ---- Sleep ------------------------------------------------------------------------------- */
 /* With the radio powered down the power policy enters standby, where the watchdog does not
-   count, so sleeps of any length (60 s in sniff) need no feed. A sleep that stays in idle
-   because a driver keeps a standby constraint is counted: if it lasts longer than the
-   watchdog time-out, the watchdog resets the chip, which also ends the idle current drain. */
+   count, so sleeps of any length (60 s in sniff) need no feed. During the debug window after
+   start the sleep is spent in WFI, where the watchdog counts: it is split into chunks of at
+   most BOARD_BOOT_AWAKE_CHUNK_US that end at the window's end, with a feed before each. A
+   sleep that stays in idle because a driver keeps a standby constraint is counted: if it
+   lasts longer than the watchdog time-out, the watchdog resets the chip, which also ends the
+   idle current drain. */
+/* Bring-up log: sleeps longer than this are logged with their wake-up reason. With the
+   contact input disarmed (sniff) the "sleep" line is printed at once (the wake time is
+   absolute, so the line delays nothing); otherwise it is recorded like the wake-up, which
+   is always recorded (event ring), so no line sits between a wake-up and its TX or RX. The
+   10 Hz heartbeat sleeps get no line. */
+#define LOG_SLEEP_MIN_US 2000000
+/* A sleep must have this much time left for the recorded event lines to be printed. */
+#define LOG_ROOM_US      30000
 static probe_ev_kind_t do_sleep(const probe_action_t *a) {
   rf_sleep();
+#if BOARD_UART_LOG
+  const int32_t planned = (int32_t)(a->wake_at_us - now_us());
+  const bool logged = planned > LOG_SLEEP_MIN_US;
+  if (logged) {
+    if (contact_armed) LOG_EVENT(LOG_K_SLEEP, NULL, (uint32_t)planned / 1000u, 0);
+    else EVLOG(log_str("sleep "); log_dec((uint32_t)planned / 1000u); log_str(" ms"));
+  }
+#define SLEEP_RETURN(ev, why) do { if (logged) LOG_EVENT(LOG_K_WAKE, (why), 0, 0); return (ev); } while (0)
+#else
+#define SLEEP_RETURN(ev, why) return (ev)
+#endif
   for (;;) {
-    if (contact_armed && edge_pending) return PROBE_EV_CONTACT;
-    const int32_t left = (int32_t)(a->wake_at_us - now_us());
-    if (left <= 0) return PROBE_EV_WAKE;
+    if (contact_armed && edge_pending) SLEEP_RETURN(PROBE_EV_CONTACT, "contact");
+    boot_awake_poll();
+    int32_t left = (int32_t)(a->wake_at_us - now_us());
+    if (left <= 0) SLEEP_RETURN(PROBE_EV_WAKE, "timer");
+    if (boot_awake) {
+      wdt_kick();
+      const int32_t to_end = (int32_t)(boot_awake_end_us - now_us());
+      if (left > to_end) left = to_end > 0 ? to_end : 1;
+      if (left > (int32_t)BOARD_BOOT_AWAKE_CHUNK_US) left = (int32_t)BOARD_BOOT_AWAKE_CHUNK_US;
+    }
     timer_start((uint32_t)left);
     IDLE_WHILE(!clk_fired && !(contact_armed && edge_pending));
     ClockP_stop(clk);
   }
+#undef SLEEP_RETURN
 }
 
 /* ---- Platform services for the core ------------------------------------------------------ */
@@ -510,6 +851,9 @@ static uint16_t plat_battery_mv(void *ctx) {
 
 static void plat_reboot(void *ctx) {
   (void)ctx;
+#if BOARD_UART_LOG
+  log_flush(false);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
+#endif
   LOG_MSG("reboot", 0);
   SysCtrlSystemReset();
   for (;;) {}
@@ -629,6 +973,48 @@ static void platform_init(void) {
   if (!rf) SysCtrlSystemReset();
 }
 
+/* ---- Bring-up event log ---------------------------------------------------------------------
+   Boot banner and one line per change of the core's mode or link state (board.h,
+   BOARD_BRINGUP). Read only through the core's accessors, the image header and the
+   platform: the core's struct fields are private to probe_core.c. */
+#if BOARD_UART_LOG
+static const char *reset_name(uint32_t r) {
+  /* SysCtrlResetSourceGet() (RSTSRC_*). A watchdog reset is a warm reset that
+     SetupTrimDevice turns into a pin reset (board/wdt_ops.h), so it reports 1. */
+  static const char *const names[] = {"power-on", "pin or watchdog", "VDDS loss", "VDD loss", "VDDR loss",
+                                      "clock loss", "system reset", "warm reset", "wake-up from shutdown"};
+  return r < sizeof names / sizeof names[0] ? names[r] : "?";
+}
+static void log_boot(uint32_t reset_reason) {
+  const uint8_t *hdr = (const uint8_t *)(uintptr_t)pimg_slot_base(running_slot);
+  EVLOG(log_str("mh20 probe boot: fw "); log_hex(pimg_rd32(hdr + PIMG_OFF_FW_VERSION), 8);
+        log_str(running_slot == PIMG_SLOT_B ? ", slot B" : ", slot A");
+        log_str(probe_trial(&core) ? " (trial)" : "");
+        log_str(", reset: "); log_str(reset_name(reset_reason));
+        log_str(", id "); log_hex(probe_id, 8));
+  EVLOG(log_str("vdds "); log_dec(plat_battery_mv(NULL)); log_str(" mV, chip id ");
+        log_hex(HWREG(FCFG1_BASE + FCFG1_O_ICEPICK_DEVICE_ID), 8);
+        log_str(", radio open, contact "); log_str(BOARD_CONTACT_NC ? "NC" : "NO"));
+}
+/* Records a change of the core's mode or link state; called after every core step, so a
+   mode that lasts only a few steps (RELEASING, OTA, a short touch) is still logged. */
+static uint8_t noted_mode = 0xFFu;
+static bool noted_linked;
+static void log_note_mode(void) {
+  const probe_mode_t m = probe_mode(&core);
+  const bool linked = probe_linked(&core);
+  if ((uint8_t)m == noted_mode && linked == noted_linked) return;
+  noted_mode = (uint8_t)m;
+  noted_linked = linked;
+  log_push(LOG_K_MODE, NULL, (uint32_t)m, linked);
+}
+#define LOG_BOOT(r) log_boot(r)
+#define LOG_NOTE_MODE() log_note_mode()
+#else
+#define LOG_BOOT(r) ((void)0)
+#define LOG_NOTE_MODE() ((void)0)
+#endif
+
 /* Everything up to the BOOT event. */
 static void app_init(probe_event_t *ev) {
   /* The watchdog first, so a hang in the driver initialisation below resets the chip too
@@ -660,7 +1046,11 @@ static void app_init(probe_event_t *ev) {
   };
   probe_default_config(&core_cfg);
   probe_init(&core, &core_cfg, &plat, &id);
-  LOG_MSG("boot", probe_id);
+  LOG_BOOT(id.reset_reason);
+  boot_awake_start();
+#if BOARD_CONTACT_SIM
+  sim_start();
+#endif
 
   /* The core treats the BOOT event's contact level as valid (it starts ACTIVE), so the
      input is armed before the first sample; a contact that is already closed is reported
@@ -673,8 +1063,18 @@ static void app_init(probe_event_t *ev) {
    and produces the next event. */
 static void app_step(probe_event_t *ev) {
   wdt_kick();
+  boot_awake_poll();
   const probe_action_t *a = probe_step(&core, ev);
   LOG_STEP(ev, a, &core);
+  LOG_NOTE_MODE();
+#if BOARD_UART_LOG
+  /* Recorded event lines are printed only at the start of a sleep the core has already
+     scheduled, with room to spare: the wake time is absolute, so the sleep absorbs them.
+     Anywhere else a line would delay a TX, a reply window or a sniff RX, or age the event
+     the core takes as "now" (TRIGGERED age, TX lead estimate). A contact edge stops the
+     printing (log_flush), so a touch is not held up by more than one line. */
+  if (a->kind == PROBE_ACT_SLEEP && (int32_t)(a->wake_at_us - now_us()) > LOG_ROOM_US) log_flush(true);
+#endif
   execute(a, ev);
 }
 

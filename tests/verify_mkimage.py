@@ -397,7 +397,8 @@ def build_host(name, defines):
 
 HOST_BUILDS = (('probe_host', []),
                ('probe_host_dbg', ['BOARD_DEBUG_UART=1', 'BOARD_EDGE_RTC_CAPTURE=0', 'BOARD_FAULT_HALT=1',
-                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0']))
+                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0']),
+               ('probe_host_prod', ['BOARD_BRINGUP=0']))  # the build once bring-up mode is switched off
 HOST_MODULES = {name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_BUILDS}
 # Fuel-limited instances for code that may loop without advancing model time (fault handler).
 FUEL_CONFIG = wasmtime.Config()
@@ -469,13 +470,20 @@ factory_a = with_state(img[0], seq=1, confirmed=0)
 # -- Watchdog in the application (PLAT1 / CORE3) --
 h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
 h.app_init()
+awake_ms = h.board_setting(12)  # BOARD_BOOT_AWAKE_MS: debug window after start (WFI only)
+DISALLOW_STANDBY, DISALLOW_IDLE = 2, 3  # PowerCC26XX.h constraint ids
+held = lambda: (h.constraint(DISALLOW_STANDBY), h.constraint(DISALLOW_IDLE))
+assert awake_ms == 120000 and held() == (1, 1), (awake_ms, held())  # bring-up mode: 120 s
 w = h.wdtd()
 assert w['running'] and w['resen'] and w['stall'] and w['locked'] and w['starts'] == 1 and w['locked_writes'] == 0, w
 assert w['reload'] == 2 * WDT_HZ, w  # 2 s reload: reset 4 s after the last feed
 steps = h.app_run(600000, 100000)  # 10 minutes: boot, 3 s of HELLOs, then sniff (60 s sleeps)
 w = h.wdtd()
 assert h.stat(0) == HALT['none'] and w['resets'] == 0 and w['feeds'] >= steps + 1 and h.mode() == 0, (w, steps)
-assert h.stat(19) > 590000 and h.stat(20) < 5000, (h.stat(19), h.stat(20))  # standby vs active/idle ms
+# The debug window is spent in WFI (the sniff sleep that starts inside it is fed in 1 s chunks, so the
+# watchdog never fires), the rest in standby; both constraints are released when the window ends.
+assert held() == (0, 0), held()
+assert h.stat(19) > 590000 - awake_ms and awake_ms <= h.stat(20) < 5000 + awake_ms, (h.stat(19), h.stat(20))
 # A long sleep that cannot enter standby (a driver holding a standby constraint) is counted.
 h.set_standby_blocked(1)
 assert h.halts('app_run', 700000, 100000) == HALT['wdt']
@@ -495,7 +503,8 @@ assert h.wdt(9) == h.time_us() // 1000, (h.wdt(9), h.time_us())
 assert h.flash(mk.SLOT_BASE[1], 4096) == b'\xff' * 4096
 assert h.flash_erase(mk.SLOT_BASE[0]) == 0xFFFFFFFF and h.stat(4) == 1
 print('PASS: watchdog: started before the drivers (2 s reload, reset, stall, locked), fed every step and around '
-      'erases, idle in standby for 10 min, resets 4 s after the last feed when standby is blocked, re-armed if lost.')
+      'erases; 120 s bring-up debug window after start held in WFI without a reset (sniff fed in 1 s chunks), then '
+      'standby for the rest of 10 min; resets 4 s after the last feed when standby is blocked, re-armed if lost.')
 
 # -- Fault handler (linker/startup_gcc.c): reset, or halt for a debugger with BOARD_FAULT_HALT --
 h = Host()
@@ -552,14 +561,17 @@ print('PASS: bootloader: confirmed image without watchdog, trial image counted t
 
 # -- E70 board: build option defaults, CCFG mapping (board.h, bootloader/ccfg.c, board.c) --
 h = Host()
-b = [h.board_setting(i) for i in range(12)]
+b = [h.board_setting(i) for i in range(14)]
 # LF_RCOSC, DCDC, frontEndMode, biasMode, TX dBm, CONTACT, LED, UART TX, unused DIOs, parked by the
-# application, RCOSC_LF calibration, RCOSC_HF calibration
-assert b == [1, 0, 0, 1, 10, 0, 1, 3, 0x3F4, 0x3FC, 1, 1], b
+# application (DIO3 is the bring-up log's TX), RCOSC_LF calibration, RCOSC_HF calibration, debug
+# window after start (ms, 120 s in bring-up mode), bring-up mode
+assert b == [1, 0, 0, 1, 10, 0, 1, 3, 0x3F4, 0x3F4, 1, 1, 120000, 1], b
 # SCLK_LF (3 = RCOSC_LF), DCDC_RECHARGE and DCDC_ACTIVE (1 = global LDO), CPU DAP, chip erase, ROM bootloader
 assert [h.ccfg_setting(i) for i in range(6)] == [3, 1, 1, 0xC5, 1, 0], [h.ccfg_setting(i) for i in range(6)]
 d = Host('probe_host_dbg')  # BOARD_LF_RCOSC=0 BOARD_DCDC=1 BOARD_DEBUG_UART=1
 assert [d.board_setting(i) for i in (0, 1, 9, 10)] == [0, 1, 0x3F4, 0], [d.board_setting(i) for i in (0, 1, 9, 10)]
+q = Host('probe_host_prod')  # BOARD_BRINGUP=0: DIO3 parked again, 30 s debug window
+assert [q.board_setting(i) for i in (9, 12, 13)] == [0x3FC, 30000, 0], [q.board_setting(i) for i in (9, 12, 13)]
 assert [d.ccfg_setting(i) for i in range(3)] == [2, 0, 0], [d.ccfg_setting(i) for i in range(3)]
 print('PASS: E70 board defaults: RCOSC_LF (CCFG SCLK_LF 3, power driver calibrates it), DC/DC off (CCFG 1/1), front '
       'end 0/1, 10 dBm, CONTACT DIO0, LED DIO1, debug TX DIO3, DIO2/4-9 unused; LF_RCOSC=0 DCDC=1 map to 2/0/0.')
@@ -592,18 +604,26 @@ h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
 h.app_init()
 p = pins(h)
 assert h.stat(27) == 10, h.stat(27)  # PIN_init table: each DIO once
-assert [p[dio] for dio in UNUSED + (3,)] == [PARKED] * 8 and p[1] & 3 == 1 and p[0] & 0x11 == 0x10, p
+# Bring-up mode (default): DIO3 is the event log's TX, a high GPIO between lines.
+assert [p[dio] for dio in UNUSED] == [PARKED] * 7 and p[3] & 0x103 == 3 and p[1] & 3 == 1 and p[0] & 0x11 == 0x10, p
 h.app_run(600000, 100000)  # boot, HELLOs, sniff for 10 min
 p = pins(h)
-assert [p[dio] for dio in UNUSED + (3,)] == [PARKED] * 8 and p[1] & 3 == 1 and h.stat(28) == 0 and h.stat(30) == 0, p
+assert [p[dio] for dio in UNUSED] == [PARKED] * 7 and p[3] & 0x103 == 3 and p[1] & 3 == 1 and h.stat(28) == 0 and h.stat(30) == 0, p
+q = Host('probe_host_prod', flash=[(mk.SLOT_BASE[0], factory_a)])  # BOARD_BRINGUP=0: DIO3 parked, no log
+q.app_init()
+p = pins(q)
+assert q.stat(27) == 10 and [p[dio] for dio in UNUSED + (3,)] == [PARKED] * 8 and p[1] & 3 == 1 and p[0] & 0x11 == 0x10, p
+q.app_run(600000, 100000)
+p = pins(q)
+assert [p[dio] for dio in UNUSED + (3,)] == [PARKED] * 8 and q.stat(14) == 0, (p, q.stat(14))
 d = Host('probe_host_dbg', flash=[(mk.SLOT_BASE[0], factory_a)])
 d.app_init()
 p = pins(d)
 assert d.stat(27) == 10 and [p[dio] for dio in UNUSED] == [PARKED] * 7 and p[3] & 0x103 == 3, p  # TX: high GPIO
 print('PASS: E70 IOs: the bootloader parks DIO2/4-9 (pull-down, input off, not driven) and releases I/O pad sleep '
       'and the IO latch (as after a wake-up from shutdown) before '
-      'the SOS; the application PIN_init table sets every DIO (LED low, CONTACT input, DIO3 parked or debug TX high) '
-      'and the parked DIOs stay parked through 10 min of HELLOs and sniff.')
+      'the SOS; the application PIN_init table sets every DIO (LED low, CONTACT input, DIO3 the log TX high, or '
+      'parked with BOARD_BRINGUP=0 and no debug UART) and the parked DIOs stay parked through 10 min of HELLOs and sniff.')
 
 # -- Contact edge timestamps: RTC channel 1 capture (PLAT3), first/last edge (CORE8) --
 RTC_US = 1e6 / 32768
@@ -770,7 +790,7 @@ print('PASS: battery: the lowest VDDS seen at the end of a TX since the previous
 h = Host('probe_host_dbg', flash=[(mk.SLOT_BASE[0], factory_a)])
 h.app_init()
 log = bytes(h.uart_byte(i) for i in range(h.stat(14)))
-assert log.startswith(b'boot ') and h.stat(15) == 0, log
+assert log.startswith(b'[0.') and b'] mh20 probe boot: fw ' in log and h.stat(15) == 0, log
 assert h.stat(16) == 0 and h.stat(17) == 1 and h.stat(18) == 0, [h.stat(i) for i in (16, 17, 18)]
 h.app_run(4000, 100)
 h.log_msg(0x1234)
@@ -786,6 +806,31 @@ h.make_event(EV['contact'])
 assert 600 - RTC_US - 2 <= h.evd()['edge_us'] - t3 <= 650, (h.evd(), t3)
 print('PASS: debug UART build: every byte sent while muxed to a powered UART, TX a high GPIO between lines (no '
       'break); without RTC capture the edge time is the callback time.')
+
+# -- Bring-up event log (BOARD_BRINGUP, the default build): one timestamped line per event --
+h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+h.app_init()
+log = bytes(h.uart_byte(i) for i in range(h.stat(14)))
+assert log.startswith(b'[0.') and b'] mh20 probe boot: fw 0000' in log and b', slot A, reset: power-on, id ' in log, log
+assert b'] vdds ' in log and b' mV, chip id ' in log and b'] debug window: no standby for 120 s' in log, log
+h.contact_at(1050000, 1)  # a touch during the HELLOs: TRIGGERED, then RELEASING (a few steps only)
+h.contact_at(1650000, 0)
+h.app_run(200000, 100000)  # HELLOs with no station, sniff (60 s sleeps), the window closes at 120 s
+log = bytes(h.uart_byte(i) for i in range(h.stat(14)))
+lines = [l for l in log.split(b'\r\n') if l]
+for want in (b'mode ACTIVE, not linked', b'mode TRIGGERED, not linked', b'mode RELEASING, not linked',
+             b'mode SNIFF, not linked', b'] sleep ', b' ms\r\n', b'wake: timer',
+             b'debug window closed: standby allowed'):
+    assert want in log, (want, log)
+assert all(l.startswith(b'[') for l in lines) and len(lines) < 30, lines  # events only: no line per step
+stamps = [float(l[1:l.index(b']')]) for l in lines]
+assert stamps == sorted(stamps), lines  # every line carries its event's time, in order
+closed = next(s for s, l in zip(stamps, lines) if b'debug window closed' in l)
+assert 119.9 <= closed <= 121.0, lines  # stamped when the window ended, not when it was printed
+assert h.stat(15) == 0 and h.stat(16) == 0 and h.stat(17) == 1 and h.stat(18) == 0, [h.stat(i) for i in (15, 16, 17, 18)]
+print('PASS: bring-up event log: boot banner (version, slot, reset reason, id, VDDS, chip id), debug window open and '
+      'closed, mode and link changes, long sleeps and wake-ups; one timestamped line per event (%d lines for 200 s), '
+      'every byte sent while muxed to a powered UART.' % len(lines))
 
 # -- RC LF clock (E70: no 32.768 kHz crystal, BOARD_LF_RCOSC): what an SCLK_LF error does --
 # The power driver calibrates RCOSC_LF at each radio start (every <= 100 ms while active, once per

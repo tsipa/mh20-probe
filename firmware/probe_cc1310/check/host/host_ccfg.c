@@ -50,6 +50,8 @@ HOST_EXPORT(board_setting) uint32_t h_board_setting(uint32_t i) {
     case 9: return BOARD_APP_PARKED_DIOS;
     case 10: return PowerCC26XX_config.calibrateRCOSC_LF;
     case 11: return PowerCC26XX_config.calibrateRCOSC_HF;
+    case 12: return BOARD_BOOT_AWAKE_MS;
+    case 13: return BOARD_BRINGUP;
     default: return HOST_CCFG_UNSET;
   }
 }

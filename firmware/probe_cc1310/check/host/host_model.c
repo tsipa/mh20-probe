@@ -193,9 +193,22 @@ static void op(uint8_t o) { if (nops < sizeof ops) ops[nops++] = o; }
 void SysCtrlSystemReset(void) { sysresets++; host_halt(HOST_HALT_SYSRESET); }
 uint32_t SysCtrlResetSourceGet(void) { return reset_source; }
 void SysCtrlAonSync(void) { op(OP_AON_SYNC); }
-int Power_init(void) { return Power_SOK; }
+/* Power constraints the firmware holds, counted per id like the driver does; RAM state of
+   the power driver, so Power_init() at every start clears them. DISALLOW_STANDBY blocks
+   standby; DISALLOW_IDLE only changes TI's idle into plain WFI, which the model (idle = the
+   watchdog counts) does not distinguish. */
+#define NCONSTRAINT 8u
+static uint32_t constraints[NCONSTRAINT];
+#define standby_constraints (constraints[PowerCC26XX_DISALLOW_STANDBY])
+int Power_init(void) { for (unsigned i = 0; i < NCONSTRAINT; ++i) constraints[i] = 0; return Power_SOK; }
 int Power_setDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0) uart_dep++; return Power_SOK; }
 int Power_releaseDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0 && uart_dep) uart_dep--; return Power_SOK; }
+int Power_setConstraint(unsigned c) { if (c < NCONSTRAINT) constraints[c]++; return Power_SOK; }
+int Power_releaseConstraint(unsigned c) {
+  if (c >= NCONSTRAINT || !constraints[c]) host_halt(HOST_HALT_MODEL);  /* the SDK asserts on this */
+  constraints[c]--;
+  return Power_SOK;
+}
 void PowerCC26XX_standbyPolicy(void) {}
 bool PowerCC26XX_calibrate(unsigned int arg) { (void)arg; return false; }
 void NoRTOS_start(void) {}
@@ -545,7 +558,7 @@ static void run_until(uint64_t until, bool standby) {
 void Power_idleFunc(void) {
   const uint64_t next = next_event();
   if (next == UINT64_MAX) host_halt(HOST_HALT_IDLE_FOREVER);
-  if (next > t_us) advance(next - t_us, !rf.powered && !standby_blocked && next - t_us > 1000u);
+  if (next > t_us) advance(next - t_us, !rf.powered && !standby_blocked && !standby_constraints && next - t_us > 1000u);
   const bool was = masked;
   masked = false;
   deliver_due();
@@ -570,6 +583,7 @@ HOST_EXPORT(set_capture_disabled) void h_set_capture_disabled(uint32_t off) { ca
 HOST_EXPORT(flash_refuse) void h_flash_refuse(uint32_t addr) { flash_refuse = addr; }
 HOST_EXPORT(set_vdds) void h_set_vdds(uint32_t idle_mv, uint32_t tx_mv) { vdds_idle_mv = idle_mv; vdds_tx_mv = tx_mv; }
 HOST_EXPORT(set_standby_blocked) void h_set_standby_blocked(uint32_t b) { standby_blocked = b != 0; }
+HOST_EXPORT(constraint) uint32_t h_constraint(uint32_t id) { return id < NCONSTRAINT ? constraints[id] : 0xFFFFFFFFu; }
 HOST_EXPORT(set_probe_id) void h_set_probe_id(uint32_t id) { HWREG(FCFG1_BASE + FCFG1_O_MAC_15_4_0) = id; }
 HOST_EXPORT(set_lf_ppm) void h_set_lf_ppm(int32_t ppm) { lf_ppm = ppm; }
 HOST_EXPORT(set_io_frozen) void h_set_io_frozen(uint32_t f) { io_frozen = f != 0; }

@@ -173,7 +173,8 @@ No ARM toolchain and no TI sources are needed.
 The PIN, PINCC26XX, ClockP and NoRTOS headers come from `include/`, shared with `make
 check`. The model advances time only when the firmware waits (RTC reads, `CPUdelay`,
 flash operations, `Power_idleFunc`); `Power_idleFunc` chooses standby when the radio is
-powered down, and the watchdog counts everywhere except in standby. A reset, a watchdog
+powered down and no `DISALLOW_STANDBY` constraint is held (power constraints are counted per
+id and cleared by `Power_init`), and the watchdog counts everywhere except in standby. A reset, a watchdog
 reset, the bootloader hand-off and deep sleep end the call with a wasm trap, after which
 the test reads the model state.
 
@@ -199,7 +200,11 @@ The tests prove the platform logic against this model:
 - the parking of the unused DIOs by the bootloader and the application, and the release of
   both pad latches;
 - the timing with an LF clock error;
-- the watchdog configuration, its feeding and reset timing;
+- the watchdog configuration, its feeding and reset timing, including the debug window after
+  start (both power constraints held, sleeps fed in 1 s chunks, released after 120 s in the
+  default bring-up build, 30 s with `BOARD_BRINGUP=0`);
+- the bring-up event log (boot banner, debug window, mode and link changes, sleeps and
+  wake-ups, one timestamped line per event, recorded and printed only at scheduled sleeps);
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog
   fed);
 - the bootloader's trial boot and shutdown calls;

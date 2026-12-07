@@ -1,7 +1,8 @@
 /* HOST TEST ONLY. app/main.c compiled for the host model (host_model.c), with exports that
    drive it from tests/verify_mkimage.py: whole loop steps (app_init, app_step) and single
-   platform functions. Built twice by the test: with the default options and with
-   BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0. */
+   platform functions. Built three times by the test: with the default options (bring-up
+   mode), with BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0 (and more), and with
+   BOARD_BRINGUP=0 (the field configuration). */
 #include "host_model.h"
 
 #define main probe_app_main
@@ -51,6 +52,6 @@ HOST_EXPORT(execute) void h_execute(uint32_t kind, uint32_t contact_irq, uint32_
   a.long_sleep = false;
   execute(&a, &h_ev);
 }
-#if BOARD_DEBUG_UART
+#if BOARD_UART_LOG
 HOST_EXPORT(log_msg) void h_log_msg(uint32_t v) { LOG_MSG("test", v); }
 #endif
