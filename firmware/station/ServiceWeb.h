@@ -8,8 +8,9 @@
 #include "WifiConfig.h"
 #include "ProbeBundleStore.h"
 
-// Service Wi-Fi and web page of the station: status, probe bundle upload and update arming
-// (hooks below), network settings, station firmware upload, restart, UART commands.
+// Service Wi-Fi and web page of the station: status, probe bundle upload and update arming,
+// the probe's remote parameters and directives (hooks below), network settings, station
+// firmware upload, restart, UART commands.
 // When Wi-Fi is on is decided by StationService::Policy (ServicePolicy.h, host-tested):
 // from power-up until the probe is first seen, and in service mode (the probe's contact held
 // closed for 60 s) until 10 minutes pass without an authenticated web request. Wi-Fi never
@@ -29,6 +30,8 @@ struct Hooks {
   bool (*bundleEnd)(bool arm, String &message) = nullptr;  // validate, store, optionally arm
   void (*bundleAbort)() = nullptr;
   bool (*arm)(bool on, String &message) = nullptr;     // arm / cancel the probe update
+  // Probe parameter and directive commands (`probe config ...`, `probe reset|awake|sim`): reply text.
+  bool (*probeCommand)(const char *line, String &reply) = nullptr;
 };
 StationService::Policy policy;
 WebServer server(80);
@@ -56,7 +59,11 @@ const char PAGE[] PROGMEM = R"HTML(<!doctype html>
 <label><input id="arm" type="checkbox" checked> Arm the update after upload</label><br><button>Upload probe bundle</button></form>
 <button id="armon">Arm update</button> <button id="armoff">Cancel update</button>
 <p id="bundle-result">The stored bundle stays on the station until it is replaced.</p></section>
-<section><h2>Wi-Fi settings</h2><pre id="network">Loading...</pre>
+<section><h2>Probe parameters</h2><p>Settings of the probe's behaviour, kept on the station and sent to the probe over the radio. The probe keeps them in RAM only: a reset, a battery change or every sleep brings back its built-in values, and the station sends them again when it next hears it. READY is low while the probe does not run them (normally a fraction of a second): change parameters while the machine is not probing. Values out of range are refused here and by the probe.</p>
+<pre id="pstate">Loading...</pre><table id="ptable"></table>
+<button id="pdefaults">All defaults</button> <button id="pretry">Retry</button> <button id="preset">Reset probe</button><br>
+<label>Stay awake <input id="awake" type="number" min="1" max="1800" value="600" style="width:6em"> s</label> <button id="pawake">Stay awake</button> <button id="pawakeoff">End</button>
+<p id="presult">Stay awake keeps the probe out of sleep and standby (a debugger can connect without the reset line); it ends on its own.</p></section><section><h2>Wi-Fi settings</h2><pre id="network">Loading...</pre>
 <form id="wifi"><label>Mode <select id="mode"><option value="ap">Access point</option><option value="sta">Connect to router</option><option value="apsta">Router + access point</option></select></label><br>
 <label>Router SSID <input id="ssid" maxlength="32" autocomplete="off"></label><br>
 <label>Router password <input id="password" type="password" maxlength="64" autocomplete="new-password"></label><br>
@@ -71,7 +78,18 @@ const token='TOKEN_VALUE';let uploading=false;
 function v(x,unit){return x===null||x===undefined?'--':x+unit;}
 function wifi(s){return s.wifi==='service'?'service mode, off after '+Math.ceil(s.serviceLeft/60)+' min without a request':s.wifi==='boot'?'on until the probe is first seen':'off';}
 function ota(s){return s.ota+(s.ota==='transfer'&&s.otaSize?' '+Math.floor(100*s.otaOffset/s.otaSize)+'%':'')+(s.otaResult?', last result: '+s.otaResult:'');}
-function touches(s){const t=s.touches||[];return '<1 ms '+t[0]+', 1-4 ms '+t[1]+', 5-19 ms '+t[2]+', 20-99 ms '+t[3]+', 100 ms+ '+t[4]+(s.shortest===null?'':' (shortest '+(s.shortest?s.shortest+' ms':'<1 ms')+')');}async function refresh(){if(uploading)return;try{const r=await fetch('/status',{cache:'no-store'});const s=await r.json();document.getElementById('status').textContent=`State: ${s.state}${s.lateError?(s.lateLeft?' (late trip: READY again in '+s.lateLeft+' s)':' (late trip: release the probe, READY returns 2 min later)'):''}\nService Wi-Fi: ${wifi(s)}\nProbe: ${s.paired?s.id:'not paired (pairs with the first probe that answers)'}\nFirmware: ${s.fw===null?'unknown until the probe sends HELLO':s.fw}\nBattery: ${s.battery?(s.battery/1000).toFixed(2)+' V':'--'}\nRSSI: station ${v(s.rssi,' dBm')}, probe ${v(s.probeRssi,' dBm')}\nTrigger count: ${s.trig}  Frames: ${s.frames}  Errors: ${s.bad}  Link losses: ${s.losses}\nTouch lengths: ${touches(s)}\nUpdate bundle: ${s.bundle===null?'none':s.bundle}  ${s.armed?'armed':'not armed'}  (${ota(s)})`;}catch(e){document.getElementById('status').textContent='Disconnected. Service Wi-Fi switches off 10 minutes after the last request from this page; hold the probe contact closed for 60 s to turn it on again.';}}
+function touches(s){const t=s.touches||[];return '<1 ms '+t[0]+', 1-4 ms '+t[1]+', 5-19 ms '+t[2]+', 20-99 ms '+t[3]+', 100 ms+ '+t[4]+(s.shortest===null?'':' (shortest '+(s.shortest?s.shortest+' ms':'<1 ms')+')');}async function refresh(){if(uploading)return;try{const r=await fetch('/status',{cache:'no-store'});const s=await r.json();document.getElementById('status').textContent=`State: ${s.state}${s.lateError?(s.lateLeft?' (late trip: READY again in '+s.lateLeft+' s)':' (late trip: release the probe, READY returns 2 min later)'):''}\nService Wi-Fi: ${wifi(s)}\nProbe: ${s.paired?s.id:'not paired (pairs with the first probe that answers)'}\nFirmware: ${s.fw===null?'unknown until the probe sends HELLO':s.fw}\nBattery: ${s.battery?(s.battery/1000).toFixed(2)+' V':'--'}\nRSSI: station ${v(s.rssi,' dBm')}, probe ${v(s.probeRssi,' dBm')}\nTrigger count: ${s.trig}  Frames: ${s.frames}  Errors: ${s.bad}  Link losses: ${s.losses}\nTouch lengths: ${touches(s)}\nUpdate bundle: ${s.bundle===null?'none':s.bundle}  ${s.armed?'armed':'not armed'}  (${ota(s)})`;try{params(s);}catch(e){}}catch(e){document.getElementById('status').textContent='Disconnected. Service Wi-Fi switches off 10 minutes after the last request from this page; hold the probe contact closed for 60 s to turn it on again.';}}
+let prows=[],pbuilt=false;
+async function pcmd(line){const result=document.getElementById('presult');try{const r=await fetch('/probe-command',{method:'POST',headers:{'X-Update-Token':token},body:new URLSearchParams({line})});result.textContent=await r.text();}catch(e){result.textContent='Connection lost.';}}
+function prange(r){return (r[6]?'0 or ':'')+r[4]+'-'+r[5];}
+function params(s){const p=s.params,d=s.directives;if(!p||!d)return;prows=p.rows;document.getElementById('pstate').textContent=`State: ${p.state}${s.setup?' ('+s.setup+', READY low)':''}\nDesired: ${p.desired===null?'defaults':p.desired}  Probe: ${p.probe!==null?p.probe+' '+p.source:p.source==='defaults'?'defaults':'unknown'}  Last revert: ${p.revert===null?'--':p.revert}\nDirectives: reset ${d.reset.state}, stay awake ${d.awake.state}${d.awake.left?' ('+d.awake.left+' s left)':''}, sim ${d.sim.state}`;const t=document.getElementById('ptable');if(!pbuilt){t.innerHTML='<tr><th>Parameter</th><th>Unit</th><th>Desired</th><th>Probe</th><th>Default</th><th>Range</th><th></th></tr>'+p.rows.map((r,i)=>`<tr><td>${r[0]}</td><td>${r[1]}</td><td id="pd${i}"></td><td id="pp${i}"></td><td>${r[3]}</td><td>${prange(r)}</td><td><input id="pv${i}" type="number" min="0" max="65534" style="width:6em"> <button onclick="pset(${i})">Set</button> <button onclick="pdef(${i})">Default</button></td></tr>`).join('');pbuilt=true;}p.rows.forEach((r,i)=>{document.getElementById('pd'+i).textContent=r[2]===null?'default':r[2];document.getElementById('pp'+i).textContent=r[7]===null?'?':r[7];});}
+function pset(i){const v=document.getElementById('pv'+i).value;if(v!=='')pcmd('probe config set '+prows[i][0]+' '+v);}
+function pdef(i){pcmd('probe config default '+prows[i][0]);}
+document.getElementById('pdefaults').onclick=()=>pcmd('probe config default');
+document.getElementById('pretry').onclick=()=>pcmd('probe config retry');
+document.getElementById('preset').onclick=()=>{if(confirm('Restart the probe? READY drops until it is back.'))pcmd('probe reset');};
+document.getElementById('pawake').onclick=()=>pcmd('probe awake '+document.getElementById('awake').value);
+document.getElementById('pawakeoff').onclick=()=>pcmd('probe awake off');
 setInterval(refresh,1000);refresh();
 async function loadWifi(){try{const r=await fetch('/wifi',{cache:'no-store'});if(!r.ok)throw Error('Cannot read Wi-Fi settings');const s=await r.json();document.getElementById('mode').value=s.mode;document.getElementById('ssid').value=s.ssid;document.getElementById('password').placeholder=s.hasPassword?'Saved password (unchanged if left alone)':'No saved password';document.getElementById('network').textContent=`Client: ${s.connected?'connected at '+s.ip:'not connected'}\nAccess point: ${s.ap?'192.168.4.1':'off'}`;}catch(e){document.getElementById('network').textContent=e.message;}}
 loadWifi();
@@ -322,6 +340,17 @@ void begin(void (*safe)(), const Hooks &h) {
     String message;
     const bool ok = hooks.arm && server.hasArg("arm") && hooks.arm(server.arg("arm") == "1", message);
     server.send(ok ? 200 : 400, "text/plain", message.length() ? message : String("Request failed."));
+  });
+  // Probe parameters and directives: the same commands and replies as on the UART. Only these: the
+  // page cannot pair, sleep or update the probe through this route.
+  server.on("/probe-command", HTTP_POST, []() {
+    if (!authorized()) { server.send(403, "text/plain", "Reload the page and retry."); return; }
+    const String line = server.arg("line");
+    const bool allowed = line.startsWith("probe config") || line.startsWith("probe reset") || line.startsWith("probe awake") ||
+                         line.startsWith("probe sim");
+    String reply;
+    const bool ok = allowed && hooks.probeCommand && hooks.probeCommand(line.c_str(), reply);
+    server.send(ok ? 200 : 400, "text/plain", ok ? reply : String("Not a probe parameter command."));
   });
   server.on("/update", HTTP_POST, []() {
     if (!authorized()) { server.send(403, "text/plain", "Reload the page and retry."); return; }

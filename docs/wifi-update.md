@@ -102,9 +102,11 @@ UART commands `probe hold` and `probe sleep` (until `probe wake`; `probe hold` a
 `probe sleep`), during a station firmware update or after a restart is requested (page
 Restart button or UART `wifi reboot`, until the restart), after Wi-Fi or web settings are
 saved (until the restart), while the station writes flash (briefly for the NVS write of a
-pairing change, of `probe latency` / `probe latency off` and of `probe stats save` /
-`probe stats reset`, and while a probe bundle is written), during a probe update, after a late trip (until the probe has been released for
-2 minutes), when the probe link is lost, when the station's radio task has not run for 100 ms,
+pairing change, of `probe latency` / `probe latency off`, of `probe stats save` /
+`probe stats reset` and of a probe parameter change, and while a probe bundle is written), during a probe update, after a late trip (until the probe has been released for
+2 minutes), while the probe does not run the station's probe parameters (state PROBE_SETUP, display
+SETUP: normally a fraction of a second after a wake or a parameter change; also during a parameter
+conflict and while a `probe reset` is pending), when the probe link is lost, when the station's radio task has not run for 100 ms,
 or when the output guard timer is not running (see
 [Link and outputs](probe-link.md#link-and-outputs)).
 
@@ -147,7 +149,22 @@ updates work with it all the same.
 
 Log in as **admin** with the web password (`wifi access` prints it over UART). The page shows
 the probe status (link, firmware, battery, RSSI, counters), the Service Wi-Fi state with the
-time left, probe update, Wi-Fi settings, station firmware update and restart.
+time left, probe update, the probe parameters, Wi-Fi settings, station firmware update and
+restart.
+
+### Probe parameters from the page
+
+The **Probe parameters** section shows every remote setting of the probe (name, unit, the value
+you set, the value the probe runs, its default and the allowed range) and the state (in sync,
+sending, probation, failed, ...). Type a value and press **Set**, or **Default** for one
+parameter; **All defaults** returns the probe to its built-in values, **Retry** pushes again after
+a failure, **Reset probe** restarts it (READY drops until it is back) and **Stay awake** keeps it
+out of sleep and standby for that many seconds (up to 30 minutes, for a debugger). The replies
+are the same texts as on the UART (`probe config ...`, `probe reset`, `probe awake ...`). The
+probe keeps the values in RAM only: a reset, a battery change or every sleep brings back its
+built-in values, and the station sends them again when it next hears it. READY is low until the
+probe reports them, so change parameters while the machine is not probing. See
+[Remote parameters and directives](probe-link.md#remote-parameters-and-directives).
 
 ### Switching off
 
@@ -198,4 +215,4 @@ restart, which follows a successful upload.
 
 Automated host tests cover startup, the probe-detection latch, recovery timeout, loss of signal, update lockout, UART commands, credential validation and display labels. Router connection, fallback access point, Wi-Fi shutdown timing, browser settings and uploads still need testing on the receiver. See [testing status](validation.md).
 
-For the station, host tests cover the service policy (boot window, 60 s gesture on frame end times, idle timer, re-hold, maintenance, outputs independent of Wi-Fi), the reply flag and the probe's fast blink, and a co-simulation of probe and station through service mode, including a probe update from the page and an older probe. The page itself, Wi-Fi on the ESP32 while the probe link runs, and the gesture at the machine still need testing on hardware.
+For the station, host tests cover the service policy (boot window, 60 s gesture on frame end times, idle timer, re-hold, maintenance, outputs independent of Wi-Fi), the reply flag and the probe's fast blink, and a co-simulation of probe and station through service mode, including a probe update from the page and an older probe, and the probe parameters and directives (`StationLink.h` and the co-simulation; the page section and `/probe-command` are not host-tested). The page itself, Wi-Fi on the ESP32 while the probe link runs, and the gesture at the machine still need testing on hardware.

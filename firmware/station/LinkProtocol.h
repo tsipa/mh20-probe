@@ -12,7 +12,8 @@
 //   f[2..5]       probe id (u32 LE): the probe's own id in probe->station frames, the
 //                 target probe id in station->probe frames (WAKE may use LINK_BROADCAST_ID)
 //   f[6]          sequence number of the sender (u8, increments per transmitted frame)
-//   f[7..L-2]     body (type specific, fixed size per type except OTA_DATA)
+//   f[7..L-2]     body (type specific: a minimum size per type, see link_body_len(); OTA_DATA
+//                 and DIRECTIVE carry variable data, HELLO / HEARTBEAT an optional status tail)
 //   f[L-1..L]     CRC-16/CCITT-FALSE over f[0..L-2], high byte first
 // The radios run with hardware CRC, whitening and address filtering disabled. The
 // CC1101 variable-length mode and the CC1310 bVarLen mode both send f[0] as the
@@ -31,6 +32,10 @@
 //   - An unpaired station pairs with any protocol >= LINK_PROTO_MIN_VERSION, also a newer
 //     one: newer probes still accept the frames of older stations, and older stations
 //     decode their frames by the rules above.
+//   - Protocol 4 probes append the 8-byte status tail (link_tail_t) to HELLO and to some
+//     HEARTBEATs; older stations ignore it. A station sends DIRECTIVE and the LINK_R_QUERY
+//     flag only to a probe that has sent a tail: an older probe would drop the unknown frame
+//     type, and a dropped reply leaves its link unrefreshed.
 // HELLO carries the probe's protocol (LINK_PROTO_VERSION of its image).
 #ifndef LINK_PROTOCOL_H
 #define LINK_PROTOCOL_H
@@ -46,8 +51,10 @@ extern "C" {
 #endif
 
 /* ---- Physical layer (both radios must match) ------------------------------------ */
-#define LINK_PROTO_VERSION        3u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
-                                         5-frame TRIGGERED burst, age_us 0xFFFF for a closure found at arming */
+#define LINK_PROTO_VERSION        4u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
+                                         5-frame TRIGGERED burst, age_us 0xFFFF for a closure found at arming;
+                                         4: status tail on HELLO/HEARTBEAT, DIRECTIVE frame, LINK_R_QUERY,
+                                         check-in before sniff */
 #define LINK_PROTO_MIN_VERSION    1u  /* oldest probe protocol a station pairs with and serves */
 #ifndef LINK_FREQ_HZ
 #define LINK_FREQ_HZ              433920000u  /* centre frequency */
@@ -84,12 +91,13 @@ enum {
   LINK_T_SLEEP      = 0x83, /* go back to sniff mode */
   LINK_T_OTA_OFFER  = 0x84, /* an image for the probe's inactive slot */
   LINK_T_OTA_DATA   = 0x85, /* image bytes */
-  LINK_T_OTA_ABORT  = 0x86
+  LINK_T_OTA_ABORT  = 0x86,
+  LINK_T_DIRECTIVE  = 0x87  /* protocol 4: parameters and one-shot commands, only in a reply window */
 };
 
-/* Body sizes (bytes between seq and CRC): what this version sends, and the minimum it
-   accepts (longer bodies are accepted, see Compatibility). OTA_DATA carries
-   4..LINK_OTA_DATA_BODY_MAX. */
+/* Body sizes (bytes between seq and CRC): the minimum a receiver accepts (longer bodies are
+   accepted, see Compatibility); HELLO and HEARTBEAT may carry the status tail as well.
+   OTA_DATA carries 4..LINK_OTA_DATA_BODY_MAX. */
 #define LINK_BODY_HELLO       11u
 #define LINK_BODY_HEARTBEAT    5u
 #define LINK_BODY_TRIGGERED    5u
@@ -105,6 +113,10 @@ enum {
 #define LINK_OTA_CHUNK        48u
 #define LINK_BODY_OTA_DATA_MAX (3u + LINK_OTA_CHUNK)
 #define LINK_BODY_OTA_ABORT    1u
+#define LINK_BODY_DIRECTIVE    2u  /* dir_id, op: the minimum; the op's arguments follow */
+#define LINK_TAIL_LEN          8u  /* status tail (protocol 4), appended to the minimum body */
+#define LINK_BODY_HELLO_TAIL      (LINK_BODY_HELLO + LINK_TAIL_LEN)      /* 19 */
+#define LINK_BODY_HEARTBEAT_TAIL  (LINK_BODY_HEARTBEAT + LINK_TAIL_LEN)  /* 13 */
 
 /* Probe status flags (first body byte of every probe frame). */
 #define LINK_F_CONTACT  0x01u /* contact currently counts as triggered */
@@ -125,6 +137,52 @@ enum {
    keeps the 2-byte body and its air time (3.04 ms; 3.20 ms with flags). A 2-byte ACK means
    "no flags". The probe takes the flags from each ACK it accepts. */
 #define LINK_R_SERVICE   0x01u /* the station's Wi-Fi service mode is on (probe: fast blink) */
+#define LINK_R_QUERY     0x02u /* protocol 4: "send your status tail" (a station that restarted and does
+                                  not know the probe's parameters; older probes ignore the bit) */
+
+/* ---- Status tail and directives (protocol 4) ----------------------------------------------
+   Status tail, 8 bytes appended to a HELLO (always) or to a HEARTBEAT with ACKWIN and without
+   CONTACT that carries a check-in or a pending report:
+     t0 layout   LINK_CFG_LAYOUT the image accepts (0 = no remote parameters)
+     t1-t2       cfg_id u16 LE: ID of the station set in force, 0 = the compiled defaults run
+     t3          cfg_state: bits 0-1 source (LINK_SRC_*), bits 2-4 last revert reason (LINK_RV_*)
+     t4          pflags (LINK_P_*)
+     t5          dir_id of the last directive handled since boot (0 = none)
+     t6          dir_res = (op & 0x0F) << 4 | result (LINK_DR_*)
+     t7          dir_det: RANGE the field index (0 for AWAKE/SIM), UNSUPPORTED LINK_DU_*, else 0
+   A pending report is repeated in every such frame until a station reply follows a frame that
+   carried it: the station replies only to frames it decoded, so no acknowledgement frame is
+   needed. DIRECTIVE body: dir_id (1..255; 0 = ignore, the frame still counts as a reply), op,
+   the op's arguments (longer arguments are accepted, shorter ones give FORMAT). */
+enum { LINK_D_CONFIG = 1, LINK_D_DEFAULTS = 2, LINK_D_RESET = 3, LINK_D_AWAKE = 4, LINK_D_SIM = 5 };
+enum {
+  LINK_DR_NONE = 0, LINK_DR_APPLIED = 1,
+  LINK_DR_ACCEPTED = 2,     /* RESET scheduled: waits for the contact to open and the repeats */
+  LINK_DR_BUSY = 3,         /* precondition not met (contact, repeats, OTA, reboot, trial); nothing changed */
+  LINK_DR_RANGE = 4,        /* a value outside its range or an unknown scenario; nothing changed */
+  LINK_DR_FORMAT = 5,       /* arguments too short; nothing changed */
+  LINK_DR_UNSUPPORTED = 6   /* dir_det: LINK_DU_* */
+};
+enum { LINK_DU_OP = 0, LINK_DU_LAYOUT = 1, LINK_DU_BUILD = 2 };
+enum { LINK_SRC_DEFAULTS = 0, LINK_SRC_PROBATION = 1, LINK_SRC_CONFIRMED = 2 };
+enum { LINK_RV_NONE = 0, LINK_RV_LINK_LOST = 1, LINK_RV_LINK_TIMEOUT = 2, LINK_RV_SLEEP = 3, LINK_RV_DEFAULTS = 4 };
+#define LINK_P_CHECKIN   0x01u /* last frame before a probe-initiated sniff ("anything for me?") */
+#define LINK_P_BOOT      0x02u /* no station reply since reset */
+#define LINK_P_AWAKE     0x04u /* an AWAKE directive runs */
+#define LINK_P_SIM       0x08u /* this image has the contact simulator */
+#define LINK_SIM_RESUME  0xFEu /* SIM argument: resume the scenario cycle; 0..253 select one */
+#define LINK_SIM_STOP    0xFFu /* SIM argument: stop, contact released */
+/* Config block (CONFIG argument, and the station's NVS content): layout, gen, then LINK_CFG_N
+   u16 LE wire values in table order (link_cfg_field); LINK_CFG_DEFAULT = this probe's own
+   compiled default. A new layout number for every change of field set, order or unit (never
+   reused); a default or range change needs none (the probe validates against its own table). */
+#define LINK_CFG_LAYOUT        1u
+#define LINK_CFG_N             9u
+#define LINK_CFG_BLOCK_LEN     (2u + 2u * LINK_CFG_N)  /* 20 */
+#define LINK_CFG_DEFAULT       0xFFFFu
+#define LINK_CFG_PROBATION_US  10000000u  /* a set is proven when the station still answers 10 s after it took effect */
+#define LINK_AWAKE_UNIT_S      10u        /* AWAKE argument unit */
+#define LINK_AWAKE_MAX_UNITS   180u       /* 1800 s, below the 2^31 us reach of a clock difference */
 
 /* SLEEP reasons, OTA_ABORT reasons. */
 enum { LINK_SLEEP_COMMAND = 0, LINK_SLEEP_SHUTDOWN = 1 };
@@ -159,6 +217,13 @@ enum {
 #define LINK_RELEASE_DEBOUNCE_US    2000u    /* contact must stay open this long */
 #define LINK_RELEASED_REPEATS       3u
 #define LINK_TRIAL_CONFIRM_US       120000000u /* unconfirmed image resets after 120 s */
+/* Probe-local defaults, here so that the station's parameter table (link_cfg_field) and
+   probe_default_config() share one value each. */
+#define LINK_PROBE_LED_PERIOD_US          1000000u   /* 1 Hz flash while active, contact open */
+#define LINK_PROBE_LED_PERIOD_CLOSED_US    200000u   /* ~5 Hz while the contact is closed */
+#define LINK_PROBE_LED_PERIOD_SERVICE_US   200000u   /* service mode: 100 ms on, 100 ms off */
+#define LINK_PROBE_SERVICE_BLINK_US     120000000u   /* ... for 2 minutes after each rise of the service flag */
+#define LINK_PROBE_BATTERY_PERIOD_US     60000000u
 #define LINK_STATION_WAKE_GAP_US    3500u    /* station listens between WAKE frames */
 #define LINK_STATION_REPLY_US       1000u    /* target for the station reply start (limit about 1.7 ms, see replyDeadline()) */
 #define LINK_STATION_READY_TIMEOUT_US 350000u /* READY drops without a valid probe frame */
@@ -206,6 +271,7 @@ static inline int link_body_len(uint8_t type) {
     case LINK_T_OTA_OFFER: return LINK_BODY_OTA_OFFER;
     case LINK_T_OTA_DATA: return 0;
     case LINK_T_OTA_ABORT: return LINK_BODY_OTA_ABORT;
+    case LINK_T_DIRECTIVE: return LINK_BODY_DIRECTIVE;
     default: return -1;
   }
 }
@@ -227,9 +293,18 @@ static inline size_t link_finish(uint8_t *f, size_t body_len) {
 }
 
 /* ---- Decoded frame ----------------------------------------------------------------- */
+/* Status tail (protocol 4), see LINK_R_QUERY above for the byte layout. */
+typedef struct {
+  uint8_t layout;
+  uint16_t cfg_id;
+  uint8_t cfg_state, pflags, dir_id, dir_res, dir_det;
+} link_tail_t;
+
 typedef struct {
   uint8_t type, seq;
   uint32_t id;
+  bool has_tail;     /* HELLO / HEARTBEAT long enough to carry the status tail */
+  link_tail_t tail;
   union {
     struct { uint8_t flags, trig_count; uint16_t battery_mv; uint32_t fw_version; uint8_t reset_reason; int8_t rssi; uint8_t proto; } hello;
     struct { uint8_t flags, trig_count; uint16_t battery_mv; int8_t rssi; } heartbeat;
@@ -243,8 +318,14 @@ typedef struct {
     struct { uint8_t slot; uint32_t fw_version, image_size, body_crc32; } ota_offer;
     struct { uint32_t offset; uint8_t len; const uint8_t *data; } ota_data; /* data points into the frame */
     struct { uint8_t reason; } ota_abort;
+    struct { uint8_t dir_id, op, len; const uint8_t *data; } directive;   /* data (len bytes) points into the frame */
   } u;
 } link_msg_t;
+
+static inline void link_get_tail(const uint8_t *t, link_tail_t *out) {
+  out->layout = t[0]; out->cfg_id = link_get16(t + 1); out->cfg_state = t[3]; out->pflags = t[4];
+  out->dir_id = t[5]; out->dir_res = t[6]; out->dir_det = t[7];
+}
 
 /* Validates length, CRC, type and body size. n = bytes available in f (>= f[0] + 1).
    A body longer than the type's minimum is accepted and its extra bytes are ignored (see
@@ -263,14 +344,19 @@ static inline bool link_decode(const uint8_t *f, size_t n, link_msg_t *out) {
   else if (body < (size_t)want) return false;
   const uint8_t *b = f + 1 + LINK_HEADER_LEN;
   out->type = type; out->id = link_get32(f + 2); out->seq = f[6];
+  out->has_tail = false;
   switch (type) {
     case LINK_T_HELLO:
       out->u.hello.flags = b[0]; out->u.hello.trig_count = b[1]; out->u.hello.battery_mv = link_get16(b + 2);
       out->u.hello.fw_version = link_get32(b + 4); out->u.hello.reset_reason = b[8];
-      out->u.hello.rssi = (int8_t)b[9]; out->u.hello.proto = b[10]; break;
+      out->u.hello.rssi = (int8_t)b[9]; out->u.hello.proto = b[10];
+      if (body >= LINK_BODY_HELLO_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HELLO, &out->tail); }
+      break;
     case LINK_T_HEARTBEAT:
       out->u.heartbeat.flags = b[0]; out->u.heartbeat.trig_count = b[1];
-      out->u.heartbeat.battery_mv = link_get16(b + 2); out->u.heartbeat.rssi = (int8_t)b[4]; break;
+      out->u.heartbeat.battery_mv = link_get16(b + 2); out->u.heartbeat.rssi = (int8_t)b[4];
+      if (body >= LINK_BODY_HEARTBEAT_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HEARTBEAT, &out->tail); }
+      break;
     case LINK_T_TRIGGERED:
       out->u.triggered.flags = b[0]; out->u.triggered.trig_count = b[1];
       out->u.triggered.age_us = link_get16(b + 2); out->u.triggered.burst = b[4]; break;
@@ -294,6 +380,9 @@ static inline bool link_decode(const uint8_t *f, size_t n, link_msg_t *out) {
     case LINK_T_OTA_DATA:
       out->u.ota_data.offset = link_get24(b); out->u.ota_data.len = (uint8_t)(body - 3u); out->u.ota_data.data = b + 3; break;
     case LINK_T_OTA_ABORT: out->u.ota_abort.reason = b[0]; break;
+    case LINK_T_DIRECTIVE:
+      out->u.directive.dir_id = b[0]; out->u.directive.op = b[1];
+      out->u.directive.len = (uint8_t)(body - LINK_BODY_DIRECTIVE); out->u.directive.data = b + LINK_BODY_DIRECTIVE; break;
     default: return false;
   }
   return true;
@@ -377,6 +466,108 @@ static inline size_t link_encode_ota_abort(uint8_t *f, uint32_t target, uint8_t 
   uint8_t *b = link_begin(f, LINK_T_OTA_ABORT, target, seq);
   b[0] = reason;
   return link_finish(f, LINK_BODY_OTA_ABORT);
+}
+/* n argument bytes (at most LINK_MAX_LEN - LINK_HEADER_LEN - LINK_CRC_LEN - 2 = 50). */
+static inline size_t link_encode_directive(uint8_t *f, uint32_t target, uint8_t seq, uint8_t dir_id, uint8_t op,
+                                           const uint8_t *args, uint8_t n) {
+  uint8_t *b = link_begin(f, LINK_T_DIRECTIVE, target, seq);
+  b[0] = dir_id; b[1] = op;
+  for (uint8_t i = 0; i < n; ++i) b[LINK_BODY_DIRECTIVE + i] = args[i];
+  return link_finish(f, LINK_BODY_DIRECTIVE + (size_t)n);
+}
+/* f holds a finished HELLO or HEARTBEAT: appends the 8-byte status tail after its body,
+   rewrites the length byte and the CRC, and returns the new total size (L + 1). */
+static inline size_t link_append_tail(uint8_t *f, const link_tail_t *t) {
+  const size_t body = (size_t)f[0] - LINK_HEADER_LEN - LINK_CRC_LEN;
+  uint8_t *p = f + 1 + LINK_HEADER_LEN + body;
+  p[0] = t->layout; link_put16(p + 1, t->cfg_id); p[3] = t->cfg_state; p[4] = t->pflags;
+  p[5] = t->dir_id; p[6] = t->dir_res; p[7] = t->dir_det;
+  return link_finish(f, body + LINK_TAIL_LEN);
+}
+
+/* ---- Remote parameters, layout 1 (protocol 4) -----------------------------------------------
+   Wire index = table order; every value is a u16 in its wire unit, field = value x scale.
+   0xFFFF (LINK_CFG_DEFAULT) means "this probe's compiled default" and is never a valid value.
+   Recovery-path timing (heartbeat, reply windows, sniff, first-link timeout), the slow trigger
+   repeats, trial confirmation, OTA retries and the PHY are never remote: the station's
+   ability to reach the probe cannot be configured away. Ranges keep each field in the regime
+   the code was analysed for (docs/probe-link.md, "Remote parameters and directives").
+   Switches in static inline functions: a translation unit that does not call them emits
+   nothing, so the probe does not link the station's names. */
+typedef struct {
+  uint16_t def, min, max;  /* wire units; def from the LINK_* defaults */
+  bool zero_ok;            /* 0 is allowed and has a meaning of its own (link_cfg_note) */
+  uint32_t scale;          /* 1, 1000 or 1000000: field value = wire value x scale */
+} link_cfg_range_t;
+
+static inline bool link_cfg_field(unsigned i, link_cfg_range_t *r) {
+  r->zero_ok = false;
+  switch (i) {
+    case 0: r->def = (uint16_t)(LINK_PROBE_LINK_TIMEOUT_US / 1000000u); r->min = 5; r->max = 300; r->scale = 1000000u; return true;
+    case 1: r->def = (uint16_t)LINK_TRIGGER_BURST_FRAMES; r->min = 2; r->max = 5; r->scale = 1u; return true;
+    case 2: r->def = (uint16_t)(LINK_RELEASE_DEBOUNCE_US / 1000u); r->min = 1; r->max = 10; r->scale = 1000u; return true;
+    case 3: r->def = (uint16_t)LINK_RELEASED_REPEATS; r->min = 1; r->max = 5; r->scale = 1u; return true;
+    case 4: r->def = (uint16_t)(LINK_PROBE_LED_PERIOD_US / 1000u); r->min = 200; r->max = 10000; r->scale = 1000u; return true;
+    case 5: r->def = (uint16_t)(LINK_PROBE_LED_PERIOD_CLOSED_US / 1000u); r->min = 100; r->max = 2000; r->scale = 1000u; return true;
+    case 6: r->def = (uint16_t)(LINK_PROBE_BATTERY_PERIOD_US / 1000000u); r->min = 10; r->max = 1800; r->scale = 1000000u; return true;
+    case 7: r->def = (uint16_t)(LINK_PROBE_LED_PERIOD_SERVICE_US / 1000u); r->min = 100; r->max = 2000; r->zero_ok = true;
+            r->scale = 1000u; return true;
+    case 8: r->def = (uint16_t)(LINK_PROBE_SERVICE_BLINK_US / 1000000u); r->min = 10; r->max = 1800; r->zero_ok = true;
+            r->scale = 1000000u; return true;
+    default: r->def = r->min = r->max = 0; r->scale = 1u; return false;
+  }
+}
+static inline const char *link_cfg_name(unsigned i) {
+  switch (i) {
+    case 0: return "link_timeout";
+    case 1: return "trigger_burst";
+    case 2: return "release_debounce";
+    case 3: return "release_repeats";
+    case 4: return "led_period";
+    case 5: return "led_closed_period";
+    case 6: return "battery_period";
+    case 7: return "service_blink_period";
+    case 8: return "service_blink_time";
+    default: return "?";
+  }
+}
+static inline const char *link_cfg_unit(unsigned i) {
+  switch (i) {
+    case 0: case 6: case 8: return "s";
+    case 1: case 3: return "frames";
+    default: return "ms";
+  }
+}
+/* Meaning of the value 0 where it is allowed, else NULL. */
+static inline const char *link_cfg_note(unsigned i) {
+  switch (i) {
+    case 7: return "no service blink";
+    case 8: return "while the service flag is set";
+    default: return NULL;
+  }
+}
+static inline bool link_cfg_value_ok(unsigned i, uint16_t v) {
+  link_cfg_range_t r;
+  if (!link_cfg_field(i, &r)) return false;
+  return v == LINK_CFG_DEFAULT || (v == 0u && r.zero_ok) || (v >= r.min && v <= r.max);
+}
+/* Checks a whole block of n bytes: LINK_DR_APPLIED (valid), LINK_DR_UNSUPPORTED (another
+   layout; *det = LINK_DU_LAYOUT), LINK_DR_FORMAT (too short) or LINK_DR_RANGE (*det = the first
+   bad field). Longer blocks are accepted, the extra bytes ignored. */
+static inline uint8_t link_cfg_check(const uint8_t *a, size_t n, uint8_t *det) {
+  *det = 0;
+  if (n < 1u || a[0] != LINK_CFG_LAYOUT) { *det = LINK_DU_LAYOUT; return LINK_DR_UNSUPPORTED; }
+  if (n < LINK_CFG_BLOCK_LEN) return LINK_DR_FORMAT;
+  for (unsigned i = 0; i < LINK_CFG_N; ++i) {
+    if (!link_cfg_value_ok(i, link_get16(a + 2u + 2u * i))) { *det = (uint8_t)i; return LINK_DR_RANGE; }
+  }
+  return LINK_DR_APPLIED;
+}
+/* ID of a block: CRC-16 over its LINK_CFG_BLOCK_LEN bytes; 0 means "the compiled defaults"
+   and is never an ID. */
+static inline uint16_t link_cfg_id(const uint8_t *a) {
+  const uint16_t id = link_crc16(a, LINK_CFG_BLOCK_LEN);
+  return id ? id : (uint16_t)1u;
 }
 
 #ifdef __cplusplus

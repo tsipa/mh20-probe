@@ -21,6 +21,10 @@
 // after the probe's reset is known, and while a late-trip error is latched (closeContact():
 // a trip reported too late, or with no known contact edge, until lateHoldUs after a release). The station is deaf for up to 10.9 ms per
 // OTA_DATA reply, so trip latency during an update would exceed the documented budget.
+// Protocol 4 (remote parameters and directives, docs/probe-link.md): READY is also low while
+// the probe does not run the station's parameter target (its compiled defaults, or the
+// operator's desired set), while that is unknown after a station restart, during a CONFLICT
+// with another station and while a `probe reset` is pending (setupHold()).
 //
 // Time is the free-running 32-bit microsecond counter. All comparisons use signed
 // differences, and every flag that refers to an old timestamp is cleared by poll() when
@@ -71,9 +75,22 @@ struct Config {
   // host tests of the other contact rules use that).
   uint32_t lateUs = LINK_STATION_LATE_US;
   uint32_t lateHoldUs = LINK_STATION_LATE_HOLD_US;
+  // Protocol 4 features: DIRECTIVE, LINK_R_QUERY and the parameter hold of READY. false =
+  // behave like a protocol 3 station (the tests model an older station with it).
+  bool directives = true;
 };
 
 constexpr uint32_t LATENCY_MIN_US = 1000, LATENCY_MAX_US = 60000;
+
+// Remote parameters and directives. Every timer is below 2^31 us; poll() clears the flags
+// that refer to them when they expire.
+constexpr uint8_t SENDS_MAX = 6;                  // transmissions per directive / push episode (30 % loss with margin)
+constexpr uint32_t EXPIRE_US = 120000000u;        // a one-shot not delivered by then is dropped, never run hours late
+constexpr uint8_t QUERY_MAX = 6;                  // ACKs with LINK_R_QUERY before a silent probe counts as protocol 3
+constexpr uint32_t RESTART_WINDOW_US = 600000000u;  // restarts this soon after taking the desired set are strikes
+constexpr uint8_t RESTART_STRIKES = 2;
+constexpr uint32_t OVERRIDE_WINDOW_US = 600000000u; // set changes by someone else this close together
+constexpr uint8_t OVERRIDE_STRIKES = 2;             // ... give CONFLICT (two stations paired to one probe)
 
 enum : uint8_t { RECEIVE = 0, TRANSMIT = 1 };
 struct Action {
@@ -97,7 +114,7 @@ inline uint32_t replyDeadline(uint32_t endUs, uint8_t probeType) {
 // Link part of the display/serial state code (DisplayPanel.h); the sketch adds its
 // platform faults (radio missing, service mode, output guard).
 enum State : uint8_t { ST_NO_LINK = 0, ST_READY = 1, ST_TOUCH = 2, ST_HOLD = 3, ST_SLEEP = 4, ST_PAUSED = 5, ST_UPDATE = 6,
-                      ST_LATE = 7 };
+                      ST_LATE = 7, ST_SETUP = 8 };
 
 enum OtaState : uint8_t { OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED };
 // otaStatus holds the last OTA_RESULT status (LINK_OTA_*) or one of these station verdicts.
@@ -116,7 +133,89 @@ struct Stats {
   // Closures tripped by a later frame of the TRIGGERED burst (burst index > 0): the first one
   // was lost (e.g. sent while the station transmitted), which adds at least one frame time.
   uint32_t firstLost = 0;
+  uint32_t directives = 0;   // DIRECTIVE frames sent
+  uint32_t configs = 0;      // ... of them CONFIG or DEFAULTS
+  uint32_t checkins = 0;     // status tails with LINK_P_CHECKIN (the probe asked before sniff)
+  uint32_t oneWay = 0;       // ... while we were hearing it: our replies had not reached it for a link timeout
+  uint32_t queries = 0;      // ACKs with LINK_R_QUERY
 };
+
+// The operator's desired parameter set, one fixed-size versioned NVS blob (namespace
+// "probe-cfg", key "desired"), written only on operator commands. block is the CONFIG
+// argument as sent: layout, gen, LINK_CFG_N u16 LE values, LINK_CFG_DEFAULT = the probe's own
+// default. gen only perturbs the ID (link_cfg_id()) so that a multi-field CRC clash with the
+// previous desired set or the probe's set cannot fake convergence.
+struct DesiredConfig {
+  static constexpr uint32_t MAGIC = 0x31474643u;  // "CFG1": layout of this NVS blob
+  uint32_t magic = MAGIC;
+  // Layout 1, gen 0, every value the probe's default. Spelled out (no constructor), so a Link is
+  // constant-initialized: a global one needs no run-time constructor.
+  uint8_t block[LINK_CFG_BLOCK_LEN] = {uint8_t(LINK_CFG_LAYOUT), 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                       0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  uint8_t reserved[4] = {};
+  uint16_t value(unsigned i) const { return link_get16(block + 2 + 2 * i); }
+  void set(unsigned i, uint16_t v) { link_put16(block + 2 + 2 * i, v); }
+  bool isDefault() const {
+    for (unsigned i = 0; i < LINK_CFG_N; ++i) if (value(i) != LINK_CFG_DEFAULT) return false;
+    return true;
+  }
+  // Magic, layout, reserved bytes and every value in range: anything else (another version,
+  // an interrupted write) gives the probe's defaults.
+  bool valid() const {
+    if (magic != MAGIC || block[0] != LINK_CFG_LAYOUT) return false;
+    for (unsigned i = 0; i < sizeof reserved; ++i) if (reserved[i]) return false;
+    for (unsigned i = 0; i < LINK_CFG_N; ++i) if (!link_cfg_value_ok(i, value(i))) return false;
+    return true;
+  }
+};
+static_assert(sizeof(DesiredConfig) == 28, "stored as an NVS blob: change MAGIC with the layout");
+static_assert(LINK_CFG_BLOCK_LEN == 20, "DesiredConfig::block initializer: one 0xFF pair per field");
+
+// Parameter sync (docs/probe-link.md, "Station"). The target is what the probe must run: the
+// desired set, or its compiled defaults (nothing set, or after a failure mark), or nothing
+// to enforce (unknown, older probe, other layout on its defaults, conflict).
+enum ParamTarget : uint8_t { PT_NONE, PT_DESIRED, PT_DEFAULTS };
+// Failure marks; all but NO_ANSWER and DEFAULTS_FAILED (retried at the probe's next HELLO)
+// stay until the operator changes a value or gives `probe config retry`. RAM only: a station
+// restart allows at most one more attempt.
+enum ParamMark : uint8_t { PM_NONE, PM_NO_ANSWER, PM_LINK, PM_RESTART, PM_REJECTED, PM_LAYOUT, PM_CONFLICT, PM_DEFAULTS_FAILED };
+// What the operator sees (paramState()).
+enum ParamState : uint8_t {
+  PS_DISABLED, PS_UNKNOWN, PS_OLD_PROTO, PS_OLD_LAYOUT, PS_DEFAULTS, PS_PENDING, PS_SENT, PS_PROBATION, PS_IN_SYNC,
+  PS_FAILED_NO_ANSWER, PS_FAILED_LINK, PS_FAILED_RESTART, PS_REJECTED, PS_LAYOUT, PS_CONFLICT, PS_UNKNOWN_SET
+};
+// One-shot directive slots (RESET, AWAKE, SIM), one each; a new command replaces the old one.
+enum SlotIndex : uint8_t { SLOT_RESET = 0, SLOT_AWAKE = 1, SLOT_SIM = 2, SLOTS = 3 };
+enum SlotState : uint8_t {
+  SL_NONE, SL_PENDING, SL_SENT, SL_ACCEPTED, SL_RUNNING,                       // not final
+  SL_DONE, SL_ENDED, SL_FAILED, SL_REJECTED, SL_UNSUPPORTED, SL_EXPIRED, SL_CANCELLED  // final
+};
+enum SetupReason : uint8_t { SU_NONE, SU_READING, SU_SENDING, SU_CONFLICT, SU_RESET, SU_UNKNOWN_SET };
+enum EventKind : uint8_t { EV_NONE, EV_PARAM, EV_SLOT };
+
+struct Slot {
+  uint8_t state = SL_NONE, id = 0, tries = 0, result = 0, det = 0;
+  uint8_t arg = 0;               // AWAKE: units of LINK_AWAKE_UNIT_S; SIM: scenario / LINK_SIM_*
+  bool stamped = false;          // issuedUs set by the next feed() / poll() (apply() has no clock)
+  uint32_t issuedUs = 0, untilUs = 0;  // untilUs: the estimated end of a RUNNING AWAKE
+};
+struct ParamSync {
+  uint8_t mark = PM_NONE, markField = 0;
+  uint8_t sends = 0;             // pushes towards the current target in this episode
+  uint8_t target = PT_NONE;      // the target the episode belongs to (a change starts a new one)
+  uint16_t lastSentId = 0;       // ID of the last CONFIG sent since this station started
+  uint16_t watchId = 0;          // a set of ours seen on probation: its LINK_LOST revert is a failure
+  bool matched = false;          // the probe was seen running the target
+  bool suspect = false; uint32_t suspectUntil = 0; uint8_t restartStrikes = 0;
+  bool overrideTimer = false; uint32_t overrideUntil = 0; uint8_t overrideStrikes = 0;
+  uint8_t shown = 0xFF;          // paramState() at the last event check
+};
+struct Inflight {  // at most one directive on the air
+  bool on = false;
+  uint8_t id = 0, op = 0;
+  uint16_t cfgId = 0;   // CONFIG: the ID the probe must report
+};
+struct LastEvent { uint8_t kind = EV_NONE, op = 0, id = 0, state = 0, result = 0, det = 0; };
 
 // How long the contact stayed closed (closed_ms of the RELEASED frames: from the closing
 // edge to the release that stayed open), to spot electrical noise on the machine: noise shows
@@ -157,6 +256,11 @@ struct ProbeInfo {
   uint16_t batteryMv = 0;
   int8_t rssi = LINK_RSSI_NONE;       // last probe frame, measured by the station
   int8_t probeRssi = LINK_RSSI_NONE;  // last station frame, as reported by the probe
+  // Protocol 4: the last status tail (tailKnown), or the probe is known to have none
+  // (oldKnown: a HELLO without it, a frame without RFLAGS, or QUERY_MAX unanswered queries).
+  bool tailKnown = false, oldKnown = false;
+  link_tail_t tail = {};
+  uint8_t queries = 0;                // ACKs with LINK_R_QUERY since the last HELLO
 };
 
 enum Command : uint8_t {
@@ -164,42 +268,123 @@ enum Command : uint8_t {
   CMD_HELP, CMD_STATUS, CMD_SLEEP, CMD_WAKE, CMD_HOLD, CMD_PAIR, CMD_UPDATE, CMD_UPDATE_OFF,
   CMD_LATENCY, CMD_LATENCY_OFF, CMD_INVALID,
   CMD_STATS_SAVE,   // the sketch writes the touch statistics to NVS now
-  CMD_STATS_RESET   // clears the touch statistics (the sketch writes them at once)
+  CMD_STATS_RESET,  // clears the touch statistics (the sketch writes them at once)
+  CMD_CONFIG_SHOW,     // `probe config`: the parameter table
+  CMD_CONFIG_SET,      // arg = field << 16 | value (validated by parse())
+  CMD_CONFIG_DEFAULT,  // arg = field, 0xFF = all
+  CMD_CONFIG_RETRY,    // clears the failure marks: push again
+  CMD_CONFIG_ERROR,    // a `probe config` line with an error (ParsedCommand::error)
+  CMD_RESET,           // RESET directive
+  CMD_AWAKE,           // arg = units of LINK_AWAKE_UNIT_S (0 = end now)
+  CMD_SIM              // arg = scenario 0..253, LINK_SIM_RESUME or LINK_SIM_STOP
 };
-enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID };
+enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID, RES_UNCHANGED };
+// Errors of `probe config set|default` (ParsedCommand::error).
+enum ConfigError : uint8_t { CE_NONE, CE_UNKNOWN_NAME, CE_NOT_A_NUMBER, CE_OUT_OF_RANGE, CE_MISSING_VALUE };
 
 inline bool sameText(const char *a, const char *b) {
   while (*a && *a == *b) { ++a; ++b; }
   return *a == *b;
 }
-// UART command line ("probe ..."). arg receives the latency budget for CMD_LATENCY.
-inline Command parseCommand(const char *line, uint32_t &arg) {
-  arg = 0;
-  for (const char *p = "probe"; *p; ++p, ++line) if (*line != *p) return CMD_NONE;
-  if (!*line) return CMD_HELP;
-  if (*line++ != ' ') return CMD_NONE;
-  if (sameText(line, "help")) return CMD_HELP;
-  if (sameText(line, "status")) return CMD_STATUS;
-  if (sameText(line, "sleep")) return CMD_SLEEP;
-  if (sameText(line, "wake")) return CMD_WAKE;
-  if (sameText(line, "hold")) return CMD_HOLD;
-  if (sameText(line, "pair")) return CMD_PAIR;
-  if (sameText(line, "update")) return CMD_UPDATE;
-  if (sameText(line, "update off")) return CMD_UPDATE_OFF;
-  if (sameText(line, "latency off")) return CMD_LATENCY_OFF;
-  if (sameText(line, "stats save")) return CMD_STATS_SAVE;
-  if (sameText(line, "stats reset")) return CMD_STATS_RESET;
-  const char *p = "latency ";
-  while (*p && *line == *p) { ++p; ++line; }
-  if (*p || !*line) return CMD_INVALID;
-  uint32_t v = 0;
-  for (int digits = 0; *line; ++line, ++digits) {
-    if (*line < '0' || *line > '9' || digits >= 6) return CMD_INVALID;
-    v = v * 10u + uint32_t(*line - '0');
+// s starts with word w: the rest of s, else nullptr.
+inline const char *afterWord(const char *s, const char *w) {
+  while (*w && *s == *w) { ++s; ++w; }
+  return *w ? nullptr : s;
+}
+inline unsigned textLen(const char *s) {
+  unsigned n = 0;
+  while (s[n]) ++n;
+  return n;
+}
+// Field index of the parameter named by the word at s (up to a space or the end), or 0xFF.
+inline uint8_t fieldByName(const char *s) {
+  for (unsigned i = 0; i < LINK_CFG_N; ++i) {
+    const char *r = afterWord(s, link_cfg_name(i));
+    if (r && (*r == ' ' || !*r)) return uint8_t(i);
   }
-  if (v < LATENCY_MIN_US || v > LATENCY_MAX_US) return CMD_INVALID;
-  arg = v;
-  return CMD_LATENCY;
+  return 0xFF;
+}
+// Decimal number of at most maxDigits digits filling the rest of s: 0 ok, 1 not a number,
+// 2 too many digits.
+inline int parseDecimal(const char *s, unsigned maxDigits, uint32_t &v) {
+  v = 0;
+  unsigned n = 0;
+  for (; *s; ++s, ++n) {
+    if (*s < '0' || *s > '9') return 1;
+    if (n < maxDigits) v = v * 10u + uint32_t(*s - '0');
+  }
+  return !n ? 1 : n > maxDigits ? 2 : 0;
+}
+
+struct ParsedCommand {
+  Command cmd = CMD_NONE;
+  uint32_t arg = 0;
+  uint8_t field = 0xFF;          // CMD_CONFIG_*: the parameter (0xFF: none / all)
+  uint8_t error = CE_NONE;       // CMD_CONFIG_ERROR
+  uint32_t value = 0;            // the value given (CE_OUT_OF_RANGE; 0xFFFFFFFF: more than 7 digits)
+  const char *token = nullptr;   // the name or value text the error is about (points into the line)
+};
+
+// The rest of a `probe config set ` line: name and value, validated against the table.
+inline void parseConfigSet(ParsedCommand &r, const char *s) {
+  r.cmd = CMD_CONFIG_ERROR;
+  r.token = s;
+  r.field = fieldByName(s);
+  if (r.field == 0xFF) { r.error = CE_UNKNOWN_NAME; return; }
+  s += textLen(link_cfg_name(r.field));
+  if (!*s || !s[1]) { r.error = CE_MISSING_VALUE; return; }
+  r.token = ++s;  // after the space fieldByName() found
+  uint32_t v = 0;
+  const int bad = parseDecimal(s, 7, v);
+  r.value = bad == 2 ? 0xFFFFFFFFu : v;
+  if (bad == 1) r.error = CE_NOT_A_NUMBER;
+  else if (bad == 2 || v >= LINK_CFG_DEFAULT || !link_cfg_value_ok(r.field, uint16_t(v))) r.error = CE_OUT_OF_RANGE;
+  else { r.cmd = CMD_CONFIG_SET; r.arg = uint32_t(r.field) << 16 | v; }
+}
+
+// UART command line ("probe ..."): the command and its argument (CMD_LATENCY: the budget).
+inline ParsedCommand parse(const char *line) {
+  ParsedCommand r;
+  for (const char *p = "probe"; *p; ++p, ++line) if (*line != *p) return r;
+  if (!*line) { r.cmd = CMD_HELP; return r; }
+  if (*line++ != ' ') return r;
+  static const struct { const char *text; Command cmd; } words[] = {
+    {"help", CMD_HELP}, {"status", CMD_STATUS}, {"sleep", CMD_SLEEP}, {"wake", CMD_WAKE}, {"hold", CMD_HOLD},
+    {"pair", CMD_PAIR}, {"update", CMD_UPDATE}, {"update off", CMD_UPDATE_OFF}, {"latency off", CMD_LATENCY_OFF},
+    {"stats save", CMD_STATS_SAVE}, {"stats reset", CMD_STATS_RESET}, {"reset", CMD_RESET},
+    {"config", CMD_CONFIG_SHOW}, {"config retry", CMD_CONFIG_RETRY}};
+  for (const auto &w : words) if (sameText(line, w.text)) { r.cmd = w.cmd; return r; }
+  r.cmd = CMD_INVALID;
+  const char *a;
+  if (sameText(line, "config default")) { r.cmd = CMD_CONFIG_DEFAULT; r.arg = 0xFF; return r; }
+  if ((a = afterWord(line, "config default ")) != nullptr) {
+    r.token = a;
+    const uint8_t f = fieldByName(a);
+    if (f == 0xFF || a[textLen(link_cfg_name(f))]) { r.cmd = CMD_CONFIG_ERROR; r.error = CE_UNKNOWN_NAME; }
+    else { r.cmd = CMD_CONFIG_DEFAULT; r.arg = f; r.field = f; }
+    return r;
+  }
+  if (sameText(line, "config set")) { r.cmd = CMD_CONFIG_ERROR; r.error = CE_MISSING_VALUE; return r; }
+  if ((a = afterWord(line, "config set ")) != nullptr) { parseConfigSet(r, a); return r; }
+  uint32_t v = 0;
+  if ((a = afterWord(line, "awake ")) != nullptr) {
+    if (sameText(a, "off")) { r.cmd = CMD_AWAKE; r.arg = 0; }
+    else if (!parseDecimal(a, 4, v) && v >= 1 && v <= LINK_AWAKE_UNIT_S * LINK_AWAKE_MAX_UNITS) {
+      r.cmd = CMD_AWAKE; r.arg = (v + LINK_AWAKE_UNIT_S - 1) / LINK_AWAKE_UNIT_S;  // rounded up
+    }
+  } else if ((a = afterWord(line, "sim ")) != nullptr) {
+    if (sameText(a, "on")) { r.cmd = CMD_SIM; r.arg = LINK_SIM_RESUME; }
+    else if (sameText(a, "off")) { r.cmd = CMD_SIM; r.arg = LINK_SIM_STOP; }
+    else if (!parseDecimal(a, 3, v) && v < LINK_SIM_RESUME) { r.cmd = CMD_SIM; r.arg = v; }
+  } else if ((a = afterWord(line, "latency ")) != nullptr) {
+    if (!parseDecimal(a, 6, v) && v >= LATENCY_MIN_US && v <= LATENCY_MAX_US) { r.cmd = CMD_LATENCY; r.arg = v; }
+  }
+  return r;
+}
+inline Command parseCommand(const char *line, uint32_t &arg) {
+  const ParsedCommand p = parse(line);
+  arg = p.arg;
+  return p.cmd;
 }
 
 // Stores a pairing change as two separate NVS writes, save(key, value, isBool) -> ok, for the
@@ -230,7 +415,7 @@ class Link {
   bool paired = false;
   uint32_t pairedId = 0;
   uint32_t pairGeneration = 0;  // increments on every pairing change (sketch saves to NVS)
-  bool sleepMode = false;       // `probe sleep`: answer SLEEP, stop waking
+  bool sleepMode = false;       // `probe sleep`: answer SLEEP, stop waking (both paused by awakeOverride())
   bool hold = false;            // `probe hold`: keep the probe linked, outputs inactive
   bool suspended = false;       // station maintenance: no WAKE
   bool service = false;         // Wi-Fi service mode on: LINK_R_SERVICE in every ACK to a LINK_F_RFLAGS frame
@@ -247,10 +432,29 @@ class Link {
   // The last reply was an ACK to a contact-open HEARTBEAT: the probe sends nothing for
   // about 100 ms unless the contact closes, so the sketch may recalibrate the radio.
   bool lastReplyQuiet = false;
+  // Remote parameters and directives (protocol 4). The desired set belongs to the station (one
+  // station = one machine = one probe): unpairing keeps it, begin() clears it and the sketch
+  // restores it from NVS (setDesired()).
+  DesiredConfig desired;
+  uint16_t desiredId = 0;        // link_cfg_id(desired.block); 0 while every value is the default
+  uint32_t cfgGeneration = 0;    // operator changes of desired (the sketch saves them to NVS)
+  uint32_t eventGeneration = 0;  // directive or parameter state changes (the sketch prints lastEvent)
+  LastEvent lastEvent;
+  ParamSync ps;
+  Slot slot[SLOTS];
+  Inflight inflight;
+  uint8_t nextId = 1;            // next dir_id; seeded from the probe's report, never 0 or its last id
+  bool idSeeded = false;
 
   void begin(const Config &c = Config()) {
     *this = Link();
     cfg = c;
+  }
+  // Desired set restored from NVS at boot (does not change cfgGeneration): invalid data (another
+  // blob version, an interrupted write, a value out of range) gives the probe's defaults.
+  void setDesired(const DesiredConfig &d) {
+    desired = d.valid() ? d : DesiredConfig();
+    desiredId = desired.isDefault() ? 0 : link_cfg_id(desired.block);
   }
   // Pairing restored from NVS at boot (does not change pairGeneration). Id 0 is never a
   // pairing (the probe avoids it, and an interrupted NVS update could leave it behind).
@@ -294,7 +498,9 @@ class Link {
   bool updating() const {
     return otaState == OTA_TRANSFER || otaState == OTA_VERIFY || (probe.flags & LINK_F_OTA);
   }
-  bool ready(uint32_t now) const { return linked(now) && !hold && !sleepMode && !updating() && !lateError; }
+  bool ready(uint32_t now) const {
+    return linked(now) && !hold && !sleepMode && !updating() && !lateError && !setupHold();
+  }
   State state(uint32_t now) const {
     const bool isLinked = linked(now);
     if (hold && isLinked) return ST_HOLD;
@@ -302,8 +508,93 @@ class Link {
     if (sleepMode) return ST_SLEEP;
     if (isLinked && lateError) return ST_LATE;
     if (isLinked && updating()) return ST_UPDATE;
+    if (isLinked && setupHold()) return ST_SETUP;
     if (suspended) return ST_PAUSED;
     return ST_NO_LINK;
+  }
+
+  // ---- Remote parameters (docs/probe-link.md, "Station") ------------------------------------
+  uint8_t probeSource() const { return probe.tail.cfg_state & 3u; }
+  uint8_t probeRevert() const { return (probe.tail.cfg_state >> 2) & 7u; }
+  bool failMark() const {
+    return ps.mark == PM_NO_ANSWER || ps.mark == PM_LINK || ps.mark == PM_RESTART || ps.mark == PM_REJECTED ||
+           ps.mark == PM_LAYOUT;
+  }
+  // What the probe must run. A set the station cannot read (another layout) is replaced by the
+  // layout-independent DEFAULTS; a failure mark falls back to the defaults as well.
+  uint8_t target() const {
+    if (!cfg.directives || probe.oldKnown || !probe.tailKnown) return PT_NONE;
+    if (probe.tail.layout != LINK_CFG_LAYOUT) return probeSource() == LINK_SRC_DEFAULTS ? PT_NONE : PT_DEFAULTS;
+    if (ps.mark == PM_CONFLICT) return PT_NONE;
+    if (desiredId && !failMark()) return PT_DESIRED;
+    return PT_DEFAULTS;
+  }
+  bool paramMatch() const {
+    switch (target()) {
+      case PT_DESIRED: return probeSource() != LINK_SRC_DEFAULTS && probe.tail.cfg_id == desiredId;
+      case PT_DEFAULTS: return probeSource() == LINK_SRC_DEFAULTS;
+      default: return true;
+    }
+  }
+  // A protocol 4 probe whose parameters we do not know yet (a station restart without its
+  // HELLO): asked with LINK_R_QUERY.
+  bool paramsUnknown() const {
+    return cfg.directives && !probe.tailKnown && !probe.oldKnown && (probe.flags & LINK_F_RFLAGS);
+  }
+  bool resetPending() const {
+    const uint8_t s = slot[SLOT_RESET].state;
+    return s == SL_PENDING || s == SL_SENT || s == SL_ACCEPTED;
+  }
+  // `probe awake <s>` given under `probe sleep`: the station wakes the probe and answers ACK
+  // instead of SLEEP while that AWAKE is on its way or runs; once it is over (or cancelled,
+  // expired, refused) the operator's sleep mode applies again and SLEEP goes out in the next
+  // window. `probe awake off` never wakes a sleeping probe.
+  bool awakeOverride() const {
+    const Slot &s = slot[SLOT_AWAKE];
+    return s.arg && (s.state == SL_PENDING || s.state == SL_SENT || s.state == SL_RUNNING);
+  }
+  // READY is held while the probe does not run the target (also while it is unknown and while
+  // a push is on its way: the 6.24 ms CONFIG reply is a latency hazard), in CONFLICT, and while a
+  // RESET is pending (the reboot drops the link and re-arms the input). Compiled defaults are
+  // the known-good state every reset and sniff returns to: READY stays high on them, also
+  // after a failure mark.
+  bool setupHold() const {
+    return paramsUnknown() || (target() != PT_NONE && !paramMatch()) || ps.mark == PM_CONFLICT || resetPending();
+  }
+  uint8_t setupReason() const {
+    if (!setupHold()) return SU_NONE;
+    if (resetPending()) return SU_RESET;
+    if (ps.mark == PM_CONFLICT) return SU_CONFLICT;
+    if (paramsUnknown()) return SU_READING;
+    if (ps.sends >= SENDS_MAX || ps.mark == PM_DEFAULTS_FAILED) return SU_UNKNOWN_SET;
+    return SU_SENDING;
+  }
+  uint8_t paramState() const {
+    if (!cfg.directives) return PS_DISABLED;
+    if (probe.oldKnown) return PS_OLD_PROTO;
+    if (!probe.tailKnown) return PS_UNKNOWN;
+    const uint8_t t = target();
+    if (t == PT_NONE) return ps.mark == PM_CONFLICT ? PS_CONFLICT : PS_OLD_LAYOUT;
+    const bool m = paramMatch();
+    if (!m && (ps.sends >= SENDS_MAX || ps.mark == PM_DEFAULTS_FAILED)) return PS_UNKNOWN_SET;
+    switch (ps.mark) {
+      case PM_NO_ANSWER: return PS_FAILED_NO_ANSWER;
+      case PM_LINK: return PS_FAILED_LINK;
+      case PM_RESTART: return PS_FAILED_RESTART;
+      case PM_REJECTED: return PS_REJECTED;
+      case PM_LAYOUT: return PS_LAYOUT;
+      default: break;
+    }
+    if (!m) return ps.sends ? PS_SENT : PS_PENDING;
+    if (t == PT_DEFAULTS) return PS_DEFAULTS;
+    return probeSource() == LINK_SRC_PROBATION ? PS_PROBATION : PS_IN_SYNC;
+  }
+  // Seconds left of a RUNNING AWAKE (an estimate: the probe's clock decides).
+  uint32_t awakeLeftUs(uint32_t now) const {
+    const Slot &s = slot[SLOT_AWAKE];
+    if (s.state != SL_RUNNING) return 0;
+    const int32_t d = since(s.untilUs, now);
+    return d > 0 ? uint32_t(d) : 0u;
   }
   bool contact(uint32_t now) const {
     if (tripPending && !reached(now, tripAt)) return false;
@@ -333,12 +624,14 @@ class Link {
     rxHold = false;
     link_msg_t m;
     if (!f || !n || !link_decode(f, n, &m)) { ++stats.framesBad; return act; }
-    if (!link_from_probe(m.type) || !accept(m)) { ++stats.foreign; return act; }
+    if (!link_from_probe(m.type)) { otherStation(m, endUs); ++stats.foreign; return act; }
+    if (!accept(m)) { ++stats.foreign; return act; }
     ++stats.framesOk;
     // After READY dropped (no frame for readyTimeoutUs) trig_count is not compared with
     // the old value: the probe may have restarted from 0 with its HELLO lost in a WAKE
     // collision, and a closure missed while unlinked is stale anyway (READY was low).
     const bool fresh = !linked(endUs);
+    otaAtFrame = otaState;  // before this frame's OTA bookkeeping (restart strikes ignore the update's reboot)
     hasRx = wasLinked = true;
     lastRxUs = endUs;
     wakingNow = false;  // any valid frame from the paired probe stops the WAKE cycle
@@ -350,15 +643,22 @@ class Link {
         const auto &h = m.u.hello;
         probe.versionKnown = true; probe.fwVersion = h.fw_version; probe.batteryMv = h.battery_mv;
         probe.probeRssi = h.rssi; probe.proto = h.proto; probe.resetReason = h.reset_reason;
-        if (otaState == OTA_VERIFY && h.fw_version != info.fw_version) fail(OTA_ST_OLD_VERSION);
+        // A HELLO means "restarted" (resync the count, the OTA verdict, the touch counting) only
+        // without a status tail (protocol 1-3 send it at boot and wake only), with BOOT, or after
+        // the link lapsed (a wake). A protocol 4 probe also sends one in every slot while it is
+        // unlinked under a stay-awake (our replies stopped reaching it): that probe did not
+        // restart, so its trig_count is compared like a HEARTBEAT's and a closure missed in full
+        // still trips (with the late-trip error).
+        const bool restarted = fresh || !m.has_tail || (m.tail.pflags & LINK_P_BOOT);
+        if (otaState == OTA_VERIFY && restarted && h.fw_version != info.fw_version) fail(OTA_ST_OLD_VERSION);
         // Back with the bundle version: the transfer completed and all three OTA_RESULT OK
         // were lost. Judge it as after OK (otaSlot is the slot of the last request).
         else if (otaState == OTA_TRANSFER && h.fw_version == info.fw_version) { otaState = OTA_VERIFY; otaStatus = LINK_OTA_OK; verifyRestarted = true; }
         else if (otaState == OTA_TRANSFER) fail(OTA_ST_RESTARTED);
         else if (otaState == OTA_OFFERED) otaState = OTA_IDLE;
-        verify(flags, true);
-        statusContact(endUs, flags, h.trig_count, true);  // the probe (re)started: resync
-        touchKnown = false;  // a restarted probe counts from 0 again: its next RELEASED is new
+        verify(flags, restarted);
+        statusContact(endUs, flags, h.trig_count, restarted);
+        if (restarted) touchKnown = false;  // a restarted probe counts from 0 again: its next RELEASED is new
         break;
       }
       case LINK_T_HEARTBEAT:
@@ -408,7 +708,8 @@ class Link {
     lateRelease(endUs);
     // The probe left OTA mode without a result we heard (timeout, contact closure).
     if (otaState == OTA_TRANSFER && m.type != LINK_T_OTA_RESULT && !(flags & LINK_F_OTA)) otaState = OTA_IDLE;
-    if (flags & LINK_F_ACKWIN) reply(m.type, m.seq, rssi, endUs);
+    const bool boot = params(m, flags, endUs, fresh);
+    if (flags & LINK_F_ACKWIN) reply(m.type, m.seq, rssi, endUs, boot);
     return act;
   }
 
@@ -433,6 +734,7 @@ class Link {
     if (tripRecent && reached(now, lastTripAt + cfg.minTripUs)) tripRecent = false;
     if (lateTimer && reached(now, lateClearAt)) lateError = lateTimer = false;
     if (rxHold && reached(now, rxHoldUntil)) rxHold = false;
+    directiveTimers(now);
     const bool isLinked = linked(now);
     if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; }
     wasLinked = isLinked;
@@ -443,7 +745,7 @@ class Link {
       ++stats.txTimeouts;
       nextWakeAt = now;
     }
-    if (hasRx || suspended || sleepMode) { wakingNow = false; return act; }
+    if (hasRx || suspended || (sleepMode && !awakeOverride())) { wakingNow = false; return act; }
     if (!wakingNow) { wakingNow = true; nextWakeAt = now; }
     if (rxHold || !reached(now, nextWakeAt)) return act;
     act.len = uint8_t(link_encode_wake(act.frame, paired ? pairedId : LINK_BROADCAST_ID, seq++));
@@ -466,13 +768,25 @@ class Link {
     if (holding) at(holdUntil);
     if (lateTimer) at(lateClearAt);
     if (hasRx) at(lastRxUs + (linked(now) ? cfg.readyTimeoutUs : cfg.rewakeUs));
+    for (uint8_t i = 0; i < SLOTS; ++i) {
+      const Slot &s = slot[i];
+      if (!s.stamped) continue;
+      if (expires(i)) at(s.issuedUs + EXPIRE_US);
+      else if (s.state == SL_RUNNING) at(s.untilUs);
+    }
     return best;
   }
 
   // ---- Operator commands ----------------------------------------------------------------
   Result apply(Command c, uint32_t arg) {
     switch (c) {
-      case CMD_SLEEP: sleepMode = true; hold = false; return RES_OK;
+      case CMD_SLEEP: {  // the later command wins over a stay-awake: SLEEP goes out in the next window
+        sleepMode = true; hold = false;
+        const uint8_t a = slot[SLOT_AWAKE].state;
+        if (a == SL_PENDING || a == SL_SENT) setSlot(SLOT_AWAKE, SL_CANCELLED);
+        else if (a == SL_RUNNING) setSlot(SLOT_AWAKE, SL_ENDED);  // the SLEEP ends it on the probe
+        return RES_OK;
+      }
       case CMD_WAKE: sleepMode = false; hold = false; return RES_OK;
       case CMD_HOLD: hold = true; sleepMode = false; return RES_OK;
       case CMD_PAIR: unpair(); return RES_OK;
@@ -482,9 +796,34 @@ class Link {
       case CMD_LATENCY_OFF: setLatency(false, 0); return RES_OK;
       case CMD_STATS_SAVE: return RES_OK;  // the sketch's NVS write
       case CMD_STATS_RESET: touches = TouchStats(); ++touchGeneration; return RES_OK;
-      case CMD_HELP: case CMD_STATUS: return RES_INFO;
+      case CMD_HELP: case CMD_STATUS: case CMD_CONFIG_SHOW: return RES_INFO;
+      case CMD_CONFIG_SET: return setValue(arg >> 16, uint16_t(arg));
+      case CMD_CONFIG_DEFAULT: {
+        if (arg != 0xFF) return setValue(arg, uint16_t(LINK_CFG_DEFAULT));
+        if (desired.isDefault()) return RES_UNCHANGED;
+        DesiredConfig d;
+        commitDesired(d);
+        return RES_OK;
+      }
+      case CMD_CONFIG_RETRY:
+        if (ps.mark == PM_NONE && ps.sends < SENDS_MAX) return RES_INFO;  // nothing to retry
+        clearMarks();
+        return RES_OK;
+      case CMD_RESET: return command(SLOT_RESET, 0);
+      case CMD_AWAKE: return command(SLOT_AWAKE, arg);  // sleep mode stays: see awakeOverride()
+      case CMD_SIM: return command(SLOT_SIM, arg);
       default: return RES_INVALID;
     }
+  }
+  // One parameter of the desired set (LINK_CFG_DEFAULT = the probe's default). The same value
+  // again changes nothing (no gen, no NVS write).
+  Result setValue(uint32_t field, uint16_t v) {
+    if (field >= LINK_CFG_N || !link_cfg_value_ok(field, v)) return RES_INVALID;
+    if (desired.value(field) == v) return RES_UNCHANGED;
+    DesiredConfig d = desired;
+    d.set(field, v);
+    commitDesired(d);
+    return RES_OK;
   }
   // Arming also forgets a failed update of the same bundle.
   Result arm() {
@@ -519,6 +858,9 @@ class Link {
   uint32_t lateClearAt = 0;
   bool touchKnown = false;                 // touchTrig: trig_count of the last closure in touches
   uint8_t touchTrig = 0;
+  uint8_t otaAtFrame = OTA_IDLE;           // otaState when the frame being fed arrived
+  bool bootRun = false;                    // HELLOs with BOOT since the probe last showed it heard us
+  uint8_t bootSeq = 0;                     // ... seq of the last one
 
   void forget() {
     probe = ProbeInfo();
@@ -527,6 +869,327 @@ class Link {
     contactState = tripPending = holding = tripRecent = holdRun = false;
     lateTimer = false;  // a late-trip error stays; its wait restarts at the next frame showing the contact open
     if (otaState != OTA_DONE && otaState != OTA_FAILED) otaState = OTA_IDLE;
+    // Directives and parameter sync belong to the probe; the desired set stays (the station's).
+    for (Slot &s : slot) s = Slot();
+    inflight = Inflight();
+    ps = ParamSync();
+    idSeeded = false; nextId = 1;
+    bootRun = false;
+  }
+
+  // ---- Remote parameters and directives (protocol 4) ------------------------------------------
+  // The desired set changed by the operator: a new gen if needed, new ID, failure marks gone.
+  void commitDesired(DesiredConfig d) {
+    if (d.isDefault()) {
+      d.block[1] = 0;
+    } else {
+      // gen: the smallest value whose ID differs from the previous desired ID and from the
+      // set the probe runs, so a multi-field CRC clash cannot fake convergence. A single field
+      // change never needs it (CRC-16 detects every burst of 16 bits or less).
+      const uint16_t probeSet = probe.tailKnown && probeSource() != LINK_SRC_DEFAULTS ? probe.tail.cfg_id : 0;
+      for (unsigned g = 0; g < 256; ++g) {
+        d.block[1] = uint8_t(g);
+        const uint16_t id = link_cfg_id(d.block);
+        if (id != desiredId && id != probeSet) break;
+      }
+    }
+    desired = d;
+    desiredId = d.isDefault() ? 0 : link_cfg_id(d.block);
+    ++cfgGeneration;
+    clearMarks();
+  }
+  void clearMarks() {
+    const uint8_t t = ps.target, shown = ps.shown;
+    const uint16_t lastSent = ps.lastSentId;
+    ps = ParamSync();
+    ps.target = t; ps.shown = shown; ps.lastSentId = lastSent;
+    retarget();
+  }
+  void setMark(uint8_t mark, uint8_t field) {
+    ps.mark = mark; ps.markField = field;
+    ps.matched = false;
+  }
+  // A new target starts a new push episode with its own budget.
+  void retarget() {
+    const uint8_t t = target();
+    if (t != ps.target) { ps.target = t; ps.sends = 0; ps.matched = false; }
+  }
+  // Every status frame of the paired probe (after the contact and OTA bookkeeping, before the
+  // reply): status tail, parameter bookkeeping, judging of the directive in flight. Returns
+  // whether the frame is a HELLO with BOOT (reply() sends no RESET to it).
+  bool params(const link_msg_t &m, uint8_t flags, uint32_t now, bool fresh) {
+    stamp(now);
+    const bool hello = m.type == LINK_T_HELLO, status = hello || m.type == LINK_T_HEARTBEAT;
+    const bool tail = m.has_tail && (flags & LINK_F_RFLAGS);
+    // BOOT = no station reply since reset. The probe repeats its HELLO until a reply reaches it,
+    // so a HELLO with BOOT and a later seq than the last one is the same boot (our reply was
+    // lost). A new reset: a seq that did not move on (a reset starts again at 0), or BOOT after
+    // the probe had shown that it heard us (a HEARTBEAT, a tail without BOOT). The seq is
+    // compared as a signed 8-bit difference, so a one-way run of repeated HELLOs longer than 255
+    // frames (about 8 wakes) does not look like a reset when the seq wraps. A RESET is never
+    // sent during such a run (reply()), so its reboot always comes after a frame without BOOT.
+    const bool boot = hello && tail && (m.tail.pflags & LINK_P_BOOT);
+    const bool reboot = boot && (!bootRun || int8_t(uint8_t(m.seq - bootSeq)) <= 0);
+    if (boot) { bootRun = true; bootSeq = m.seq; }
+    else if (m.type == LINK_T_HEARTBEAT || (hello && tail)) bootRun = false;
+    if (!(flags & LINK_F_RFLAGS) || (hello && !m.has_tail)) {
+      setOld();
+    } else if (tail) {
+      probe.tailKnown = true; probe.oldKnown = false; probe.tail = m.tail;
+      if (!idSeeded) { nextId = uint8_t(m.tail.dir_id + 1u); idSeeded = true; }
+      if (m.tail.pflags & LINK_P_CHECKIN) { ++stats.checkins; if (!fresh) ++stats.oneWay; }
+    } else if (status && (flags & LINK_F_ACKWIN) && !(flags & LINK_F_CONTACT) && !probe.tailKnown &&
+               probe.queries >= QUERY_MAX) {
+      setOld();  // a protocol 4 probe would have answered the queries in this window
+    }
+    if (hello) probe.queries = 0;
+    retarget();
+    if (tail) bookkeeping(m, now, fresh, reboot);
+    judge(m, flags, now, boot, reboot);
+    retarget();
+    noteParamState();
+    return boot;
+  }
+  void setOld() {
+    if (!probe.oldKnown) {
+      probe.tail = link_tail_t();
+      // A one-shot the operator gave before the probe turned out to be protocol 1-3 can never
+      // be sent or judged: unsupported at once, so a pending RESET does not hold READY low
+      // until its expiry while nothing will happen.
+      for (uint8_t i = 0; i < SLOTS; ++i) {
+        Slot &s = slot[i];
+        if (s.state == SL_PENDING || s.state == SL_SENT || s.state == SL_ACCEPTED) {
+          s.result = LINK_DR_UNSUPPORTED; s.det = LINK_DU_OP;
+          setSlot(i, SL_UNSUPPORTED);
+        } else if (s.state == SL_RUNNING) {
+          setSlot(i, SL_ENDED);
+        }
+      }
+      inflight.on = false;
+    }
+    probe.oldKnown = true; probe.tailKnown = false;
+  }
+  // Set changes by someone else (bookkeeping()) and frames of another station (otherStation()):
+  // OVERRIDE_STRIKES of them within OVERRIDE_WINDOW_US give CONFLICT.
+  void overrideStrike(uint32_t now) {
+    if (!ps.overrideTimer) { ps.overrideTimer = true; ps.overrideUntil = now + OVERRIDE_WINDOW_US; ps.overrideStrikes = 0; }
+    if (++ps.overrideStrikes >= OVERRIDE_STRIKES) setMark(PM_CONFLICT, 0);
+  }
+  // A valid station frame for our probe: we never hear our own transmissions, so another station
+  // is paired to it. Its replies prove to the probe that its pending report was delivered, so a
+  // tail we missed may never be repeated and our view of the probe's parameters (and READY) may
+  // be stale: counted as a set change by someone else. A station that missed the probe's frame
+  // did not transmit in that window, so it hears the other station's reply. WAKE is sent blind
+  // (a paired station out of the probe's range repeats it): no evidence of replies.
+  void otherStation(const link_msg_t &m, uint32_t now) {
+    if (!paired || m.id != pairedId || m.type == LINK_T_WAKE || !cfg.directives || !probe.tailKnown ||
+        ps.mark == PM_CONFLICT)
+      return;
+    stamp(now);
+    overrideStrike(now);
+    retarget();
+    noteParamState();
+  }
+  void bookkeeping(const link_msg_t &m, uint32_t now, bool fresh, bool reboot) {
+    const link_tail_t &t = m.tail;
+    const uint8_t src = t.cfg_state & 3u, reason = (t.cfg_state >> 2) & 7u;
+    if (reboot) {
+      // Restart strike: a reset that is not a power-on (a battery change), not our RESET and
+      // not an update's reboot, soon after the probe took our desired set (or while that set
+      // was on its way: a crash while applying it). Evaluated before the RESET slot reacts.
+      const uint8_t rs = slot[SLOT_RESET].state;
+      const bool ours = rs == SL_SENT || rs == SL_ACCEPTED;
+      const bool ota = otaAtFrame == OTA_OFFERED || otaAtFrame == OTA_TRANSFER || otaAtFrame == OTA_VERIFY;
+      const bool taking = inflight.on && inflight.op == LINK_D_CONFIG;
+      if ((ps.suspect || taking) && m.u.hello.reset_reason != 0 && !ours && !ota && ps.mark != PM_RESTART) {
+        if (!ps.suspect) { ps.suspect = true; ps.suspectUntil = now + RESTART_WINDOW_US; }
+        if (++ps.restartStrikes >= RESTART_STRIKES) setMark(PM_RESTART, 0);
+      }
+      ps.watchId = 0;
+    }
+    // A set of ours on probation is watched: reverted by a link loss before it was proven, it
+    // broke the link. Only the station that saw it on probation in this boot judges (after a
+    // machine power cycle the LINK_LOST is ignored and the set pushed once more).
+    if (src == LINK_SRC_PROBATION && ps.lastSentId && t.cfg_id == ps.lastSentId) ps.watchId = t.cfg_id;
+    else if (src == LINK_SRC_CONFIRMED && t.cfg_id == ps.watchId) ps.watchId = 0;
+    else if (src == LINK_SRC_DEFAULTS && ps.watchId) {
+      if (reason == LINK_RV_LINK_LOST && ps.watchId == desiredId) setMark(PM_LINK, 0);
+      ps.watchId = 0;
+    }
+    retarget();
+    const bool match = paramMatch();
+    if (!match) {
+      // The probe left the target without a sniff revert or a reboot: we push only towards the
+      // target, so another station changed it.
+      if (ps.matched && !(t.pflags & LINK_P_BOOT) && (src != LINK_SRC_DEFAULTS || reason == LINK_RV_DEFAULTS))
+        overrideStrike(now);
+      ps.matched = false;
+    } else {
+      ps.sends = 0;
+      if (!ps.matched && target() == PT_DESIRED && ps.lastSentId == desiredId) {
+        ps.suspect = true; ps.suspectUntil = now + RESTART_WINDOW_US;
+      }
+      ps.matched = true;
+    }
+    // A new probe session (after a wake or a restart) gets one more episode.
+    if (m.type == LINK_T_HELLO && (fresh || reboot)) {
+      if (ps.mark == PM_NO_ANSWER || ps.mark == PM_DEFAULTS_FAILED) ps.mark = PM_NONE;
+      ps.sends = 0;
+    }
+    Slot &a = slot[SLOT_AWAKE];
+    if (a.state == SL_RUNNING && !(t.pflags & LINK_P_AWAKE)) setSlot(SLOT_AWAKE, SL_ENDED);
+  }
+  // The directive in flight is judged at the next eligible frame: a HELLO or HEARTBEAT with a
+  // reply window and the contact open (the probe puts a pending report in every such frame),
+  // or a HELLO with BOOT (reboot evidence). Without its result there, it was lost. A frame we
+  // did not hear judges nothing, so a lost result never causes a resend.
+  void judge(const link_msg_t &m, uint8_t flags, uint32_t now, bool boot, bool reboot) {
+    const bool status = m.type == LINK_T_HELLO || m.type == LINK_T_HEARTBEAT;
+    if (reboot) {
+      // A RESET sent at least once (always to a frame without BOOT) is done by any later reboot,
+      // also one after a send judged lost (PENDING again): the probe restarted after the command.
+      // Never sent: the boot may be older than the command (BOOT lasts until a station reply).
+      const Slot &r = slot[SLOT_RESET];
+      if ((r.state == SL_PENDING || r.state == SL_SENT || r.state == SL_ACCEPTED) && r.tries) {
+        setSlot(SLOT_RESET, SL_DONE);
+        if (inflight.on && inflight.op == LINK_D_RESET) inflight.on = false;
+      }
+      if (slot[SLOT_AWAKE].state == SL_RUNNING) setSlot(SLOT_AWAKE, SL_ENDED);
+    }
+    if (!inflight.on || !status || !(reboot || ((flags & LINK_F_ACKWIN) && !(flags & LINK_F_CONTACT)))) return;
+    inflight.on = false;
+    const uint8_t op = inflight.op;
+    const uint8_t res = m.tail.dir_res & 0x0Fu, det = m.tail.dir_det;
+    const bool mine = !boot && m.has_tail && m.tail.dir_id == inflight.id && (m.tail.dir_res >> 4) == op &&
+                      !(op == LINK_D_CONFIG && res == LINK_DR_APPLIED && m.tail.cfg_id != inflight.cfgId);
+    if (op == LINK_D_CONFIG || op == LINK_D_DEFAULTS) {
+      if (mine && (res == LINK_DR_RANGE || res == LINK_DR_FORMAT)) setMark(PM_REJECTED, det);
+      else if (mine && res == LINK_DR_UNSUPPORTED) setMark(PM_LAYOUT, det);
+      // APPLIED: the tail showed the new state; BUSY and lost: pushed again, counted in sends.
+      if (ps.sends >= SENDS_MAX && ps.mark == PM_NONE && !paramMatch())
+        setMark(target() == PT_DESIRED ? PM_NO_ANSWER : PM_DEFAULTS_FAILED, 0);
+      return;
+    }
+    const uint8_t i = uint8_t(op - LINK_D_RESET);
+    if (i >= SLOTS) return;
+    Slot &s = slot[i];
+    if (!mine) { retry(i, LINK_DR_NONE, now); return; }  // lost (also an AWAKE / SIM a reboot discarded)
+    s.result = res; s.det = det;
+    switch (res) {
+      case LINK_DR_APPLIED:
+        if (i == SLOT_AWAKE && s.arg) { s.untilUs = now + uint32_t(s.arg) * LINK_AWAKE_UNIT_S * 1000000u; setSlot(i, SL_RUNNING); }
+        else setSlot(i, i == SLOT_AWAKE ? SL_ENDED : SL_DONE);
+        break;
+      case LINK_DR_ACCEPTED: setSlot(i, SL_ACCEPTED); break;
+      case LINK_DR_BUSY: retry(i, LINK_DR_BUSY, now); break;
+      case LINK_DR_RANGE: case LINK_DR_FORMAT: setSlot(i, SL_REJECTED); break;
+      case LINK_DR_UNSUPPORTED: setSlot(i, SL_UNSUPPORTED); break;
+      default: retry(i, LINK_DR_NONE, now); break;
+    }
+  }
+  // Send again (same id) while the budget and the time last, else FAILED (result: BUSY or no
+  // answer) or EXPIRED. A RESET judged lost late (after a long closure) is not sent again then.
+  void retry(uint8_t i, uint8_t why, uint32_t now) {
+    Slot &s = slot[i];
+    if (s.stamped && reached(now, s.issuedUs + EXPIRE_US)) { setSlot(i, SL_EXPIRED); return; }
+    if (s.tries < SENDS_MAX) { s.state = SL_PENDING; return; }
+    s.result = why;
+    setSlot(i, SL_FAILED);
+  }
+  void setSlot(uint8_t i, uint8_t state) {
+    Slot &s = slot[i];
+    if (s.state == state) return;
+    s.state = state;
+    if (inflight.on && inflight.op == LINK_D_RESET + i && state >= SL_DONE) inflight.on = false;
+    if (state < SL_ACCEPTED) return;  // sending is no news
+    lastEvent = LastEvent();
+    lastEvent.kind = EV_SLOT; lastEvent.op = uint8_t(LINK_D_RESET + i); lastEvent.id = s.id; lastEvent.state = state;
+    lastEvent.result = s.result; lastEvent.det = s.det;
+    ++eventGeneration;
+  }
+  // Operator command for a one-shot slot: replaces any older state of the slot (an older one in
+  // flight is no longer judged, its result could not be told from the new one's).
+  Result command(uint8_t i, uint32_t arg) {
+    if (!cfg.directives || probe.oldKnown) return RES_INVALID;  // the probe could not take it
+    if (inflight.on && inflight.op == LINK_D_RESET + i) inflight.on = false;
+    slot[i] = Slot();
+    slot[i].state = SL_PENDING; slot[i].arg = uint8_t(arg);
+    return RES_OK;
+  }
+  // Time stamps for commands given since the last feed() / poll(), then expiry: nothing runs
+  // EXPIRE_US after the command, a RUNNING AWAKE ends at its estimate.
+  void stamp(uint32_t now) {
+    for (Slot &s : slot) if (!s.stamped && s.state != SL_NONE) { s.stamped = true; s.issuedUs = now; }
+  }
+  // Which slot states the expiry ends. A RESET that may be armed on the probe (sent and not
+  // judged lost, or accepted while the contact is closed) never expires: the probe would still
+  // reboot after its release, with READY high again and the contact input not watched during
+  // the boot. It ends at the reboot (DONE), or when an eligible frame shows it lost (retry():
+  // EXPIRED then if it is too late). Only CONTACT frames or no frames at all keep it waiting.
+  bool expires(uint8_t i) const {
+    const uint8_t s = slot[i].state;
+    return s == SL_PENDING || (i != SLOT_RESET && (s == SL_SENT || s == SL_ACCEPTED));
+  }
+  void directiveTimers(uint32_t now) {
+    stamp(now);
+    for (uint8_t i = 0; i < SLOTS; ++i) {
+      const Slot &s = slot[i];
+      if (expires(i) && reached(now, s.issuedUs + EXPIRE_US)) setSlot(i, SL_EXPIRED);
+      else if (s.state == SL_RUNNING && reached(now, s.untilUs)) setSlot(i, SL_ENDED);
+    }
+    if (ps.suspect && reached(now, ps.suspectUntil)) { ps.suspect = false; ps.restartStrikes = 0; }
+    if (ps.overrideTimer && reached(now, ps.overrideUntil)) { ps.overrideTimer = false; ps.overrideStrikes = 0; }
+  }
+  // An event line for the operator when the parameter state settles or fails.
+  void noteParamState() {
+    const uint8_t s = paramState();
+    if (s == ps.shown) return;
+    const uint8_t was = ps.shown;
+    ps.shown = s;
+    const bool settled = (s == PS_IN_SYNC || s == PS_DEFAULTS) && (was == PS_PENDING || was == PS_SENT || was == PS_PROBATION);
+    if (!settled && s < PS_FAILED_NO_ANSWER) return;
+    lastEvent = LastEvent();
+    lastEvent.kind = EV_PARAM; lastEvent.state = s; lastEvent.det = ps.markField;
+    ++eventGeneration;
+  }
+  // Ids: one per command for all its resends, never 0 and never the probe's last reported one,
+  // so a stale result after a station restart cannot be taken for a new directive.
+  uint8_t takeId() {
+    uint8_t id = nextId;
+    while (!id || (probe.tailKnown && id == probe.tail.dir_id)) ++id;
+    nextId = uint8_t(id + 1u);
+    return id;
+  }
+  bool directiveEligible(uint8_t type) const {
+    return cfg.directives && probe.tailKnown && !probe.oldKnown && (type == LINK_T_HELLO || type == LINK_T_HEARTBEAT) &&
+           !(probe.flags & (LINK_F_CONTACT | LINK_F_OTA | LINK_F_TRIAL)) && !contactState &&
+           otaState != OTA_TRANSFER && otaState != OTA_VERIFY && !inflight.on;
+  }
+  bool pushWanted() const { return target() != PT_NONE && !paramMatch() && ps.sends < SENDS_MAX; }
+  void sendSlot(uint8_t i) {
+    Slot &s = slot[i];
+    if (!s.id) s.id = takeId();
+    ++s.tries;
+    const uint8_t op = uint8_t(LINK_D_RESET + i);
+    const uint8_t arg[1] = {s.arg};
+    act.len = uint8_t(link_encode_directive(act.frame, pairedId, seq++, s.id, op, arg, i == SLOT_RESET ? 0 : 1));
+    inflight.on = true; inflight.id = s.id; inflight.op = op; inflight.cfgId = 0;
+    setSlot(i, SL_SENT);
+    ++stats.directives;
+  }
+  void push() {
+    const uint8_t id = takeId();
+    if (target() == PT_DESIRED) {
+      act.len = uint8_t(link_encode_directive(act.frame, pairedId, seq++, id, LINK_D_CONFIG, desired.block,
+                                              uint8_t(LINK_CFG_BLOCK_LEN)));
+      ps.lastSentId = desiredId;
+      inflight.op = LINK_D_CONFIG; inflight.cfgId = desiredId;
+    } else {
+      act.len = uint8_t(link_encode_directive(act.frame, pairedId, seq++, id, LINK_D_DEFAULTS, nullptr, 0));
+      inflight.op = LINK_D_DEFAULTS; inflight.cfgId = 0;
+    }
+    inflight.on = true; inflight.id = id;
+    ++ps.sends; ++stats.directives; ++stats.configs;
   }
 
   // Paired probe only; unpaired, the first HELLO of a supported protocol pairs (also a newer
@@ -547,8 +1210,9 @@ class Link {
   }
 
   // ---- Contact --------------------------------------------------------------------------
-  // HELLO and HEARTBEAT: closed with CONTACT or a new trig_count, open otherwise. HELLO
-  // and the first frame after READY dropped resync the count instead of comparing it.
+  // HELLO and HEARTBEAT: closed with CONTACT or a new trig_count, open otherwise. The HELLO of
+  // a restarted probe and the first frame after READY dropped resync the count instead of
+  // comparing it.
   void statusContact(uint32_t now, uint8_t flags, uint8_t trigCount, bool resync) {
     const bool counted = probe.trigKnown && !resync && trigCount != probe.trigCount;
     lateUnseen(trigCount);
@@ -592,7 +1256,7 @@ class Link {
     }
   }
   // A latched late-trip error waits for a release of its own. A trig_count that changed without
-  // a closure seen here (the first frame after the link lapsed, a HELLO: resynced, not counted)
+  // a closure seen here (the first frame after the link lapsed, a restart's HELLO: resynced, not counted)
   // means the probe closed and released while we could not hear it: that release time is
   // unknown, so the wait restarts from this frame (lateRelease() re-arms it at its end).
   void lateUnseen(uint8_t trigCount) {
@@ -626,16 +1290,42 @@ class Link {
   }
 
   // ---- Replies and OTA ------------------------------------------------------------------
-  void reply(uint8_t type, uint8_t ackSeq, int8_t rssi, uint32_t now) {
-    if (sleepMode) {
+  // Priority: an operator's one-shot (RESET > AWAKE > SIM: an AWAKE or SIM sent before a RESET
+  // would be lost by it), SLEEP (not while awakeOverride()), OTA_OFFER, the parameter push
+  // (pointless before sniff or an update's reboot, which both restore the defaults), ACK. One
+  // DIRECTIVE per window and one in flight; never to a closure, OTA or trial frame (a new image
+  // is confirmed by a plain ACK, not by a directive that exercises new code in the same step).
+  // A pending RESET answers no HELLO with BOOT (boot): the probe has not heard us since its last
+  // reset, and if it rebooted at once and its next HELLO were lost, a later HELLO of the new boot
+  // could not be told from a repeat of the old one, so judge() would count the RESET lost and
+  // send it again (a second reboot). That window gets a plain ACK, which ends BOOT on the probe;
+  // the RESET goes out in its next window. Nothing else goes first: an AWAKE, SIM or push would
+  // be undone by the reset, and SLEEP would swallow it.
+  void reply(uint8_t type, uint8_t ackSeq, int8_t rssi, uint32_t now, bool boot) {
+    const bool eligible = directiveEligible(type);
+    const bool resetWaits = eligible && boot && slot[SLOT_RESET].state == SL_PENDING;
+    int pending = -1;
+    for (uint8_t i = 0; eligible && !resetWaits && pending < 0 && i < SLOTS; ++i) if (slot[i].state == SL_PENDING) pending = i;
+    if (pending >= 0) {
+      sendSlot(uint8_t(pending));
+    } else if (sleepMode && !resetWaits && !awakeOverride()) {
       act.len = uint8_t(link_encode_sleep(act.frame, pairedId, seq++, LINK_SLEEP_COMMAND));
       ++stats.sleeps;
-    } else if (offerWanted()) {
+    } else if (!resetWaits && offerWanted()) {
       offer();
+    } else if (eligible && !resetWaits && pushWanted()) {
+      push();
     } else {
       // Reply flags only to a frame whose probe accepts the 3-byte body (LINK_F_RFLAGS;
       // protocol 1 probes never set it). probe.flags are those of the frame answered.
-      const uint8_t rflags = service && (probe.flags & LINK_F_RFLAGS) ? uint8_t(LINK_R_SERVICE) : uint8_t(0);
+      uint8_t rflags = 0;
+      if (probe.flags & LINK_F_RFLAGS) {
+        if (service) rflags |= LINK_R_SERVICE;
+        if (cfg.directives && !probe.tailKnown && !probe.oldKnown && probe.queries < QUERY_MAX) {
+          rflags |= LINK_R_QUERY;
+          ++probe.queries; ++stats.queries;
+        }
+      }
       act.len = uint8_t(link_encode_ack_flags(act.frame, pairedId, seq++, rssi, ackSeq, rflags));
       ++stats.acks;
       lastReplyQuiet = type == LINK_T_HEARTBEAT && !contactState && !(probe.flags & LINK_F_OTA);
@@ -711,8 +1401,9 @@ class Link {
   //   old slot            the old image still runs (its reset waits while the contact is
   //                       closed) or runs again after a rollback. Only the second is a
   //                       failure, so it counts once the probe is known to have restarted:
-  //                       a HELLO, or the first frame after READY dropped (a trial lasts up
-  //                       to 120 s, a rollback through three of them about 6 minutes).
+  //                       a HELLO of a restarted probe (see feed()), or the first frame after
+  //                       READY dropped (a trial lasts up to 120 s, a rollback through three
+  //                       of them about 6 minutes).
   // The slot decides, not the version, which only HELLO carries: the first frame heard from
   // a restarted probe may be a TRIGGERED or RELEASED instead of its HELLO.
   void verify(uint8_t flags, bool restarted) {

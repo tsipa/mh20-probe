@@ -69,6 +69,76 @@ def abort(target, seq=0, reason=0):
     return frame(OTA_ABORT, target, seq, [reason])
 
 
+# ---- Protocol 4: status tail, DIRECTIVE, remote parameters (docs/probe-link.md) ---------------
+PROTO = 4
+DIRECTIVE = 0x87
+R_QUERY = 0x02  # ACK reply flag: "send your status tail"
+D_CONFIG, D_DEFAULTS, D_RESET, D_AWAKE, D_SIM = 1, 2, 3, 4, 5
+DR_NONE, DR_APPLIED, DR_ACCEPTED, DR_BUSY, DR_RANGE, DR_FORMAT, DR_UNSUPPORTED = range(7)
+DU_OP, DU_LAYOUT, DU_BUILD = 0, 1, 2
+SRC_DEFAULTS, SRC_PROBATION, SRC_CONFIRMED = 0, 1, 2
+RV_NONE, RV_LINK_LOST, RV_LINK_TIMEOUT, RV_SLEEP, RV_DEFAULTS = range(5)
+P_CHECKIN, P_BOOT, P_AWAKE, P_SIM = 1, 2, 4, 8
+SIM_RESUME, SIM_STOP = 0xFE, 0xFF
+CFG_LAYOUT, CFG_DEFAULT, PROBATION_US = 1, 0xFFFF, 10_000_000
+AWAKE_UNIT_S, AWAKE_MAX_UNITS = 10, 180
+TAIL_LEN = 8
+# Parameter table, layout 1: (name, unit, default, min, max, zero_ok, scale, probe_config_t word).
+CFG = (
+    ('link_timeout', 's', 30, 5, 300, False, 1_000_000, 7),
+    ('trigger_burst', 'frames', 5, 2, 5, False, 1, 8),
+    ('release_debounce', 'ms', 2, 1, 10, False, 1000, 11),
+    ('release_repeats', 'frames', 3, 1, 5, False, 1, 12),
+    ('led_period', 'ms', 1000, 200, 10000, False, 1000, 14),
+    ('led_closed_period', 'ms', 200, 100, 2000, False, 1000, 15),
+    ('battery_period', 's', 60, 10, 1800, False, 1_000_000, 16),
+    ('service_blink_period', 'ms', 200, 100, 2000, True, 1000, 18),
+    ('service_blink_time', 's', 120, 10, 1800, True, 1_000_000, 19),
+)
+CFG_INDEX = {c[0]: i for i, c in enumerate(CFG)}
+
+
+def cfg_value_ok(i, v):
+    _, _, _, lo, hi, zero_ok, _, _ = CFG[i]
+    return v == CFG_DEFAULT or (v == 0 and zero_ok) or lo <= v <= hi
+
+
+def cfg_block(gen=0, layout=CFG_LAYOUT, **fields):
+    """CONFIG argument: layout, gen, 9 x u16 LE (unnamed fields 0xFFFF = the probe's default)."""
+    vals = [CFG_DEFAULT] * len(CFG)
+    for k, v in fields.items():
+        vals[CFG_INDEX[k]] = v
+    return bytes([layout, gen]) + struct.pack('<9H', *vals)
+
+
+def cfg_id(block):
+    """CRC-16 over the 20-byte block; 0 is reserved for "the compiled defaults"."""
+    c = crc16(bytes(block[:20]))
+    return c or 1
+
+
+def tail(layout=CFG_LAYOUT, cfg_id=0, src=SRC_DEFAULTS, reason=RV_NONE, pflags=0, dir_id=0, op=0, res=0, det=0):
+    return bytes([layout]) + struct.pack('<H', cfg_id) + bytes([src | reason << 2, pflags, dir_id,
+                                                                (op & 15) << 4 | res, det])
+
+
+def hello(ident, seq=0, flags=F_RFLAGS | F_ACKWIN, trig=0, battery=3000, fw=0x01000001, reset=0, rssi=RSSI_NONE,
+          proto=PROTO, tail_bytes=None):
+    body = struct.pack('<BBHIBbB', flags, trig, battery, fw, reset, rssi, proto) + (tail_bytes or b'')
+    return frame(HELLO, ident, seq, body)
+
+
+def heartbeat(ident, seq=0, flags=F_RFLAGS, trig=0, battery=3000, rssi=-60, tail_bytes=None):
+    return frame(HEARTBEAT, ident, seq, struct.pack('<BBHb', flags, trig, battery, rssi) + (tail_bytes or b''))
+
+
+def directive(target, seq=0, dir_id=1, op=D_CONFIG, args=b''):
+    return frame(DIRECTIVE, target, seq, bytes([dir_id, op]) + bytes(args))
+
+
+encode_directive = directive
+
+
 _PROBE_BODY = {
     HELLO: ('<BBHIBbB', ('flags', 'trig', 'battery', 'fw', 'reset', 'rssi', 'proto')),
     HEARTBEAT: ('<BBHb', ('flags', 'trig', 'battery', 'rssi')),
@@ -76,15 +146,17 @@ _PROBE_BODY = {
     RELEASED: ('<BBHBH', ('flags', 'trig', 'closed_ms', 'repeat', 'age')),  # protocol 3: + age_us
     OTA_RESULT: ('<BBI', ('flags', 'status', 'fw')),
 }
+_TAIL_NAMES = ('layout', 'cfg_id', 'cfg_state', 'pflags', 'dir_id', 'dir_res', 'dir_det')
 
 
 def decode(f):
-    """Decodes a probe -> station frame; asserts length, CRC and body size."""
+    """Decodes a probe -> station frame; asserts length, CRC and body size (HELLO and HEARTBEAT
+    exactly the minimum or the minimum plus the 8-byte status tail: has_tail, tail fields)."""
     f = bytes(f)
     n = f[0]
     assert 8 <= n <= 60 and len(f) == n + 1, f.hex()
     assert crc16(f[:n - 1]) == (f[n - 1] << 8 | f[n]), 'bad CRC ' + f.hex()
-    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6]}
+    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'has_tail': False}
     body = f[7:n - 1]
     if f[1] == OTA_REQ:
         assert len(body) == 9
@@ -92,9 +164,34 @@ def decode(f):
                  fw=struct.unpack_from('<I', body, 5)[0])
     else:
         fmt, names = _PROBE_BODY[f[1]]
-        assert len(body) == struct.calcsize(fmt), (f[1], len(body))
+        size = struct.calcsize(fmt)
+        if f[1] in (HELLO, HEARTBEAT) and len(body) == size + TAIL_LEN:
+            t = body[size:]
+            m.update(has_tail=True, tail=dict(zip(_TAIL_NAMES, struct.unpack('<BHBBBBB', t))))
+            m['tail'].update(src=t[3] & 3, reason=t[3] >> 2 & 7, op=t[6] >> 4, res=t[6] & 15)
+            body = body[:size]
+        assert len(body) == size, (f[1], len(body))
         m.update(zip(names, struct.unpack(fmt, body)))
     return m
+
+
+def decode_station(f):
+    """Station -> probe frame: type, id, seq and, for a DIRECTIVE, dir_id, op and its args."""
+    f = bytes(f)
+    n = f[0]
+    assert 8 <= n <= 60 and len(f) == n + 1 and crc16(f[:n - 1]) == (f[n - 1] << 8 | f[n]), f.hex()
+    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'body': f[7:n - 1]}
+    if f[1] == DIRECTIVE:
+        b = m['body']
+        assert len(b) >= 2
+        m.update(dir_id=b[0], op=b[1], data=bytes(b[2:]))
+    return m
+
+
+# Pinned vectors (docs/probe-link.md): the CRC check value and one config ID.
+assert crc16(b'123456789') == 0x29B1
+assert cfg_block(link_timeout=60, trigger_burst=3) == bytes.fromhex('01003c000300') + b'\xff' * 14
+assert cfg_id(cfg_block(link_timeout=60, trigger_burst=3)) == 0x47E5, hex(cfg_id(cfg_block(link_timeout=60, trigger_burst=3)))
 
 
 # ---- Images and bundles -------------------------------------------------------------------

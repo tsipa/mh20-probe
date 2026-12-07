@@ -26,7 +26,8 @@ PROBE_LINK = {
     'probe_bundle': ([ROOT/'tests/probe_bundle_wasm.cpp'], [STATION],
                      ['buf','buf_size','pbundle_parse','bundle_info','pbundle_images_ok','pimg_header_ok','pimg_image_ok',
                       'crc32','select_boot']),
-    'station_link': ([ROOT/'tests/station_link_wasm.cpp'], [STATION],
+    # tests/wasm_libc: the few C library functions ProbeParamText.h needs (snprintf).
+    'station_link': ([ROOT/'tests/station_link_wasm.cpp'], [STATION, ROOT/'tests/wasm_libc'],
                      ['__wasm_call_ctors','rx','tx','line','bundle','flashMem','init','pair','suspend','latency','feed',
                       'poll','sync','txDone','ready','linked','contact','outputs','deadline','command','parse','arg',
                       'setBundle','clearBundle','storeBegin','storeWrite','storeFinish','storeLoad','storeAbort',

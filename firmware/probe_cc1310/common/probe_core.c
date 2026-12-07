@@ -5,12 +5,7 @@
 // comparison is a signed 32-bit difference, so the microsecond clock may wrap anywhere.
 #include "probe_core.h"
 
-/* Probe-local defaults that LinkProtocol.h does not define. */
-#define PROBE_LED_PERIOD_US         1000000u  /* 1 Hz flash while active, contact open */
-#define PROBE_LED_PERIOD_CLOSED_US   200000u  /* ~5 Hz while the contact is closed */
-#define PROBE_LED_PERIOD_SERVICE_US  200000u  /* service mode: 100 ms on, 100 ms off */
-#define PROBE_SERVICE_BLINK_US    120000000u  /* ... for 2 minutes after each rise of the service flag */
-#define PROBE_BATTERY_PERIOD_US    60000000u
+/* Probe-local default that LinkProtocol.h does not define (OTA safety: never remote). */
 #define PROBE_OTA_RETRY_LIMIT            20u
 
 /* Initial guesses for the delay from returning a TX action to the first preamble bit.
@@ -37,6 +32,13 @@ static int32_t since(uint32_t now, uint32_t t) { return (int32_t)(now - t); }
 static bool reached(uint32_t now, uint32_t t) { return since(now, t) >= 0; }
 static uint16_t sat16(int32_t v) { return v <= 0 ? 0u : v >= 0xFFFF ? 0xFFFFu : (uint16_t)v; }
 static const uint8_t k_zero[4] = {0, 0, 0, 0};
+/* probe_config_t member of each remote parameter, in the wire order of link_cfg_field(). */
+static const uint8_t k_cfg_off[LINK_CFG_N] = {
+  offsetof(probe_config_t, link_timeout_us), offsetof(probe_config_t, trigger_burst_frames),
+  offsetof(probe_config_t, release_debounce_us), offsetof(probe_config_t, released_repeats),
+  offsetof(probe_config_t, led_period_us), offsetof(probe_config_t, led_period_closed_us),
+  offsetof(probe_config_t, battery_period_us), offsetof(probe_config_t, led_period_service_us),
+  offsetof(probe_config_t, service_blink_us)};
 
 void probe_default_config(probe_config_t *k) {
   k->heartbeat_period_us = LINK_HEARTBEAT_PERIOD_US;
@@ -53,18 +55,19 @@ void probe_default_config(probe_config_t *k) {
   k->release_debounce_us = LINK_RELEASE_DEBOUNCE_US;
   k->released_repeats = LINK_RELEASED_REPEATS;
   k->trial_confirm_us = LINK_TRIAL_CONFIRM_US;
-  k->led_period_us = PROBE_LED_PERIOD_US;
-  k->led_period_closed_us = PROBE_LED_PERIOD_CLOSED_US;
-  k->battery_period_us = PROBE_BATTERY_PERIOD_US;
+  k->led_period_us = LINK_PROBE_LED_PERIOD_US;
+  k->led_period_closed_us = LINK_PROBE_LED_PERIOD_CLOSED_US;
+  k->battery_period_us = LINK_PROBE_BATTERY_PERIOD_US;
   k->ota_retry_limit = PROBE_OTA_RETRY_LIMIT;
-  k->led_period_service_us = PROBE_LED_PERIOD_SERVICE_US;
-  k->service_blink_us = PROBE_SERVICE_BLINK_US;
+  k->led_period_service_us = LINK_PROBE_LED_PERIOD_SERVICE_US;
+  k->service_blink_us = LINK_PROBE_SERVICE_BLINK_US;
 }
 
 void probe_init(probe_core_t *c, const probe_config_t *cfg, const probe_platform_t *plat,
                 const probe_identity_t *id) {
   __builtin_memset(c, 0, sizeof *c);
-  c->cfg = *cfg; c->plat = *plat; c->id = *id;
+  c->cfg = c->def = *cfg; c->plat = *plat; c->id = *id;
+  c->booted = true;
   const uint8_t *h = plat->flash + pimg_slot_base(id->running_slot);
   c->fw_version = pimg_rd32(h + PIMG_OFF_FW_VERSION);
   c->running_seq = pimg_rd32(h + PIMG_OFF_SEQ);
@@ -85,6 +88,12 @@ bool probe_trial(const probe_core_t *c) { return c->trial; }
 uint8_t probe_trig_count(const probe_core_t *c) { return c->trig_count; }
 uint32_t probe_ota_offset(const probe_core_t *c) { return c->ota_offset; }
 bool probe_service(const probe_core_t *c) { return c->service; }
+uint16_t probe_cfg_id(const probe_core_t *c) { return c->cfg_id; }
+uint8_t probe_cfg_state(const probe_core_t *c) { return (uint8_t)(c->cfg_src | c->cfg_reason << 2); }
+bool probe_awake(const probe_core_t *c, uint32_t *end_us) {
+  if (end_us) *end_us = c->awake_end_us;
+  return c->awake && !c->sniff;
+}
 
 /* ---- Helpers ----------------------------------------------------------------------- */
 static uint8_t flags(const probe_core_t *c) {
@@ -126,7 +135,44 @@ static void restart_heartbeats(probe_core_t *c, uint32_t at) {
   c->next_hb_us = at; c->hb_count = 0; c->led_next_us = at;
 }
 
-static void enter_sniff(probe_core_t *c, uint32_t now) {
+/* ---- Remote parameters -------------------------------------------------------------------- */
+/* Back to the compiled set (RAM only: nothing was ever written to flash). */
+static void revert(probe_core_t *c, uint8_t reason) {
+  c->cfg = c->def; c->cfg_id = 0; c->cfg_src = LINK_SRC_DEFAULTS; c->cfg_reason = reason;
+  c->cfg_ripe = false; c->report = true;
+}
+
+/* On probation the link timeout is at most the compiled one: a set that breaks the link
+   is dropped (check-in, sniff, revert) within that time. */
+static uint32_t link_timeout(const probe_core_t *c) {
+  return c->cfg_src == LINK_SRC_PROBATION && c->cfg.link_timeout_us > c->def.link_timeout_us ?
+         c->def.link_timeout_us : c->cfg.link_timeout_us;
+}
+
+/* A block that passed link_cfg_check(). Built in a copy and taken in one assignment, so a
+   half-applied set cannot exist. The active set again changes nothing (no new probation):
+   retransmissions and a re-push after a station restart are harmless. */
+static void apply_config(probe_core_t *c, const uint8_t *a, uint32_t now) {
+  const uint16_t id = link_cfg_id(a);
+  if (c->cfg_src != LINK_SRC_DEFAULTS && id == c->cfg_id) return;
+  probe_config_t k = c->def;
+  for (unsigned i = 0; i < LINK_CFG_N; ++i) {
+    const uint16_t v = link_get16(a + 2u + 2u * i);
+    link_cfg_range_t r;
+    if (v != LINK_CFG_DEFAULT && link_cfg_field(i, &r))
+      *(uint32_t *)(void *)((uint8_t *)&k + k_cfg_off[i]) = (uint32_t)v * r.scale;
+  }
+  c->cfg = k; c->cfg_id = id; c->cfg_src = LINK_SRC_PROBATION; c->cfg_reason = LINK_RV_NONE;
+  c->cfg_ripe = false; c->cfg_at_us = now;
+  c->link_deadline_us = now + link_timeout(c);
+}
+
+/* Every sniff entry restores the compiled set, so a sleeping probe always runs the compiled
+   sniff timing and wakes with defaults. sleep_cmd: the station sent SLEEP (no failure). */
+static void enter_sniff(probe_core_t *c, uint32_t now, bool sleep_cmd) {
+  if (c->cfg_src != LINK_SRC_DEFAULTS)
+    revert(c, sleep_cmd ? LINK_RV_SLEEP : c->cfg_src == LINK_SRC_PROBATION ? LINK_RV_LINK_LOST : LINK_RV_LINK_TIMEOUT);
+  c->awake = c->checkin = c->force_win = false;
   c->sniff = true;
   c->linked = c->contact = c->releasing = c->ota_active = c->hello_pending = c->service = false;
   c->released_left = c->result_left = 0;
@@ -171,6 +217,7 @@ static void contact_update(probe_core_t *c, const probe_event_t *ev, uint32_t no
     c->edge_unknown = ev->edge_seen && ev->edge_at_arm;
     c->trig_count++; c->burst = 0;
     c->released_left = 0;
+    c->checkin = false;  /* the closure moves the link deadline below: a later one asks again */
     /* Pending OTA_RESULT repeats start again and follow the RELEASED ones (active_next): the
        station still hears the result, and the reset after OK still waits for them. */
     if (c->result_left) c->result_left = RESULT_REPEATS;
@@ -255,6 +302,53 @@ static void ota_data(probe_core_t *c, const link_msg_t *m) {
   if (c->ota_offset == c->ota_size) ota_finish(c);
 }
 
+/* ---- Directives (protocol 4) ------------------------------------------------------------- */
+/* Every op is idempotent or harmless when repeated (the active set again changes nothing,
+   DEFAULTS on defaults neither, RESET sets a flag, AWAKE moves its end by at most a retry
+   delay, SIM restarts a scenario), so there is no duplicate filter. The result goes into the
+   status tail of the next frames; force_win opens a reply window at the next heartbeat for
+   it. The trip path is untouched: contact_update() ran before this in the same step, and a
+   closure makes everything but RESET and AWAKE BUSY. */
+static void directive(probe_core_t *c, const link_msg_t *m, uint32_t now) {
+  const uint8_t id = m->u.directive.dir_id, op = m->u.directive.op, n = m->u.directive.len;
+  const uint8_t *a = m->u.directive.data;
+  if (!id) return;
+  /* c->contact also covers the release debounce; trial is checked after the confirm attempt. */
+  const bool idle = !c->contact && !c->released_left && !c->result_left && !c->ota_active && !c->reboot_pending &&
+                    !c->trial;
+  uint8_t res = LINK_DR_APPLIED, det = 0;
+  switch (op) {
+    case LINK_D_CONFIG:
+      if (!idle) res = LINK_DR_BUSY;
+      else if ((res = link_cfg_check(a, n, &det)) == LINK_DR_APPLIED) apply_config(c, a, now);
+      break;
+    case LINK_D_DEFAULTS:
+      if (!idle) res = LINK_DR_BUSY;
+      else if (c->cfg_src != LINK_SRC_DEFAULTS) { revert(c, LINK_RV_DEFAULTS); c->link_deadline_us = now + c->cfg.link_timeout_us; }
+      break;
+    case LINK_D_RESET:  /* the reboot waits for the contact to open and the repeats (active_next) */
+      if (c->ota_active) res = LINK_DR_BUSY;
+      else { c->reboot_pending = true; res = LINK_DR_ACCEPTED; }
+      break;
+    case LINK_D_AWAKE:
+      if (c->ota_active || c->reboot_pending) res = LINK_DR_BUSY;
+      else if (n < 1u) res = LINK_DR_FORMAT;
+      else if (a[0] > LINK_AWAKE_MAX_UNITS) res = LINK_DR_RANGE;
+      else if (!a[0]) c->awake = false;
+      else { c->awake = true; c->awake_end_us = now + (uint32_t)a[0] * LINK_AWAKE_UNIT_S * 1000000u; }
+      break;
+    case LINK_D_SIM:
+      if (!idle) res = LINK_DR_BUSY;
+      else if (n < 1u) res = LINK_DR_FORMAT;
+      else if (!c->plat.sim) { res = LINK_DR_UNSUPPORTED; det = LINK_DU_BUILD; }
+      else res = c->plat.sim(c->plat.ctx, a[0]);
+      break;
+    default: res = LINK_DR_UNSUPPORTED; det = LINK_DU_OP; break;
+  }
+  c->dir_id = id; c->dir_res = (uint8_t)((op & 0x0Fu) << 4 | res); c->dir_det = det;
+  c->report = c->force_win = true;
+}
+
 /* ---- Received frames ------------------------------------------------------------------ */
 static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
   link_msg_t m = {0};  /* zeroed only to silence a false -Wmaybe-uninitialized */
@@ -272,9 +366,15 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
      window: it must neither keep a one-way link alive nor confirm a trial image whose
      transmitter does not work. */
   if (!ok || m.id != c->id.probe_id || m.type == LINK_T_WAKE) { if (c->ota_active) ota_miss(c); return; }
+  /* The station replies only to frames it decoded: a reply after a frame that carried the
+     status tail delivers the pending report. Any reply also answers a check-in. */
+  if (c->tail_out) c->report = false;
+  c->tail_out = c->checkin = c->booted = false;
+  /* A station set is proven when the station still answers once the probation time is up. */
+  if (c->cfg_src == LINK_SRC_PROBATION && c->cfg_ripe) { c->cfg_src = LINK_SRC_CONFIRMED; c->report = true; }
   /* Any other valid station frame addressed to us refreshes the link. */
   c->linked = true; c->last_rssi = ev->rssi;
-  c->link_deadline_us = now + c->cfg.link_timeout_us;
+  c->link_deadline_us = now + link_timeout(c);
   if (c->trial && c->confirm_tries < CONFIRM_TRIES) {
     c->confirm_tries++;
     if (program_ok(c, pimg_slot_base(c->id.running_slot) + PIMG_OFF_CONFIRMED, k_zero, 4)) c->trial = false;
@@ -286,9 +386,16 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
       c->svc_since_us = now; c->svc_done = false;  /* a new blink time starts */
     }
     c->service = service;
+    if (m.u.ack.rflags & LINK_R_QUERY) c->report = true;  /* a station that restarted asks for the tail */
   }
   switch (m.type) {
-    case LINK_T_SLEEP: enter_sniff(c, now); break;
+    case LINK_T_SLEEP: enter_sniff(c, now, true); break;
+    case LINK_T_DIRECTIVE: {  /* BUSY in OTA mode, and a miss for the transfer like any non-OTA frame */
+      const bool ota = c->ota_active;
+      directive(c, &m, now);
+      if (ota) ota_miss(c);
+      break;
+    }
     case LINK_T_OTA_OFFER: if (c->ota_active) ota_miss(c); else ota_offer(c, &m); break;
     case LINK_T_OTA_DATA: if (c->ota_active) ota_data(c, &m); break;
     case LINK_T_OTA_ABORT:
@@ -319,6 +426,7 @@ static const probe_action_t *act_tx(probe_core_t *c, uint32_t now, bool cold, si
   probe_action_t *a = act(c, PROBE_ACT_TX);
   a->tx_len = (uint8_t)n; a->rx_window_us = window; a->abort_on_contact = abort; a->led_on = led;
   c->seq++; c->issue_us = now; c->tx_cold = cold; c->tx_slow = c->slow_step; c->tx_sched = false;
+  c->tail_out = false;  /* tx_heartbeat() sets it for a frame with the status tail */
   return a;
 }
 
@@ -375,6 +483,7 @@ static const probe_action_t *tx_result(probe_core_t *c, uint32_t now, bool cold)
 
 static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool cold) {
   const probe_config_t *k = &c->cfg;
+  const bool hello = c->hello_pending || !c->linked;
   bool ackwin = true, led = false;
   size_t n;
   c->next_hb_us += k->heartbeat_period_us;
@@ -383,7 +492,7 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
     if (since(now, c->battery_at_us) >= (int32_t)k->battery_period_us) read_battery(c, now);
     led = led_due(c, now, c->contact ? k->led_period_closed_us : k->led_period_us);
   }
-  if (c->hello_pending || !c->linked) {
+  if (hello) {
     /* Until the first station reply after boot / WAKE every heartbeat slot carries a HELLO
        with a reply window. A HELLO that collided with the station's WAKE cycle is thus
        repeated 100 ms later, so an unpaired station pairs (and a paired one learns the
@@ -392,15 +501,32 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
     n = link_encode_hello(c->act.tx, c->id.probe_id, c->seq, flags(c) | LINK_F_ACKWIN, c->trig_count,
                           c->battery_mv, c->fw_version, c->id.reset_reason, c->last_rssi);
   } else {
-    if (++c->hb_count >= k->ack_every_n) c->hb_count = 0; else ackwin = false;
+    /* A check-in and the heartbeat after a directive open a window out of turn; the regular
+       cadence restarts from there. */
+    if (c->checkin || c->force_win) c->hb_count = 0;
+    else if (++c->hb_count >= k->ack_every_n) c->hb_count = 0; else ackwin = false;
     n = link_encode_heartbeat(c->act.tx, c->id.probe_id, c->seq, flags(c) | (ackwin ? LINK_F_ACKWIN : 0u),
                               c->trig_count, c->battery_mv, c->last_rssi);
+  }
+  c->force_win = false;
+  /* Status tail: always in HELLO; in a heartbeat only with a reply window, the contact open and
+     a check-in or a pending report, so the steady state and the trip path cost nothing. */
+  const bool tail = hello || (ackwin && !c->contact && (c->checkin || c->report));
+  if (tail) {
+    const link_tail_t t = {
+      (uint8_t)LINK_CFG_LAYOUT, c->cfg_id, probe_cfg_state(c),
+      (uint8_t)((c->checkin ? LINK_P_CHECKIN : 0u) | (c->booted ? LINK_P_BOOT : 0u) | (c->awake ? LINK_P_AWAKE : 0u) |
+                (c->plat.sim ? LINK_P_SIM : 0u)),
+      c->dir_id, c->dir_res, c->dir_det};
+    n = link_append_tail(c->act.tx, &t);
   }
   /* A contact edge aborts a heartbeat so that a new closure is reported at once. While a
      closure is unsettled (it has opened since without 20 ms of quiet: bounce, chatter) an
      edge cannot start a new closure, and aborting would only let noise silence the probe
      and its reply windows. */
-  return act_tx(c, now, cold, n, ackwin ? k->ack_window_us : 0u, !(c->contact && c->unsettled), led);
+  const probe_action_t *a = act_tx(c, now, cold, n, ackwin ? k->ack_window_us : 0u, !(c->contact && c->unsettled), led);
+  c->tail_out = tail;
+  return a;
 }
 
 /* Sleep until `wake`. While a release is being debounced (here only under chatter) the
@@ -447,8 +573,12 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
       }
       /* Then heartbeats with CONTACT and reply windows (next_hb_us set at the edge). The
          closure owns the air until its first CONTACT heartbeat slot: OTA_RESULT repeats kept
-         across it wait for that slot, then go out (with CONTACT) before the heartbeat. */
-      if (!reached(now, c->next_hb_us)) return sleep_to(c, c->next_hb_us);
+         across it wait for that slot, then go out (with CONTACT) before the heartbeat. A
+         CONTACT heartbeat that was an unanswered check-in sniffs at once (see below). */
+      if (!reached(now, c->next_hb_us)) {
+        if (c->checkin && reached(now, c->link_deadline_us)) { enter_sniff(c, now, false); return sniff_sleep(c); }
+        return sleep_to(c, c->next_hb_us);
+      }
     }
   }
   /* RELEASED before OTA_RESULT: results kept across a closure never delay the release. */
@@ -461,8 +591,17 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
     /* The 1 Hz flash goes on during a transfer (one request about every 16 ms). */
     return act_tx(c, now, cold, n, k->ota_window_us, true, led_due(c, now, k->led_period_us));
   }
+  /* Check-in ("anything for me?"): the slot at the link deadline sends its normal frame with a
+     reply window and the status tail (CHECKIN), and the probe obeys the answer (on_frame: ACK
+     stays, SLEEP sniffs, DIRECTIVE, OTA_OFFER). Unanswered, it sniffs here as it always did. */
+  if (c->checkin && reached(now, c->link_deadline_us)) { enter_sniff(c, now, false); return sniff_sleep(c); }
   if (!reached(now, c->next_hb_us)) return sleep_to(c, c->next_hb_us);
-  if (reached(now, c->link_deadline_us)) { enter_sniff(c, now); return sniff_sleep(c); }
+  if (reached(now, c->link_deadline_us)) {
+    /* AWAKE: no sniff until its end. Unlinked, every slot carries a HELLO, so a restarted or
+       re-paired station still pairs; the deadline at the end makes that slot the check-in. */
+    if (c->awake) { c->linked = false; c->link_deadline_us = c->awake_end_us; }
+    else c->checkin = true;
+  }
   return tx_heartbeat(c, now, cold);
 }
 
@@ -511,6 +650,13 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
     if (!c->tx_slow && !c->tx_sched && lead <= TX_LEAD_MAX_US) c->tx_lead_us[c->tx_cold] = (uint16_t)lead;
   }
   if (armed && !c->sniff) contact_update(c, ev, now);
+  if (!c->sniff) {
+    /* Probation (latched: its proof waits for the next station reply) and AWAKE end at the
+       first step after their time; an active probe steps at least every heartbeat period. */
+    if (c->cfg_src == LINK_SRC_PROBATION && !c->cfg_ripe && since(now, c->cfg_at_us) >= (int32_t)LINK_CFG_PROBATION_US)
+      c->cfg_ripe = true;
+    if (c->awake && reached(now, c->awake_end_us)) { c->awake = false; c->report = true; }
+  }
   if (ev->kind == PROBE_EV_RX_FRAME) on_frame(c, ev, now);
   else if (ev->kind == PROBE_EV_RX_TIMEOUT && c->ota_active) ota_miss(c);
   if (c->trial) {

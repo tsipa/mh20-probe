@@ -73,7 +73,13 @@ halts the CPU.
   reset; the sleeps while awake (at most 100 ms, until the next heartbeat) do not. The
   debug window after start (`BOARD_BOOT_AWAKE_MS`, 120 s in bring-up mode, else 30 s) is spent in WFI on purpose, so the
   application splits sleeps inside it into chunks of at most 1 s and feeds the watchdog
-  before each.
+  before each. The station's stay-awake directive (`probe awake <1-1800 s>` on the station's
+  UART or service page, protocol 4) holds the same two power constraints for that long, also
+  after the window and in the field build: the way to attach a debugger to an **assembled**
+  probe without the RST line. Its sleeps are chunked and fed the same way, so the watchdog keeps
+  counting; it ends on its own, with `probe awake off` or `probe sleep`, and at most 30 minutes
+  later (see [docs/probe-link.md](../../docs/probe-link.md#remote-parameters-and-directives)).
+  Under `probe sleep` the station wakes the probe for it and lets it sleep again afterwards.
 - The bootloader starts the watchdog before it jumps to a trial image, so a trial image
   that hangs even before its own `main()` resets too. The trial ends at the first station
   reply, normally the ACK to the image's first HELLO, long before the first watchdog reset
@@ -387,7 +393,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
-| `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window, at most 2147483. Application only. |
+| `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window, at most 2147483. The station's stay-awake directive (`probe awake`) holds the same constraints at any time, with or without a window. Application only. |
 | `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
 
 **Options that live in the CCFG must match the factory image.** The CCFG is part of the

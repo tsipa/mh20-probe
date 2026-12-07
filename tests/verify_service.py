@@ -284,6 +284,9 @@ def outputs_ignore_wifi(bu, bm):
         st.run(t0 + 4 * S, t0 + 5 * S, False, loop=False); sample(t0 + 5 * S - 50 * MS)
         return trace
     boot = Station(bu, bm)
+    # Its HELLO first, as in the other two phases: a protocol 4 station holds READY while it does
+    # not know the parameters of a probe it hears without one (verify_station_link.py, query).
+    boot.link(S - 100 * MS)
     tb = script(boot, S)
     assert boot.phase() == BOOT and boot.wanted()             # never looped: still the boot window
     off = linked_off(bu, bm)

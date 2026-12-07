@@ -22,7 +22,9 @@ portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 // until restart), -4 output guard fault, 3 hold, 4 sleep commanded, 5 waking paused
 // (maintenance), 6 probe update running or waiting for its result (READY low), 7 late trip
 // (READY low until the probe has been released for 2 minutes; lateSeconds left, 0 = not yet
-// released).
+// released), 8 probe setup (READY low while the probe does not run the station's parameters or a
+// probe reset is pending; setup = StationLink::SetupReason). paramsFailed: the last parameter push
+// failed and the probe runs its defaults (READY may be high: shown with READY).
 // The service Wi-Fi is shown in the first line only ("SERVICE " in front of the Wi-Fi state
 // in service mode); it does not change the state. holdSeconds: the probe's contact has been
 // held this long towards the 60 s service gesture (shown while TOUCH).
@@ -33,7 +35,8 @@ struct Snapshot {
   uint32_t frames=0, closures=0, losses=0, bad=0;
   uint32_t lastFrameAt=0, lastTouchMs=0, otaOffset=0, otaSize=0;
   uint16_t framesPerSecond=0, batteryMv=0, holdSeconds=0, lateSeconds=0;
-  uint8_t trigCount=0, otaState=0;
+  uint8_t trigCount=0, otaState=0, setup=0;
+  bool paramsFailed=false;
   int rssi=-128, probeRssi=-128; // dBm, -128 = unavailable
   char wifiStatus[DisplayRaster::CHARS]="WiFi OFF";
 };
@@ -70,13 +73,16 @@ void task(void *) {
       DisplayRaster::Lines lines={};
       strncpy(lines[0],s.wifiStatus,sizeof(lines[0])-1);
       strcpy(lines[1],visual==2?"TOUCH":visual==1?"READY":s.state==-4?"FAULT":s.state==3?"HOLD":
-                      s.state==4?"SLEEP":s.state==6?"UPDATE":s.state==7?"LATE TRIP":"NO PROBE");
+                      s.state==4?"SLEEP":s.state==6?"UPDATE":s.state==7?"LATE TRIP":s.state==8?"SETUP":"NO PROBE");
       const bool ota=s.otaState==2 && s.otaSize; // StationLink::OTA_TRANSFER
       char detail[32];
       if (ota) snprintf(detail,sizeof(detail),"PROBE UPDATE %lu%%",static_cast<unsigned long>(uint64_t(s.otaOffset)*100/s.otaSize));
       else if (s.state==2 && s.holdSeconds>=3) snprintf(detail,sizeof(detail),"HELD %us, SERVICE AT 60s",unsigned(s.holdSeconds));
       else if (s.state==7 && s.lateSeconds) snprintf(detail,sizeof(detail),"READY AGAIN IN %us",unsigned(s.lateSeconds));
       else if (s.state==7) strcpy(detail,"RELEASE THE PROBE");
+      else if (s.state==8) strcpy(detail,s.setup==1?"READING PROBE SETTINGS":s.setup==2?"SENDING PROBE SETTINGS":
+        s.setup==3?"SETTINGS CONFLICT":s.setup==4?"RESETTING PROBE":"UNKNOWN PROBE SETTINGS");
+      else if (s.state==1 && !flash && s.paramsFailed) strcpy(detail,"SETTINGS FAILED: DEFAULTS");
       else strcpy(detail,flash?"SHORT TOUCH":s.state==2?"PROBE TRIGGERED":s.state==1?"PROBE LINKED":
         s.state==6?(s.otaState==3?"WAITING FOR PROBE RESTART":"PROBE IN UPDATE MODE"):
         s.state==-4?"OUTPUT GUARD FAULT":s.state==-3?"MAINTENANCE: RESTART":s.state==-1?"RADIO NOT CONNECTED":

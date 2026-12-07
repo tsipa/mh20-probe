@@ -19,10 +19,13 @@ If this text and the headers disagree, the headers win and this text must be fix
 |---|---|---|
 | Sleep | Wakes every 60 s and listens for 12 ms. Contact input is disarmed. | No link. Repeats WAKE (paused in station maintenance, until its restart, and after `probe sleep`, until `probe wake` or `probe hold`). |
 | Activation | Hears WAKE for its id (or broadcast) and answers HELLO at once. Repeats HELLO every 100 ms until a station reply arrives. If the contact is already closed, TRIGGERED goes first. | Repeats WAKE until a valid probe frame arrives. |
-| Active, contact open | HEARTBEAT with the contact state at 10 Hz. Every 5th one opens a 3 ms reply window. | Answers each reply window (ACK, SLEEP or OTA_OFFER). READY is high, except under `probe hold`, `probe sleep`, during an update or after a late trip (see [Timing budget](#timing-budget)). |
+| Active, contact open | HEARTBEAT with the contact state at 10 Hz. Every 5th one opens a 3 ms reply window. | Answers each reply window (ACK, SLEEP, OTA_OFFER or DIRECTIVE). READY is high, except under `probe hold`, `probe sleep`, during an update, after a late trip (see [Timing budget](#timing-budget)) or while the probe does not run the station's parameters (PROBE_SETUP). |
 | Contact closes | Sends TRIGGERED at once, 5 back to back (about 19 ms), then 10 Hz heartbeats with CONTACT set. | Trips on the first TRIGGERED (or on any frame with CONTACT set, or a new trig_count). |
 | Contact opens | After 2 ms of stable open, sends RELEASED 3 times, then 10 Hz heartbeats. | Clears the trip (after a late trip READY and the loop stay off until 2 minutes after the release). |
-| Off | SLEEP command, or no station reply for 30 s (3 s right after a wake), puts it back to sleep. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
+| Off | SLEEP command, or no station reply for 30 s (3 s right after a wake), puts it back to sleep; on its own only after one check-in. Every sleep entry restores the compiled parameters. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
+| Check-in | Before it sleeps on its own (link timeout, first-link timeout, end of a stay-awake) it sends its normal frame with a reply window and its status ("anything for me?") and obeys the answer: ACK stays, SLEEP sleeps, a directive or OTA_OFFER is done. No answer: sleep as before. After every boot or wake the HELLO is the check-in. | Answers it like any reply window; pending directives first. |
+| Remote parameters | Runs the station's parameter set from RAM (never flash) after one CONFIG frame; any reset or sleep entry returns to the compiled defaults. A set that breaks the link is dropped within 30 s. | Keeps the operator's desired set in NVS (`probe config ...`) and sends it in one frame when the probe reports another set. READY is low until the probe reports it. |
+| Directives | `probe reset` (reboots when the contact is open), `probe awake <s>` (no sleep, no standby, up to 30 minutes), `probe sim` (rig images). Each result goes back in the probe's next status. | One-shot commands, resent at most 6 times, dropped after 2 minutes. |
 | Service mode | Contact held closed for 60 s (a long trip for the machine). From the next ACK on it blinks fast (100 ms on, 100 ms off) for 2 minutes, then flashes as usual again; everything else is unchanged. | Turns its Wi-Fi service mode on and sets LINK_R_SERVICE in its ACKs. READY, outputs and waking as usual. Wi-Fi off again after 10 minutes without a web request. |
 
 The probe LED flashes once per second while the probe is active, about five times per second
@@ -66,7 +69,8 @@ f[0]      L
 f[1]      type
 f[2..5]   probe id, u32 little-endian (the target probe in station frames; WAKE may use 0xFFFFFFFF)
 f[6]      sequence number of the sender
-f[7..]    body (fixed size per type; OTA_DATA carries 1..48 data bytes)
+f[7..]    body (a minimum size per type; OTA_DATA carries 1..48 data bytes, DIRECTIVE its op's
+          arguments, HELLO and HEARTBEAT may append the 8-byte status tail)
 f[L-1..L] CRC-16, high byte first
 ```
 
@@ -74,8 +78,8 @@ Probe → station frames:
 
 | Type | Body fields |
 |---|---|
-| HELLO 0x01 | flags, trig_count, battery mV (u16), fw_version (u32), reset_reason, rssi of the WAKE, protocol version |
-| HEARTBEAT 0x02 | flags, trig_count, battery mV (u16), rssi of the last station frame |
+| HELLO 0x01 | flags, trig_count, battery mV (u16), fw_version (u32), reset_reason, rssi of the WAKE, protocol version; protocol 4: + status tail (always) |
+| HEARTBEAT 0x02 | flags, trig_count, battery mV (u16), rssi of the last station frame; protocol 4: + status tail (only with ACKWIN, the contact open and a check-in or a pending report) |
 | TRIGGERED 0x03 | flags, trig_count, age_us (u16, contact edge → start of this frame, saturating; 0xFFFF also when the edge time is unknown: a contact found closed when the input was armed), burst (frame index since the edge, saturating) |
 | RELEASED 0x04 | flags, trig_count, closed_ms (u16, saturating), repeat (0..2), age_us (u16, as in TRIGGERED; protocol 3, absent in older probes) |
 | OTA_REQ 0x05 | flags, slot, offset (u24), fw_version of the image being received |
@@ -91,6 +95,7 @@ Station → probe frames:
 | OTA_OFFER 0x84 | slot, fw_version, image_size, body_crc32 |
 | OTA_DATA 0x85 | offset (u24), data |
 | OTA_ABORT 0x86 | reason |
+| DIRECTIVE 0x87 | dir_id (1..255; 0 = ignore), op, the op's arguments (protocol 4, only in a reply window, see below) |
 
 Probe flags are listed in `LinkProtocol.h` (CONTACT 0x01, TRIAL 0x02, SLOT_B 0x04, LOWBAT 0x08,
 ACKWIN 0x10, LINKED 0x20, OTA 0x40, RFLAGS 0x80). RFLAGS means "this probe accepts longer
@@ -98,15 +103,54 @@ bodies (the ACK with reply flags)"; protocol 2 probes set it in every frame. `tr
 increments once per contact closure and wraps at 256.
 
 ACK reply flags (third ACK body byte): LINK_R_SERVICE 0x01, "the station's Wi-Fi service mode
-is on" (the probe blinks fast). The station sends the 3-byte ACK only while a flag is set and
-only in reply to a frame that carries RFLAGS; every other ACK keeps the 2-byte body and its
-air time (3.04 ms; 3.20 ms with the flags byte). A 2-byte ACK means "no flags".
+is on" (the probe blinks fast); LINK_R_QUERY 0x02 (protocol 4), "send your status tail" (a
+station that restarted and does not know the probe's parameters; older probes ignore it). The
+station sends the 3-byte ACK only while a flag is set and only in reply to a frame that
+carries RFLAGS; every other ACK keeps the 2-byte body and its air time (3.04 ms; 3.20 ms with
+the flags byte). A 2-byte ACK means "no flags".
+
+**Status tail** (protocol 4, `link_tail_t`): 8 bytes appended to the minimum body of a HELLO
+(body offset 11, always) or of a HEARTBEAT (offset 5) that has ACKWIN, the contact open and a
+check-in or a pending report. Never on TRIGGERED, RELEASED, OTA frames, CONTACT heartbeats or
+heartbeats without a reply window.
+
+| Byte | Field | Meaning |
+|---|---|---|
+| t0 | layout | `LINK_CFG_LAYOUT` the image accepts (1); 0 = no remote parameters |
+| t1-t2 | cfg_id (u16 LE) | ID of the station set in force; 0 = the compiled defaults run |
+| t3 | cfg_state | bits 0-1 source (0 defaults, 1 probation, 2 confirmed), bits 2-4 last revert reason (0 none, 1 link lost, 2 link timeout, 3 sleep, 4 defaults) |
+| t4 | pflags | CHECKIN 0x01 (last frame before a sniff the probe starts itself), BOOT 0x02 (no station reply since reset), AWAKE 0x04 (a stay-awake runs), SIM 0x08 (the image has the contact simulator) |
+| t5 | dir_id | last directive handled since boot (0 = none) |
+| t6 | dir_res | op << 4 \| result (1 applied, 2 accepted, 3 busy, 4 range, 5 format, 6 unsupported) |
+| t7 | dir_det | range: the field index (0 for AWAKE / SIM); unsupported: 0 unknown op, 1 other parameter layout, 2 not in this image |
+
+The revert reason is written at every switch from a station set back to the defaults, cleared
+when a set is applied, kept across sniff and lost at a reset. HELLO grows from 4.48 ms to
+5.76 ms (L 19 -> 27), a heartbeat with the tail takes 4.80 ms (L 21).
+
+**DIRECTIVE** (protocol 4): one station frame for every two-way command, sent only in a reply
+window, never to a frame with CONTACT, OTA or TRIAL, and only to a probe that has sent a
+status tail.
+
+| op | Arguments | Body | Air time |
+|---|---|---|---|
+| CONFIG 1 | the 20-byte parameter block (see [Remote parameters and directives](#remote-parameters-and-directives)) | 22 | 6.24 ms |
+| DEFAULTS 2 | none: back to the compiled set | 2 | 3.04 ms |
+| RESET 3 | none: reboot once the contact is open and the RELEASED / OTA_RESULT repeats are out | 2 | 3.04 ms |
+| AWAKE 4 | u8, units of 10 s: 0 = end now, 1..180 (30 minutes) | 3 | 3.20 ms |
+| SIM 5 | u8: scenario 0..253, 0xFE resume, 0xFF stop (contact released) | 3 | 3.20 ms |
+
+Longer arguments are accepted and the extra bytes ignored; shorter ones give FORMAT. dir_id 0 is
+ignored, but the frame still counts as a station reply. Every one-shot frame is at most 3.20 ms,
+the length of the 3-byte ACK; only CONFIG is longer, and the station sends it only with READY
+low.
 
 ### Protocol versions
 
-The protocol is 3 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
+The protocol is 4 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
 3 the `age_us` field of RELEASED, the 5-frame TRIGGERED burst and `age_us` 0xFFFF for a contact
-found closed at arming); HELLO carries the probe's value. A station must keep
+found closed at arming, 4 the status tail on HELLO / HEARTBEAT, the DIRECTIVE frame,
+LINK_R_QUERY and the check-in before sniff); HELLO carries the probe's value. A station must keep
 talking to, and updating, probe images older than itself, and a probe image must keep working
 with a newer station:
 
@@ -122,6 +166,26 @@ with a newer station:
   reads a 5-byte RELEASED (protocol 1 and 2) as "age unknown".
 - An unpaired station pairs with any protocol from `LINK_PROTO_MIN_VERSION` (1) on, newer
   ones included.
+- Protocol 4: an older probe drops a frame type it does not know, and a dropped reply leaves its
+  link unrefreshed, so the station sends DIRECTIVE (and the QUERY bit) only to a probe that has
+  sent a status tail:
+
+  | Probe \ station | Station protocol 4 | Station protocol 2/3 |
+  |---|---|---|
+  | 1 | No RFLAGS: known as old at its first frame. 2-byte ACKs only, never a DIRECTIVE. Parameters "not supported", READY as before. | As before. |
+  | 2/3 | HELLO without a tail: known as old, never a DIRECTIVE. After a station restart without its HELLO: at most 6 ACKs with QUERY (an unknown bit, ignored), READY held about 3 s once, then known as old. | As before. |
+  | 4 | Everything below. | HELLO (19 bytes) and tailed heartbeats decode by the tolerant rule. No DIRECTIVE or QUERY ever comes, so the probe runs its compiled defaults; its check-in is answered by ACK (stay), SLEEP or nothing (sleep), the same semantics as before, one more frame per sleep entry. |
+  | 4, another parameter layout | CONFIG is never sent; its defaults count as in sync. DEFAULTS, RESET, AWAKE, SIM still work. | As above. |
+
+  OTA frames are unchanged, so a protocol 4 station updates every older image and a downgrade
+  works; after a downgrade the HELLO without a tail switches the station to "not supported".
+  Protocol 1 stations (exact-length decoding) are already unsupported since the protocol 3
+  RELEASED.
+- **Parameter layouts.** A change of the parameter set, its order or a unit gets a new layout
+  number (never reused). A changed default needs none (an all-ones field means "the probe's own
+  default"), nor does a changed range (the probe validates against its own table and answers
+  RANGE with the field). The station sends CONFIG only to a probe whose tail reports the
+  station's layout.
 
 The image header has no board field: an image built for another board (pin map) would also
 be accepted by the bootloader and the station. Bundles must be built for the board they go
@@ -201,8 +265,8 @@ per-board setup is needed.
 Implemented in `firmware/probe_cc1310/common/probe_core.c`. Timings are defaults from
 `LinkProtocol.h` (`probe_default_config`).
 
-A **station reply** is a valid ACK, SLEEP, OTA_OFFER, OTA_DATA or OTA_ABORT addressed to the
-probe in one of its reply windows. The station sends these only in answer to a probe frame
+A **station reply** is a valid ACK, SLEEP, OTA_OFFER, OTA_DATA, OTA_ABORT or DIRECTIVE addressed
+to the probe in one of its reply windows. The station sends these only in answer to a probe frame
 it received, so a reply proves that the station hears the probe. Only station replies link
 the probe, refresh the link and confirm a trial image. WAKE is sent blind (the station
 repeats it while it hears nothing), so an active probe ignores it, even inside a reply
@@ -243,11 +307,14 @@ goes first (see above) and HELLO takes the first CONTACT heartbeat slot, 100 ms 
 - HEARTBEAT every 100 ms. On every 5th heartbeat ACKWIN is set and the probe listens for
   3 ms after the frame ends.
 - A station reply refreshes the link (LINKED flag). The link timeout is 30 s, or 3 s before
-  the first station reply after boot or WAKE. When it expires, the probe returns to SNIFF.
+  the first station reply after boot or WAKE. When it expires, the probe checks in (below),
+  then returns to SNIFF.
 - In a reply window the probe accepts:
-  - ACK: link refresh, and the service flag (see below). A WAKE is ignored while active.
+  - ACK: link refresh, the service flag (see below) and LINK_R_QUERY (report the status
+    tail). A WAKE is ignored while active.
   - SLEEP: back to SNIFF.
   - OTA_OFFER: see [OTA](#ota).
+  - DIRECTIVE: see [Remote parameters and directives](#remote-parameters-and-directives).
 - The platform filters received frames before the core sees them. A frame that fails the
   CRC, comes from a probe, or is addressed to another id (not broadcast) is dropped, and
   the RX window is re-opened if at least 400 µs remain, up to 4 times. A foreign frame
@@ -256,6 +323,28 @@ goes first (see above) and HELLO takes the first CONTACT heartbeat slot, 100 ms 
   VDDS that BATMON reported at the end of a transmission since the previous reading, or
   the idle value if nothing was sent: a cold or worn cell sags under the TX load (about 20 mA)
   long before its idle voltage looks low. LOWBAT is set below 2.4 V of that loaded reading.
+
+**Check-in ("anything for me?").** When the link deadline is reached at a heartbeat slot, that
+slot's normal frame (a HELLO while unlinked, else a HEARTBEAT) goes out with a forced reply
+window and the status tail with CHECKIN (no tail while the contact is closed). Any station reply
+answers it and is handled as usual: ACK keeps the probe linked for another link timeout, SLEEP
+sniffs at once, a DIRECTIVE or OTA_OFFER is carried out. An RX timeout, a WAKE, a foreign or bad
+frame: the next step sniffs, exactly as before. A new closure clears the check-in (it moves the
+deadline) and takes the normal TRIGGERED path; a later deadline asks again. This covers the link
+timeout, the first-link timeout (the 31st HELLO after a boot or WAKE carries CHECKIN) and the
+end of a stay-awake; after every boot and wake the HELLO itself is the question (BOOT flag
+until the first reply). SLEEP is not followed by a second check-in: it only comes in a reply
+window opened by a probe frame, so that frame was the question, and the station puts pending
+one-shot directives before SLEEP. Cost: one frame and one 3 ms window per sleep entry the probe
+starts itself, about 0.13 mAs (about one minute of sniff current); nothing on the SLEEP path.
+
+**Status reports.** A report becomes pending when a directive was handled, a parameter set was
+confirmed or reverted, a stay-awake ended, or an ACK carried LINK_R_QUERY. It rides as the
+status tail on every following HELLO and every heartbeat with a reply window and the contact
+open, until a station reply follows a frame that carried it: the station replies only to frames
+it decoded, so no acknowledgement frame is needed. After a directive the next heartbeat (100 ms
+later) opens a window out of turn, so the station has the result and the new parameter ID about
+100 ms after it sent the directive.
 
 **Service flag.** Every ACK the probe accepts sets or clears its service state from
 LINK_R_SERVICE (a 2-byte ACK clears it). SLEEP and the OTA replies leave it as it is; entering
@@ -398,6 +487,17 @@ its flashes in service mode.
   TRIGGERED starts while the station sends its ACK loses that frame, as without the flag; the
   window in which this happens is 0.16 ms longer. The worst case stays at about 7.7 ms: the
   co-simulation sweeps 41 closures across the 3-byte ACK (worst 7.74 ms, bound 7.75 ms).
+- **Directives and parameter pushes** (protocol 4). AWAKE and SIM (3.20 ms) and DEFAULTS and
+  RESET (3.04 ms) are no longer than the ACK they replace, so the worst case stays at about
+  7.7 ms (the co-simulation sweeps 41 closures across the SIM reply: worst 7.74 ms, bound
+  7.75 ms); an ACK with LINK_R_QUERY is the 3-byte ACK. A CONFIG reply takes 6.24 ms: a closure
+  whose first TRIGGERED starts while it is on air loses up to two frames and trips after about
+  11.8 ms (co-simulation: 29 closures swept across it, worst 11.5 ms), beyond the budget and in
+  fixed-latency mode beyond the budget. The station therefore sends CONFIG only with READY low
+  (it is part of "the probe does not run the target", see [Station](#station)), and the probe
+  applies a set only with the contact open (an edge during the reception aborts it; the station
+  sends it again). The trip-relevant parameters change frame counts and the release time, never
+  the time of the first TRIGGERED.
 - **During an update** READY is low (see [Station](#station)), so probing must not rely on
   the probe. READY drops when the station decides its first OTA_DATA reply, before that
   reply goes on air. A closure still stops the transfer at once and is reported; READY
@@ -459,6 +559,12 @@ from the CC1310 datasheet scaled to the Ebyte figures (RX 9 mA, TX 32 mA at 14 d
 | ACTIVE: 10 heartbeats/s, each 3.52 ms of TX at 10 dBm (about 20 mA) plus about 1 ms of radio start-up; a 3 ms reply window (about 9 mA) on every 5th; the LED flashes | about 0.85 mA |
 | Touch: 5 TRIGGERED back to back (about 19 ms at about 20 mA), then CONTACT heartbeats as in ACTIVE | about 0.4 mAs (0.1 µAh) per touch on top of ACTIVE |
 | Service blink, on top of ACTIVE for 2 minutes after each rise of the service flag (entering service mode, and again after a re-link or restart while it stays on) | about 1–1.5 mA more (LED 2–3 mA at 50 % duty, not measured) |
+| Protocol 4: status tail on a HELLO (1.28 ms more TX), normally 1-2 per wake or boot | about 0.026 mAs each |
+| Check-in before a sleep the probe starts itself (one 4.8 ms frame and a 3 ms window) | about 0.13 mAs (0.036 uAh), about one minute of sniff; nothing on SLEEP |
+| Parameter push per wake with a desired set that is not the defaults (HELLO tail, CONFIG instead of an ACK, forced window, report tail, confirm tail) | about 0.14 mAs (0.04 uAh); the co-simulation measures 0.11 mAs per wake |
+| Stay-awake (`probe awake`), worst case 1800 s with the station gone (ACTIVE, WFI instead of standby, a HELLO every slot) | about 1.5 mAh per command (0.15 % of a CR2477) |
+
+Steady ACTIVE costs nothing more with protocol 4: tails go out only with a report or a check-in.
 
 **Peak current and the cell.** The average is within the CR2477's rating (Renata CR2477N:
 1.0 mA standard, 2.5 mA maximum continuous discharge), the 20 mA frames are not: under load
@@ -519,7 +625,8 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   - Any valid frame from the paired probe stops the WAKE cycle.
   - Waking pauses only in station maintenance (a station firmware upload, saved settings or a
     requested restart, until the restart) and after the UART command `probe sleep` (until
-    `probe wake` or `probe hold`), never for Wi-Fi.
+    `probe wake` or `probe hold`; a `probe awake <s>` wakes the probe for that time only),
+    never for Wi-Fi.
 - **READY output.** High only while the paired probe is linked and monitoring for the
   machine: valid frames from it have arrived within the last 350 ms (after 1 s of silence
   the station resumes waking), and none of these holds:
@@ -530,7 +637,11 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
     `PROBE_UPDATE`). The station is deaf for 10.88 ms per OTA_DATA reply, so the latency
     budget does not hold then. `probe update off` ends the wait for a verdict;
   - a late-trip error is latched (see [Timing budget](#timing-budget)): until the contact
-    has been seen open for 2 minutes (state `LATE_TRIP`).
+    has been seen open for 2 minutes (state `LATE_TRIP`);
+  - protocol 4, state `PROBE_SETUP` (display SETUP): the probe does not run the station's
+    parameter target (its compiled defaults, or the operator's desired set), including while a
+    push is on its way and while the parameters are unknown after a station restart; during a
+    CONFLICT; while a `probe reset` is pending (see [Probe parameters and directives](#probe-parameters-and-directives)).
 
   Both outputs are also inactive (READY low, loop open) when the radio task has not run for
   100 ms, under the output guard of `MachineOutputs.h`, in station maintenance (until the
@@ -540,16 +651,31 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
 - **Contact and trip.**
   - Contact is closed after TRIGGERED, or after any frame with CONTACT set or with a
     `trig_count` different from the last one seen. The count is compared only while
-    linked: HELLO and the first frame after READY dropped resync it (a restarted probe
-    counts from 0).
+    linked: the HELLO of a restarted probe and the first frame after READY dropped resync it
+    (a restarted probe counts from 0). A HELLO is a restart when it has no status tail
+    (protocol 1-3 send HELLO only at boot and wake) or its tail has BOOT; a protocol 4 HELLO
+    without BOOT while linked comes from a probe under a stay-awake whose link timed out (it
+    sends a HELLO in every slot then) and is compared like a HEARTBEAT, so a closure missed in
+    full still trips (with the late-trip error). In OTA_VERIFY, too, only a restarted probe
+    gives the verdict.
   - It opens after RELEASED, or after a frame without CONTACT and with the same
     `trig_count`.
   - Machine outputs keep the existing `MachineOutputs::levels(link, contact)` mapping
     and output guard, with READY as the link input.
-- **Reply windows.** On every frame with ACKWIN, the station answers with one of:
+- **Reply windows.** On every frame with ACKWIN, the station answers with one of, in this order:
+  - a pending one-shot DIRECTIVE (RESET before AWAKE before SIM: an AWAKE or SIM sent before a
+    RESET would be lost by it), protocol 4 and only to an eligible frame (below);
   - SLEEP, if requested;
   - OTA_OFFER, if an update is armed and the probe runs a different version;
-  - ACK otherwise, with LINK_R_SERVICE in service mode if the answered frame carries RFLAGS.
+  - the parameter push (DIRECTIVE CONFIG or DEFAULTS), eligible frames only; after SLEEP and the
+    offer, because a sleep and an update's reboot restore the defaults anyway;
+  - ACK otherwise, with LINK_R_SERVICE in service mode and LINK_R_QUERY while the parameters are
+    unknown (at most 6 times), if the answered frame carries RFLAGS.
+
+  Eligible for a DIRECTIVE: a HELLO or HEARTBEAT of a probe that has sent a status tail, without
+  CONTACT, OTA or TRIAL (a trial image is confirmed by a plain ACK, never by a directive that
+  exercises new code in the same step), the contact open at the station, no transfer or verdict
+  pending, no other directive in flight. One DIRECTIVE per window.
 
   The reply should start within 1 ms of the probe frame's end and must start within about
   1.7 ms; a reply the radio task decides after `Action::replyBy` is dropped (see
@@ -573,7 +699,7 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   |---|---|
   | `probe help` | Lists the probe commands. |
   | `probe status` | Link, probe, frame and radio counters (`first_lost`: closures tripped by a later frame of the TRIGGERED burst because the first one was lost), update and fixed-latency state (`burst`: burst index of the TRIGGERED that tripped the last closure), the late-trip error (limit in force, hold, seconds left, count, last latency), `service_flag` and `service_holds`, the touch lengths (see below). |
-  | `probe sleep` | READY drops at once; SLEEP is sent in the next reply window; no WAKE until `probe wake` or `probe hold`. |
+  | `probe sleep` | READY drops at once; SLEEP is sent in the next reply window; no WAKE until `probe wake` or `probe hold`. Ends a stay-awake. |
   | `probe wake` | Normal operation: wake the probe, outputs follow it. Also ends `probe hold`. |
   | `probe hold` | Keep the probe awake but leave READY low and the loop open. Also ends `probe sleep` (the station wakes the probe again). |
   | `probe pair` | Clear the pairing (see Pairing). |
@@ -583,8 +709,16 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | `probe latency off` | Trip as soon as a frame arrives (default). |
   | `probe stats save` | Write the touch lengths to NVS now (READY is held low during the write). |
   | `probe stats reset` | Clear the touch lengths and write them to NVS. |
+  | `probe config` | The parameter table: name, unit, desired value, the probe's value (when known), default, range; the desired and reported IDs, the state and the directive slots. |
+  | `probe config set <name> <value>` | Set one desired parameter (natural units: s, ms, frames; range checked, clear errors). Saved in NVS (READY low for the write); sent in the probe's next reply window. |
+  | `probe config default [<name>]` | One parameter, or all, back to the probe's own default. |
+  | `probe config retry` | Clear a failure mark and push again. |
+  | `probe reset` | Restart the probe in its next reply window once its contact is open (READY low until it is back). |
+  | `probe awake <1-1800> \| off` | Keep the probe out of sniff and standby that long (rounded up to 10 s), e.g. to attach a debugger without RST; ends on its own, with `probe awake off` or `probe sleep`. Under `probe sleep` the station wakes the probe for it and lets it sleep again afterwards (sleep mode stays; READY stays low); `probe awake off` never wakes a sleeping probe. |
+  | `probe sim <0-253> \| on \| off` | Contact simulator of a rig image: select a scenario, resume, stop. Other images answer unsupported. |
 
-  The service page shows the same status and accepts probe update bundles.
+  The service page shows the same status, accepts probe update bundles and has a parameter
+  table with Set / Default buttons, All defaults, Retry, Reset probe and Stay awake.
 - **Touch lengths** (`StationLink::TouchStats`, for spotting electrical noise on the machine:
   noise shows up as many closures under a few milliseconds). Every closure is counted once by
   the `closed_ms` of the first RELEASED heard (closing edge to the release that stayed open) in
@@ -597,6 +731,116 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   only when the counters changed and at most every 10 minutes; `nvs=pending` in `probe status`
   marks counts not written yet. Counts of a session with READY high all the time are lost at
   power-off unless `probe stats save` is given first.
+
+### Probe parameters and directives
+
+`StationLink.h` (host-tested) holds the logic; `ProbeParamText.h` formats the text, `station.ino`
+stores the set.
+
+- **Desired set.** One 28-byte NVS blob (`DesiredConfig`, namespace `probe-cfg`, key `desired`:
+  magic, the 20-byte parameter block, 4 reserved bytes), written only on operator commands with
+  READY held low (like `probe latency`). An invalid blob (magic, layout, reserved bytes, a value
+  out of range, an interrupted write) gives the defaults and a message at boot. The set belongs to
+  the station (one station, one machine, one probe): unpairing keeps it. On every change the
+  station picks `gen` (the smallest value whose ID differs from the previous desired ID and from
+  the station set the probe last reported), so a CRC clash of a multi-field change cannot fake
+  convergence; a single-field change never needs it. The same value again changes nothing.
+- **Target and match.** The target is NONE (directives off, nothing known yet, an older probe,
+  another layout on its defaults, CONFLICT), DESIRED (a set that is not all defaults, no failure
+  mark) or DEFAULTS (otherwise; also for a probe on a set the station cannot read). It matches
+  when the probe reports the desired ID on a station set, or the defaults for DEFAULTS.
+- **Push.** When the target does not match, the station sends CONFIG (or DEFAULTS) in the next
+  eligible window; the probe reports the new state in its forced window 100 ms later. A push
+  episode has at most 6 sends; then the mark NO_ANSWER (target DESIRED) or DEFAULTS_FAILED.
+- **Judging.** One directive is in flight at a time, judged at the next eligible frame (a HELLO
+  or HEARTBEAT with a reply window and the contact open, or a HELLO with BOOT). The probe repeats a
+  pending report on every such frame, so a frame without the result proves the directive was
+  lost (resent with the same id for one-shots; a push counts in its budget). A frame the station
+  did not hear judges nothing, so a lost result never causes a resend. Ids are seeded from the
+  probe's reported `dir_id` and never equal it, and the op nibble and the reported config ID are
+  checked, so a stale result after a station restart is never taken for a new directive.
+- **Failure marks** (RAM only: a station restart allows at most one more attempt).
+
+  | Mark | Set by | Effect | Cleared by |
+  |---|---|---|---|
+  | NO_ANSWER | 6 sends without a match | target DEFAULTS | the probe's next HELLO, a change, `probe config retry` |
+  | LINK | a set this station watched on probation came back reverted with LINK_LOST | target DEFAULTS | a change, retry |
+  | RESTART | 2 resets that are not power-on (battery change), our RESET or an update, within 10 minutes of the probe taking the desired set | target DEFAULTS | a change, retry |
+  | REJECTED | the probe answered RANGE or FORMAT (the field is shown) | target DEFAULTS | a change, retry |
+  | LAYOUT | the probe answered UNSUPPORTED (layout) | target DEFAULTS | a change, retry |
+  | CONFLICT | two pieces of evidence of another paired station within 10 minutes: after a match, the probe's set changed without a sniff revert or a reboot (another station pushes its own), or a station frame other than WAKE addressed to the probe (we never hear our own; the other station's replies can clear the probe's pending report before we hear its tail, so our view could be stale even with equal sets) | no pushes, READY low | retry, a change |
+  | DEFAULTS_FAILED | 6 DEFAULTS sends without the probe taking them | READY low ("probe keeps unknown parameters"; the station never resets the probe by itself, any sniff reverts it anyway) | the next HELLO, a change, retry |
+
+  A LINK_LOST revert that no watch of this station boot covers (the station was off, a machine
+  power cycle during the probation) is ignored and the set pushed once more.
+- **READY.** Low while the probe does not run the target (also while it is unknown, after a
+  station restart: at most about 1 s for a protocol 4 probe asked with QUERY, about 3 s once for
+  a protocol 2/3 one, and while a push is on its way), in CONFLICT and while a RESET is pending
+  (the reboot drops the link and re-arms the input). The compiled defaults are the known-good,
+  tested state every reset and sleep returns to: READY stays high on them, also after any
+  failure mark, so a failed tuning attempt is no machine outage. The operator's desired set is
+  range-checked twice: READY is high with it, on probation too. Anything else (the previous set
+  after a change, another station's, a set the station cannot read, nothing known) is a set
+  nobody approved now. At link-up after a wake READY rises about 0.1 s later than without a
+  desired set; an operator change dips READY for about 0.3-0.6 s (NVS write, one window, the
+  report). `setup` in `/status` and the display detail give the reason (reading, sending,
+  conflict, reset pending, unknown set).
+- **One-shot slots** (RESET, AWAKE, SIM; one each, a new command replaces the old). A command
+  puts its slot in PENDING; the next `feed()` or `poll()` stamps it (`apply()` has no clock). One
+  id per command for all its resends, at most 6 sends, dropped 120 s after the command if not
+  done (never run hours later). A probe that turns out to be protocol 1-3 after the command makes
+  the slot unsupported at once.
+  - RESET answers no HELLO with BOOT (no station reply since the probe's reset): if it rebooted at
+    once and the next HELLO were lost, a later HELLO of the new boot could not be told from a
+    repeat of the old one, and the RESET would go out again (a second reboot). That window gets
+    an ACK, which ends BOOT, and nothing that the reset would undo; the RESET follows in the next
+    window. Reboots are recognized by BOOT after a frame without it, or a seq that did not move
+    on (a signed 8-bit difference, so a long one-way run of repeated HELLOs that wraps the seq is
+    still one boot). RESET is done at the first reboot after a send. Sent and not shown lost, or
+    accepted (the probe waits for its contact to open), it never expires: the probe would still
+    reboot after the release, with READY high again. It ends at the reboot, or when an eligible
+    frame shows it lost (then EXPIRED if the 120 s are over, else sent again).
+  - AWAKE runs until its estimated end, a HELLO with BOOT, a tail without the AWAKE flag,
+    `probe awake off` or `probe sleep`. Given under `probe sleep`, it keeps sleep mode: the
+    station wakes the probe and answers ACK instead of SLEEP while the AWAKE is pending, sent or
+    running, and SLEEP again once it is over (or cancelled, expired, refused). `probe sleep`
+    cancels a pending or unconfirmed AWAKE and ends a running one (SLEEP in the next window).
+- **Shown** in `probe config`, one line of `probe status`
+  (`Parameters desired=47E5 probe=47E5 confirmed revert=none state=in sync sends=0/6 | reset=- awake=running 512 s sim=- | checkins=3 one_way=1 directives=5 queries=1`),
+  event lines on the console (confirmed, failed, rejected, conflict, directive results),
+  `/status` (below) and the service page. `one_way` counts check-ins the station heard while it
+  was linked: its replies had not reached the probe for a link timeout.
+- **`/status` fields** (`ProbeParamText::json()`, appended by `statusJson()` from a 2048-byte
+  buffer; the host test checks that every state gives valid JSON well inside it). The page reads
+  the rows by index, so their order is part of the format:
+
+  ```
+  "setup": null | "reading probe parameters" | "sending probe parameters" | "probe parameters conflict"
+           | "probe reset pending" | "probe runs unknown parameters",
+  "params": {"state": "<the state text of probe config>", "reason": null | "<failure mark>",
+             "desired": "47E5" | null, "probe": "47E5" | null (null: unknown or the defaults),
+             "source": "defaults" | "probation" | "confirmed" | null,
+             "revert": "none" | "link lost" | "link timeout" | "sleep" | "defaults" | null,
+             "layout": 1 | null, "sends": 0,
+             "rows": [[name, unit, desired | null (the probe default), default, min, max, zeroOk, probe | null], ... 9 rows in table order]},
+  "directives": {"reset": {...}, "awake": {...}, "sim": {...}}   each {"state": "none" | "pending" | ... | "cancelled"}
+                plus "id", "tries", "arg", "det" unless none, and "units", "left" (s) for a running AWAKE,
+  "checkins": 3, "oneWay": 1
+  ```
+
+Example of `probe config`:
+
+```
+Probe parameters (layout 1): desired 47E5 (2 changed), probe 47E5 confirmed, state in sync, sends 0/6.
+name                  unit    desired   probe   default  range
+link_timeout          s       60 *      60      30       5-300
+trigger_burst         frames  3 *       3       5        2-5
+release_debounce      ms      default   2       2        1-10
+...
+service_blink_time    s       default   120     120      0 (while the service flag is set) or 10-1800
+* = set by you; default = the probe's built-in value; probe ? = not known.
+Directives: reset -, awake running (~512 s left), sim unsupported.
+```
 
 ### Service mode (Wi-Fi)
 
@@ -632,6 +876,152 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   contact is held, `HELD 12s, SERVICE AT 60s` from 3 s on), on the serial console (event
   messages, `HOLD=..s/60s` and `WIFI=phase(seconds left)` in the status line) and on the page
   (Service Wi-Fi state and time left).
+
+## Remote parameters and directives
+
+Protocol 4. Goal: tune the probe's behaviour from the station without reflashing or JTAG (the
+probe is assembled; radio is its only access), and make it impossible to lose the probe by
+doing so: the station must always get it back, and the probe must always fall back to a
+known-good state on its own.
+
+### Parameters
+
+The probe keeps a station set in RAM only, never in flash: a reset or a battery change returns
+to the compiled defaults, and the station pushes again. The CONFIG argument is one 20-byte block:
+layout (1), gen (picked by the station, only part of the ID), then 9 values, u16 little-endian,
+in their wire unit; 0xFFFF means "this probe's own compiled default". Its ID is the CRC-16 of the
+20 bytes (0 mapped to 1, because 0 means "the defaults"); example: link_timeout 60 and
+trigger_burst 3, the rest 0xFFFF (`01 00 3C 00 03 00` then 14 x `FF`) has the ID 0x47E5. The
+probe checks the whole block against its own table and refuses it whole (RANGE with the first
+bad field, FORMAT, UNSUPPORTED layout) instead of clamping, so it never runs an out-of-range
+value and the ID it reports is always that of a block a station sent. A valid block is built in
+a copy and taken in one assignment, so a half-applied set cannot exist; the active block again
+changes nothing.
+
+| # | Name | Unit | Field | Default | Range | 0 allowed |
+|---|---|---|---|---|---|---|
+| 0 | link_timeout | s | link_timeout_us | 30 | 5-300 | no |
+| 1 | trigger_burst | frames | trigger_burst_frames | 5 | 2-5 | no |
+| 2 | release_debounce | ms | release_debounce_us | 2 | 1-10 | no |
+| 3 | release_repeats | frames | released_repeats | 3 | 1-5 | no |
+| 4 | led_period | ms | led_period_us | 1000 | 200-10000 | no |
+| 5 | led_closed_period | ms | led_period_closed_us | 200 | 100-2000 | no |
+| 6 | battery_period | s | battery_period_us | 60 | 10-1800 | no |
+| 7 | service_blink_period | ms | led_period_service_us | 200 | 100-2000 | yes (no service blink) |
+| 8 | service_blink_time | s | service_blink_us | 120 | 10-1800 | yes (while the service flag is set) |
+
+Why these ranges: link_timeout 5 s is 10 reply windows, 300 s caps the awake time after the
+station disappears (about 0.07 mAh per loss), and on probation the deadline uses at most the
+compiled 30 s. trigger_burst at most 5 because the 470 uF bulk capacitor (C4) is sized for 5 frames
+back to back (more would brown out a worn cell during a touch), at least 2 because 2 cover the
+documented no-loss worst case (first frame lost while the station transmits); fewer frames only
+mean more late-trip errors, a safe failure. release_debounce up to 10 ms stays well below the
+20 ms chatter limit; release_repeats up to 5 frames back to back, no more than the burst. The LED
+periods are cosmetic plus LED current. All periods stay below the 2^31 us reach of the clock
+comparisons. Defaults are shared: `LinkProtocol.h` holds each once (`LINK_PROBE_*` and the link
+defaults) for the probe's `probe_default_config()` and the station's table.
+
+Never configurable (compiled only): the heartbeat period (READY timeout, the quiet-100-ms
+recalibration rule, the LED grid, the latency analysis); `ack_every_n` (station air occupancy,
+the first-TRIGGERED loss analysis, a reply window at least every 500 ms, which is the recovery
+channel); the reply windows (the station's reply deadline is compiled against them); sniff
+period and window and the first-link timeout (the recovery path; a sleeping probe always runs the
+defaults anyway); the slow trigger repeats (continuous TX the coin cell cannot carry); trial
+confirmation and OTA retries (update and rollback safety); the PHY (frequency, rate, deviation,
+preamble, sync word, TX power).
+
+**Apply, probation, confirm, revert.** A CONFIG that passed every check is applied at once and
+starts a 10 s probation (`LINK_CFG_PROBATION_US`) with the link timeout capped at the compiled
+30 s. The first station reply 10 s or more after it confirms the set (reported at the next
+regular window): the station still answers with it in force. A set that breaks the link does so
+within the next reply windows (0.5 s each), so on probation the probe checks in after at most
+30 s of silence, sniffs and reverts. Every sniff entry restores the compiled set (reason: link
+lost on probation, link timeout after it, sleep for a SLEEP command), and so does DEFAULTS
+(reason defaults) and any reset (reason none). A sleeping probe therefore always runs the
+compiled sniff timing.
+
+**Directives on the probe.**
+
+| op | Busy unless | Checks | Effect | Result |
+|---|---|---|---|---|
+| CONFIG | idle | layout, length, every field | apply (above) | applied |
+| DEFAULTS | idle | - | back to the compiled set | applied |
+| RESET | not in OTA | - | reboot once the contact is open and the RELEASED / OTA_RESULT repeats are out (the existing reboot rule) | accepted |
+| AWAKE | not in OTA, no reboot pending | length, at most 180 units | 0 ends it, else stay awake that long | applied |
+| SIM | idle | length, the image has the simulator | the simulator's answer | applied / range / unsupported |
+| other | - | - | - | unsupported |
+
+Idle: contact open (the release debounce included), no RELEASED or OTA_RESULT repeats, not in
+OTA, no reboot pending, not a trial image. `contact_update()` runs before the frame in the same
+step, so a closure makes the directive BUSY, and an edge during the reception aborts it (the
+station resends). There is no duplicate filter: every op is idempotent or harmless when
+repeated. A RESET with the contact open reboots at once, before it can report; the station takes
+the HELLO with BOOT as the result.
+
+**Stay-awake.** While an AWAKE runs, reaching the link deadline does not check in: the probe
+drops LINKED and sends a HELLO with a reply window in every slot (AWAKE flag set), as after a
+wake, so a restarted or re-paired station still pairs. At its end comes one check-in, then sniff
+if it is unanswered. It also ends on AWAKE 0, SLEEP and any reset; at most 1800 s. On the CC1310
+(`app/main.c`) it holds the debug window's power constraints (no standby, no idle: WFI only), so
+a debugger can attach without the RST line; the sleeps stay chunked with a watchdog feed, so
+the watchdog keeps counting.
+
+**Simulator.** Rig images (`BOARD_CONTACT_SIM`): stop (contact released) lasts until resume,
+select or a reset; select and resume start touches after the usual 3 s pause.
+
+### Reachability
+
+1. A sleeping probe always runs the compiled sniff timing (never remote, and the set reverts at
+   every sniff entry): a WAKE reaches it within 60 s, unless the operator chose `probe sleep`.
+2. An active probe opens a reply window at least every 500 ms, and in every slot while unlinked.
+   None of that is remote, so DEFAULTS, RESET and AWAKE reach it while the station hears it.
+3. If the station cannot reach an active probe, the link times out within 300 s (30 s on
+   probation, at most 1800 s under AWAKE); then one check-in, then sniff with the defaults:
+   point 1.
+4. Any reset gives the defaults and a HELLO: point 2.
+
+### Failure analysis
+
+| # | Failure | Recovery without JTAG, or why it cannot happen |
+|---|---|---|
+| F1 | Bad value (typo, out of range) | The station refuses it with name, unit and range; the probe validates the whole block, changes nothing and answers RANGE with the field; the station marks REJECTED and targets the defaults. |
+| F2 | Valid but unwanted set | `probe config default`: one 3.04 ms DEFAULTS frame. Any sniff or reset restores the defaults as well. |
+| F3 | Set that breaks the link | Link timing is not configurable; still: probation link timeout at most 30 s, check-in, sniff, revert (LINK_LOST), WAKE, HELLO; the station that watched it marks FAILED(LINK) and stops. Outage at most 30 s + 60 s, no loop. |
+| F4 | Set that crashes or resets the probe | Defaults after the reset. A HELLO with BOOT (not power-on) within 10 minutes of the set taking effect is a strike; 2 strikes give FAILED(RESTART). |
+| F5 | Half-applied set | Impossible: the whole block is validated, then taken in one assignment; RAM only. |
+| F6 | Bad station NVS blob | Magic, layout, reserved bytes and ranges are checked: defaults and a message. NVS writes are atomic per key. |
+| F7 | Stuck awake, draining the battery | link_timeout at most 300 s; AWAKE at most 1800 s and ending on its own, also unlinked; first-link 3 s fixed; a check-in is one frame; OTA bounded by its retry limit; the trial reset. Station pushes are bounded. |
+| F8 | Stuck in sniff | Sniff timing is never remote; revert at every entry; WAKE within 60 s; `probe wake` ends `probe sleep`, `probe awake <s>` wakes the probe for that time. A stalled standby timer is caught by the ClockP guard (RTC channel 2). |
+| F9 | Missed check-in (frame or answer lost) | Sniff as before; the station wakes it within 60 s; that HELLO is the next check-in; pending one-shots wait (dropped after 120 s). |
+| F10 | Hung firmware (outside the protocol) | Busy hang: the watchdog (4 s), which counts in WFI; stay-awake and debug sleeps are chunked with feeds. Standby hang: the ClockP guard. A new image: bootloader watchdog, 3 trials, 120 s trial reset. After any reset: F4 / F22. |
+| F11 | Failed or interrupted OTA | Unchanged A/B slots, CRC, trial and rollback. No directive during OTA (OTA and TRIAL flags, transfer and verdict states at the station; BUSY at the probe). The reboot gives the defaults; the push follows the verdict; the station's own update reboot is no strike. |
+| F12 | Unconfirmed trial image | No directive to a TRIAL frame: the trial is confirmed by a plain ACK as before; trial confirmation is not remote; a trial that cannot answer rolls back. |
+| F13 | Station restart | The probe keeps its RAM set (or sniffs and reverts if the restart outlasts its link timeout). The station reads the desired set from NVS, learns the probe's state with QUERY (about 1 s, READY held), seeds its ids. Match: nothing sent; mismatch: a push. A LINK_LOST it did not watch is ignored, so at most one more attempt per station boot. |
+| F14 | Two stations paired to one probe | Each one hears the other's replies to the probe whenever it missed the probe frame itself (we never hear our own transmissions), and may see its set replaced: two such pieces of evidence within 10 minutes give CONFLICT (READY low, no pushes, a message to pair one station), also with equal desired sets, because the other station's replies can clear the probe's pending report before this one hears the tail, so its view could be stale. The co-simulation shows CONFLICT on both stations and a handful of pushes per station, all within the first minute. |
+| F15 | Protocol mismatch | The matrix above: DIRECTIVE only after a tail, QUERY ignored by protocol 2/3 and never sent to protocol 1, older stations decode tolerantly and never send DIRECTIVE, another layout gets no CONFIG. |
+| F16 | Lost directive | An eligible frame without the result proves the loss. One-shots are resent with the same id, at most 6 sends, then FAILED(no answer), and dropped after 120 s. A parameter push takes a new id per send (it is judged by the reported config ID) and counts against its 6-send budget per episode (a probe session: a boot or a wake, not every HELLO), then NO_ANSWER. |
+| F17 | Lost result | The probe repeats the tail on every eligible frame until a reply follows one; the station never judges a frame it did not hear. |
+| F18 | Duplicated directive | Idempotent ops; a duplicate CONFIG does not restart the probation; a duplicate RESET gives one reboot. |
+| F19 | Stale result taken for a new directive after a station restart | Ids seeded from the probe's reported `dir_id` and never equal to it; op nibble and config ID checked. |
+| F20 | Directive during a closure, release, OTA or reboot | Station gates; probe BUSY (`contact_update()` first); an edge aborts the reception (lost, resent). TRIGGERED is untouched. |
+| F21 | Directive delivered hours late | One-shots are dropped 120 s after the command; parameters are state, not commands. |
+| F22 | Battery pull or brown-out | RAM lost: defaults, HELLO (a power-on is no strike), one push. A touch in progress comes back with its age unknown (the existing late-trip error). |
+| F23 | RESET lost, deferred or doubled | Resent up to 6 times; ACCEPTED while the contact is closed; READY low until the HELLO with BOOT. Never sent to a HELLO with BOOT, so its reboot is recognized even if the first HELLO after it is lost (never a second reboot). The 120 s expiry releases the hold only for a RESET that cannot be armed on the probe (never sent, or shown lost by an eligible frame); a sent or accepted one waits for the reboot or that proof, also through a long closure. A probe found to be protocol 1-3 makes it unsupported at once. |
+| F24 | Probe keeps a set it will not drop | DEFAULTS refused 6 times gives DEFAULTS_FAILED: READY low, "probe reset or remove the battery"; retried at the next HELLO; any sniff reverts anyway. |
+| F25 | CRC-16 ID clash | gen avoids the previous desired ID and the probe's ID; single-field changes cannot clash. |
+| F26 | Noise passing the CRC as a DIRECTIVE | It needs our id, the type, layout 1 and in-range values; even then every value is safe. |
+| F27 | Machine power cycle during the probation | The probe reverts with LINK_LOST, but the new station boot has no watch: it ignores it and pushes again. |
+| F28 | SLEEP or `probe sleep` during the probation | Revert with reason SLEEP: no failure. |
+| F29 | Debugger halts the CPU during a stay-awake | The link drops; after the resume the AWAKE end still bounds the time; the watchdog behaves as in the boot window (stall mode). |
+
+### What is acknowledged, and how
+
+- DIRECTIVE: its result rides in the status tail of the probe's next eligible frames; the tail is
+  proven delivered by any station reply to a frame that carried it.
+- SLEEP: unacknowledged, as before (the probe's silence and the station's WAKE cycle cover it).
+- OTA_OFFER: through OTA_REQ / OTA_RESULT, as before.
+- WAKE: through the HELLO.
+- LINK_R_QUERY: through the tail.
 
 ## OTA
 
@@ -745,6 +1135,24 @@ The host tests (`scripts/test.py`) cover the following:
   update from the page in service mode, and a protocol 1 probe (never a 3-byte ACK, stays
   linked). The probe's LF clock runs at 0 and 12 ppm in most scenarios and at ±500 and
   ±2000 ppm (calibrated RC oscillator, stress case) in a dedicated one.
+- protocol 4 (remote parameters, check-in, directives): the shared table, codecs and the pinned
+  config ID; the probe core (tail rules, check-in before every sniff it starts, report delivery,
+  apply / refuse / busy / probation / confirm / revert, every field at its limits, the first
+  TRIGGERED unchanged with any set, AWAKE, RESET, SIM, duplicates); the station (parser, NVS
+  blob, gen against CRC clashes, push, gating and priority, budgets and marks, restart strikes,
+  conflict (also from another station's frames), READY and PROBE_SETUP, QUERY, one-shot slots,
+  RESET never to a HELLO with BOOT and never expiring while it may be armed, the 8-bit seq wrap,
+  stay-awake under `probe sleep`, a HELLO without BOOT compared like a heartbeat, id seeding; the
+  operator text of `ProbeParamText.h`: the documented table, the command replies and event lines
+  word for word, valid `/status` JSON in every state); the co-simulation (one
+  packet, defaults in one packet, one push per wake and its cost, a set that breaks the link, a
+  set that resets the probe, a battery pull, a station restart, two stations hearing each other,
+  10 % / 30 % loss and the push budget per episode, the check-in rescue, stay-awake with the
+  station gone and with a dead downlink (a closure missed in full still trips), RESET during a
+  closure, closures swept across the CONFIG and SIM replies, an update with a desired set,
+  protocol 1 / 3 probes, a protocol 4 probe with an older station); the platform (`app/main.c` on the host model: the
+  stay-awake holds both power constraints past the debug window and releases them once, also in
+  the field build and without a debug window; the SIM directive drives the contact simulator).
 
 READY drops after 350 ms without a valid frame, which is 3 lost heartbeats in a row. At 10 %
 random frame loss the co-simulation shows such a dropout about once per 100 s. The real
@@ -765,4 +1173,10 @@ These still need checking on hardware:
 - service mode: the CC1310 receiving the 3-byte ACK from the CC1101, the LED pattern's
   visibility, the 60 s gesture at the machine, and Wi-Fi running on the ESP32 while the
   radio task serves the probe (coexistence: CPU load, flash and NVS access during the Wi-Fi
-  start, `WebServer::begin()` after `stop()`).
+  start, `WebServer::begin()` after `stop()`);
+- protocol 4: the CC1310 receiving the 31-byte CONFIG frame whose sync arrives inside the 3 ms
+  window (the frame ends about 7.7 ms after the window starts); the CC1101 loading and starting
+  that reply by `replyBy` (`late_replies` stays 0); `ClockP_stop` / `ClockP_start` with
+  interrupts masked in the simulator's SIM handler; the WFI current during a stay-awake; a
+  closure across a CONFIG reply on the real radios staying below 20 ms; the station sketch and
+  the service page compiled with arduino-cli.

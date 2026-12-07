@@ -192,7 +192,12 @@ Further model features:
 - **LF clock error.** `set_lf_ppm` makes the RTC, its capture and ClockP run fast or slow
   by that many ppm. The radio timer (RX windows) and air times stay exact.
 - **Radio log.** Every TX (type, start, `age_us` of TRIGGERED) and RX window (start,
-  length) is logged.
+  length) is logged, and the status tail of the last HELLO / HEARTBEAT that carried one is kept.
+  `queue_frame` puts any station frame (`frame_buf`) into the next RX window, `queue_wake` a WAKE.
+- **ClockP.** Several instances (the RTC guard timer, the contact simulator's player), told apart
+  by their `ClockP_Struct`.
+- **Contact simulator.** `PIN_setOutputEnable` on the contact DIO is a touch (the simulator
+  drives the pin through R1).
 
 The tests prove the platform logic against this model:
 
@@ -203,6 +208,9 @@ The tests prove the platform logic against this model:
 - the watchdog configuration, its feeding and reset timing, including the debug window after
   start (both power constraints held, sleeps fed in 1 s chunks, released after 120 s in the
   default bring-up build, 30 s with `BOARD_BRINGUP=0`);
+- the station's stay-awake directive (both constraints held past the window until it ends,
+  released once, also with `BOARD_BOOT_AWAKE_MS=0`) and the SIM directive with
+  `BOARD_CONTACT_SIM=1` (stop, select, resume, unknown scenario);
 - the bring-up event log (boot banner, debug window, mode and link changes, sleeps and
   wake-ups, one timestamped line per event, recorded and printed only at scheduled sleeps);
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog

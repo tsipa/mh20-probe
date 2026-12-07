@@ -42,6 +42,11 @@ typedef struct {
      age_us, instead of an estimate from the learned lead (tx_lead_us), which misses by the
      start-up jitter of the radio (measured on a CC1310: 60 us typical, up to about 0.5 ms). */
   uint16_t tx_sched_us[2];
+  /* Contact simulator control (SIM directive): arg 0..253 selects a scenario, LINK_SIM_RESUME
+     resumes the cycle, LINK_SIM_STOP stops it with the contact released. Returns
+     LINK_DR_APPLIED, LINK_DR_RANGE (no such scenario) or LINK_DR_UNSUPPORTED. NULL: no
+     simulator in this image (the probe answers UNSUPPORTED). */
+  uint8_t (*sim)(void *ctx, uint8_t arg);
 } probe_platform_t;
 
 /* ---- Identity of the running image, filled by the platform at boot ----------------- */
@@ -52,9 +57,12 @@ typedef struct {
 } probe_identity_t;
 
 /* ---- Tunables (defaults from LinkProtocol.h via probe_default_config) -------------- */
-/* A "station reply" is a valid ACK, SLEEP, OTA_OFFER, OTA_DATA or OTA_ABORT for our id in a
-   reply window: only these link the probe, refresh the link and confirm a trial image. A
-   WAKE is sent blind, so while active it is ignored even inside a reply window. */
+/* A "station reply" is a valid ACK, SLEEP, OTA_OFFER, OTA_DATA, OTA_ABORT or DIRECTIVE for our
+   id in a reply window: only these link the probe, refresh the link and confirm a trial
+   image. A WAKE is sent blind, so while active it is ignored even inside a reply window.
+   The station may replace some fields remotely (DIRECTIVE CONFIG, LINK_CFG_N fields of
+   link_cfg_field() in LinkProtocol.h); the config given to probe_init() stays the set every
+   revert, sniff entry and reset returns to. */
 typedef struct {
   uint32_t heartbeat_period_us;
   uint32_t ack_every_n;
@@ -193,6 +201,20 @@ typedef struct {
   uint32_t next_hb_us, hb_count, next_sniff_us, battery_at_us, led_next_us;
   uint32_t edge_us, open_since_us, unsettled_us, edge_last_us, trig_tx_us, svc_flip_us, svc_since_us;
   uint32_t ota_size, ota_crc, ota_version, ota_offset, ota_erased_to, ota_retries;
+  /* Remote parameters and directives (protocol 4). cfg above is the set in force. */
+  probe_config_t def;      /* the config given to probe_init: every revert restores it */
+  uint32_t cfg_at_us;      /* the station set took effect (probation start) */
+  uint32_t awake_end_us;
+  uint16_t cfg_id;         /* ID of the station set in force, 0 = def */
+  uint8_t cfg_src, cfg_reason;          /* LINK_SRC_*, LINK_RV_* (status tail byte t3) */
+  uint8_t dir_id, dir_res, dir_det;     /* last directive handled (tail t5..t7) */
+  bool cfg_ripe;           /* probation time is up (latched, like trial_expired) */
+  bool report;             /* a status tail is pending until a reply follows a frame that carried it */
+  bool tail_out;           /* the last transmission carried the tail */
+  bool force_win;          /* the next heartbeat opens a reply window (after a directive) */
+  bool checkin;            /* this slot asks before sniff: the next unanswered window sniffs */
+  bool booted;             /* no station reply since reset */
+  bool awake;              /* an AWAKE directive runs until awake_end_us */
 } probe_core_t;
 
 /* Initialises the core. Reads the running image header (through plat->flash and
@@ -211,6 +233,13 @@ uint32_t probe_ota_offset(const probe_core_t *c);
 /* The station reports its Wi-Fi service mode (LINK_R_SERVICE in the last ACK): fast blink for
    the first service_blink_us after the flag rose. */
 bool probe_service(const probe_core_t *c);
+/* Remote parameters: ID of the station set in force (0 = the compiled defaults) and the
+   status tail's cfg_state byte (source | revert reason << 2). */
+uint16_t probe_cfg_id(const probe_core_t *c);
+uint8_t probe_cfg_state(const probe_core_t *c);
+/* An AWAKE directive runs (the platform keeps standby off, so a debugger can connect);
+   *end_us = its end. */
+bool probe_awake(const probe_core_t *c, uint32_t *end_us);
 
 #ifdef __cplusplus
 }

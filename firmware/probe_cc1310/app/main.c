@@ -661,29 +661,50 @@ static void rf_sleep(void) {
    port, so a cJTAG connect fails (board.h). With DISALLOW_STANDBY and DISALLOW_IDLE held the
    policy only executes WFI (PRCMSleep()) with the CPU domain on, and a debugger can always
    connect without the RST line. The first loop step or sleep chunk after the window releases
-   both constraints.
-   At the end of the window the JTAG power domain is also switched off: a debugger session
-   (flashing, a memory read) leaves it on, a pin reset does not clear it (only a power-on
-   reset does), and while it is on standby is not the real one. AONWUCJtagPowerOff() only
-   takes effect with no debugger attached; one that connects later powers the domain up
-   again by itself, so debug access is not affected. The log line says whether it was on. */
+   both constraints. The station's AWAKE directive (`probe awake <s>`, probe_awake()) holds
+   them the same way while it runs, so a debugger can be attached to an assembled probe
+   without the RST line; the sleeps stay chunked with a feed (do_sleep), so the watchdog
+   keeps counting, and the AWAKE ends on its own (at most 1800 s).
+   When the hold ends (window or AWAKE) the JTAG power domain is also switched off: a
+   debugger session (flashing, a memory read) leaves it on, a pin reset does not clear it
+   (only a power-on reset does), and while it is on standby is not the real one.
+   AONWUCJtagPowerOff() only takes effect with no debugger attached; one that connects later
+   powers the domain up again by itself, so debug access is not affected. The log line says
+   whether it was on. */
 static bool jtag_pd_on(void) { return (AONWUCPowerStatusGet() & AONWUC_JTAG_POWER_ON) != 0; }
 static bool boot_awake;            /* the two constraints are held */
 static uint32_t boot_awake_end_us;
+static bool boot_window;           /* the debug window after start is open */
+static uint32_t boot_window_end_us;
+static probe_core_t core;          /* the main loop's core (defined again with it below) */
 
 static void boot_awake_start(void) {
 #if BOARD_BOOT_AWAKE_MS
   Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
   Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
-  boot_awake = true;
-  boot_awake_end_us = now_us() + (uint32_t)BOARD_BOOT_AWAKE_MS * 1000u;
+  boot_awake = boot_window = true;
+  boot_awake_end_us = boot_window_end_us = now_us() + (uint32_t)BOARD_BOOT_AWAKE_MS * 1000u;
   EVLOG(log_str("debug window: no standby for "); log_dec((uint32_t)BOARD_BOOT_AWAKE_MS / 1000u);
         log_str(" s, a debugger can connect without RST"));
 #endif
 }
 
+/* Holds the constraints while the debug window is open or an AWAKE runs; boot_awake_end_us
+   is the later of the two ends (do_sleep() ends its chunks there). An AWAKE whose end has
+   passed counts as over before the core's next step notices it. */
 static void boot_awake_poll(void) {
-  if (boot_awake && (int32_t)(now_us() - boot_awake_end_us) >= 0) {
+  const uint32_t now = now_us();
+  if (boot_window && (int32_t)(now - boot_window_end_us) >= 0) boot_window = false;
+  uint32_t e = 0;
+  const bool ca = probe_awake(&core, &e) && (int32_t)(e - now) > 0;
+  const bool want = boot_window || ca;
+  if (want && !boot_awake) {
+    Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
+    Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
+    boot_awake = true;
+    LOG_EVENT(LOG_K_RF, "stay-awake: no standby, a debugger can connect; ms left", (e - now) / 1000u, 0);
+  }
+  if (!want && boot_awake) {
     const bool jtag_was_on = jtag_pd_on();
 #if BOARD_JTAG_PD_OFF
     AONWUCJtagPowerOff();
@@ -694,6 +715,7 @@ static void boot_awake_poll(void) {
     LOG_EVENT(LOG_K_WINDOW, NULL, jtag_was_on ? 1u : 0u, 0);
     (void)jtag_was_on;  /* builds without the log */
   }
+  if (want) boot_awake_end_us = boot_window && (!ca || (int32_t)(boot_window_end_us - e) > 0) ? boot_window_end_us : e;
 }
 
 /* ---- Contact simulator (BOARD_CONTACT_SIM, bench only) --------------------------------------
@@ -849,6 +871,26 @@ static void sim_start(void) {
   EVLOG(log_str("contact simulator: "); log_dec((uint32_t)SIM_N);
         log_str(" scenarios in a loop, first touch in 15 s"));
   sim_after(SIM_START_MS);
+}
+/* SIM directive (probe_platform_t.sim): stop (contact released) until resume, select or a
+   reset; select n plays scenario n next, resume goes on with the current one, both after the
+   usual pause. The player runs from the ClockP callback, so it is stopped and replanned with
+   interrupts masked. VERIFY on the rig: ClockP_stop/start with interrupts masked. */
+static uint8_t plat_sim(void *ctx, uint8_t arg) {
+  (void)ctx;
+  if ((unsigned)arg < LINK_SIM_RESUME && (unsigned)arg >= SIM_N) return LINK_DR_RANGE;
+  const uintptr_t key = HwiP_disable();
+  ClockP_stop(sim_clk);
+  sim_level(false);
+  sim_nsteps = sim_step = 0;
+  if (arg != LINK_SIM_STOP) {
+    if ((unsigned)arg < SIM_N) { sim_scn = arg; sim_left = sim_table[arg].count; }
+    sim_after(SIM_PAUSE_MS);
+  }
+  HwiP_restore(key);
+  LOG_EVENT(LOG_K_RF, arg == LINK_SIM_STOP ? "sim stop" : arg == LINK_SIM_RESUME ? "sim resume, scenario" : "sim select, scenario",
+            sim_scn, 0);
+  return LINK_DR_APPLIED;
 }
 #endif
 
@@ -1150,6 +1192,9 @@ static void app_init(probe_event_t *ev) {
     .battery_mv = plat_battery_mv,
     .reboot = plat_reboot,
     .tx_sched_us = {TX_SCHED_HOT_US, TX_SCHED_COLD_US},  /* rf_run(): absolute TX start */
+#if BOARD_CONTACT_SIM
+    .sim = plat_sim,
+#endif
   };
   const probe_identity_t id = {
     .probe_id = probe_id,

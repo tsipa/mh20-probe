@@ -12,7 +12,11 @@ corrupted image, rollback of images that must never confirm (deaf receiver, dead
 dead transmitter), the reply window and reply deadline, a foreign probe on the channel, the
 station's Wi-Fi service mode end to end (60 s hold, reply flag, probe fast blink, outputs
 unchanged, idle timeout, a probe update from the page, a protocol 1 probe) and the probe on
-a calibrated RC LF clock (+-500 ppm, +-2000 ppm as a stress case).
+a calibrated RC LF clock (+-500 ppm, +-2000 ppm as a stress case). Protocol 4: remote parameters in
+one packet (and back to the defaults in one), one push per wake and its cost, a set that breaks the
+link or resets the probe, a battery pull, a station restart, two stations, 10 % / 30 % loss, the
+check-in rescue, stay-awake with the station gone, RESET during a closure, closures swept across the
+CONFIG and SIM replies, an update with a desired set, protocol 1 / 3 probes and an older station.
 Writes build/tests/link-sim-validation.json."""
 from collections import namedtuple
 from pathlib import Path
@@ -37,21 +41,27 @@ P = {n: i for i, n in enumerate(
     'SEED LOSS PROBE_BASE STATION_BASE PROBE_PPB STATION_PPB LEAD_COLD LEAD_HOT RX_LEAD PROBE_TURN IRQ_LAT '
     'PREAMBLE_MIN REOPEN_MIN REOPEN_MAX REOPEN_US ST_FEED ST_REPLY ST_WAKE ST_CAL ST_TURN ST_JITTER ERASE_US '
     'BOOT_US PROBE_ID RSSI_PROBE RSSI_STATION INTF_PERIOD INTF_ID ST_CAL_LINKED ST_CAL_DEFER ST_LOOP '
-    'PROBE_PROTO1'.split())}
+    'PROBE_PROTO1 PROBE_PROTO3 PROBE_DEAF_WITH_CFG PROBE_RESET_WITH_CFG ST_MUTE_T0 ST_MUTE_T1 ST1_LOSS ST2 ST2_LOSS '
+    'ST2_REPLY ST_OLD ST_DEAF_T0 ST_DEAF_T1'.split())}
 PSTAT = {n: i for i, n in enumerate(
     'powered alive mode linked trial trig slot fw ota_offset boots reboots nor bad_ops erases programs radio dead '
-    'service led proto1_rejects'.split())}
+    'service led proto1_rejects cfg_id cfg_state awake dir reset_reason crashes dropped_dirs'.split())}
 SSTAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offers=6, otaData=7, aborts=8,
              closures=9, losses=10, txTimeouts=11, lateTrips=12, updatesOk=13, updatesFailed=14, paired=20,
              pairedId=21, waking=22, otaState=23, otaStatus=24, otaOffset=25, armed=26, versionKnown=27, fw=28,
              trig=29, lastLatency=30, powered=31, calibrations=32, sleepMode=33, nvsPaired=34, nvsId=35,
              lateReplies=36, flushes=37, calScheduled=38, calSkipped=39, ready=40, updating=41, phase=42,
              service=43, serviceHolds=44, idleLeft=45, serviceHeld=46, proto=47, requests=48,
-             lateErrors=49, lateError=50, lateTrip=51)
+             lateErrors=49, lateError=50, lateTrip=51,
+             paramState=52, mark=53, sends=54, setupReason=55, slotReset=56, slotAwake=57, slotSim=58, checkins=59,
+             oneWay=60, directives=61, queries=62, desiredId=63, target=64, tailKnown=65, oldKnown=66, configs=67,
+             probeCfgId=68, strikes=69, overrides=70, probeSource=71, resetReason=72, muted=73, state=74,
+             resetTries=75, awakeTries=76, simTries=77)
 LATE_HOLD = 120 * S  # LINK_STATION_LATE_HOLD_US
-CMD = dict(sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10)
-R_TX, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT, R_SVC, R_LED = range(1, 14)
-PROBE, STATION, INTF = 0, 1, 2
+CMD = dict(sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, config_set=15,
+           config_default=16, config_retry=17, reset=19, awake=20, sim=21)
+R_TX, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT, R_SVC, R_LED, R_TAIL = range(1, 15)
+PROBE, STATION, INTF, STATION2 = 0, 1, 2, 3
 M_SNIFF, M_ACTIVE, M_TRIGGERED, M_RELEASING, M_OTA = range(5)
 B_NONE, B_NORMAL, B_TRIAL, B_FALLBACK = range(4)
 OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED = range(6)
@@ -60,6 +70,8 @@ FREE, TRIP, OFF = 3, 5, 4  # output bits: READY | loop closed << 1 | trip << 2
 HB_AIR, TRIG_AIR, REL_AIR, ACK_AIR, OTA_REQ_AIR, OTA_DATA_AIR = 3520, 3520, 3840, 3040, 4160, 10880  # RELEASED: + age_us
 # Co-simulation defaults (link_sim_wasm.cpp reset()).
 IRQ_LAT, LEAD_COLD, LEAD_HOT, ST_FEED, ST_REPLY, ST_TURN, ST_CAL, ST_CAL_DEFER = 25, 1000, 200, 150, 400, 50, 800, 10000
+# Protocol 4: a probe-initiated sniff follows the check-in (the slot's frame with the status tail and a 3 ms window).
+CHECKIN = LEAD_COLD + 4800 + 3000 + 1000
 
 REC = struct.Struct('<QIIII8s')
 Rec = namedtuple('Rec', 't kind a b c d')
@@ -661,7 +673,7 @@ def test_station_power_loss():
         s.runfor(32 * S)
         last = s.rx(PROBE)[-1]
         sniff = [m for m in s.modes(t) if m[1] == M_SNIFF]
-        assert len(sniff) == 1 and 30 * S <= sniff[0][0] - last.t <= 30 * S + 100 * MS + 1000, sniff[0][0] - last.t
+        assert len(sniff) == 1 and 30 * S <= sniff[0][0] - last.t <= 30 * S + 100 * MS + CHECKIN, sniff[0][0] - last.t
         assert not s.tx(PROBE, since=sniff[0][0])
         # Power returns: the probe is woken within one sniff period.
         t2 = s.now()
@@ -731,7 +743,7 @@ def test_pair_command():
         pairs = s.of(R_PAIR, since=t)
         assert [(r.a, r.b) for r in pairs] == [(0, 0), (1, PID)], pairs
         sniff = [m for m in s.modes(t) if m[1] == M_SNIFF]
-        assert sniff and 30 * S <= sniff[0][0] - last_ack.end <= 30 * S + 100 * MS, sniff
+        assert sniff and 30 * S <= sniff[0][0] - last_ack.end <= 30 * S + 100 * MS + CHECKIN, sniff
         hello = s.rx(STATION, [pl.HELLO], since=t)[0]
         assert 60 * S - 100 * MS <= hello.t - sniff[0][0] <= 60 * S + 50 * MS, hello.t - sniff[0][0]
         assert pairs[1].t - t <= 30 * S + 60 * S + 500 * MS and s.ps('linked') and s.out_at(s.now()) == FREE
@@ -1353,6 +1365,643 @@ def test_rc_lf_clock():
                          count['fixed'], worst['fixed']))
 
 
+# ---- 9. Protocol 4: remote parameters, check-in, directives -----------------------------------------
+HELLO4_AIR, HB_TAIL_AIR, CONFIG_AIR, DIR_AIR, DIR_ARG_AIR = 5760, 4800, 6240, 3040, 3200
+PS4 = {n: i for i, n in enumerate('disabled unknown old_proto old_layout defaults pending sent probation in_sync '
+                                  'failed_no_answer failed_link failed_restart rejected layout conflict unknown_set'.split())}
+PM4 = {n: i for i, n in enumerate('none no_answer link restart rejected layout conflict defaults_failed'.split())}
+SL4 = {n: i for i, n in enumerate('none pending sent accepted running done ended failed rejected unsupported expired '
+                                  'cancelled'.split())}
+ST_SETUP = 8
+CFG_WORD = {c[0]: (c[7], c[6]) for c in pl.CFG}  # name: (probe_config_t word, scale)
+WANT = dict(link_timeout=60, trigger_burst=3, release_debounce=5)
+
+
+def cfg_set(s, name, v):
+    return s.cmd('config_set', pl.CFG_INDEX[name] << 16 | v)
+
+
+def cfg_default(s, name=None):
+    return s.cmd('config_default', 0xFF if name is None else pl.CFG_INDEX[name])
+
+
+def p4_pair(seed=1, desired=None, loss=0.0, check=True, settle=1 * S, **params):
+    """Paired station with an optional desired set (operator commands before the probe starts),
+    probe booted from the factory image."""
+    s = Sim(seed, loss, **params)
+    s.factory()
+    s.c('station_nvs', 1, PID)
+    s.power(STATION, True)
+    s.run(200 * MS + seed * 137)
+    for n, v in (desired or {}).items():
+        assert cfg_set(s, n, v) == 0, n
+    s.t_boot = s.now()
+    s.power(PROBE, True)
+    s.runfor(settle)
+    if check:
+        assert s.ps('linked') and s.out_at(s.now()) == FREE, (s.modes(), s.outs())
+    return s
+
+
+def dirs(s, since=0, until=2**64, ops=None):
+    """DIRECTIVE frames the station put on the air: (tx, dir_id, op)."""
+    return [(x, x.body[0], x.body[1]) for x in s.tx(STATION, [pl.DIRECTIVE], since, until)
+            if ops is None or x.body[1] in ops]
+
+
+def tails(s, since=0, until=2**64):
+    """Status tails of the probe's frames: (t, tx id, fields)."""
+    out = []
+    for r in s.of(R_TAIL, since, until):
+        d = r.d
+        out.append((r.t, r.a, dict(layout=d[0], cfg_id=d[1] | d[2] << 8, src=d[3] & 3, reason=d[3] >> 2 & 7,
+                                   pflags=d[4], dir_id=d[5], op=d[6] >> 4, res=d[6] & 15, det=d[7])))
+    return out
+
+
+def checkins(s, since=0, until=2**64):
+    return [t for t in tails(s, since, until) if t[2]['pflags'] & pl.P_CHECKIN]
+
+
+def sniffs(s, since=0):
+    return [m[0] for m in s.modes(since) if m[1] == M_SNIFF]
+
+
+def probe_charge(s, since, until):
+    """Probe radio charge (mA s, estimate): 20 mA for every frame on air, 9 mA for every reply
+    window (3 ms, or up to the end of a reply received in it)."""
+    rx = sorted(r.t for r in s.rx(PROBE, since=since, until=until + 20 * MS))
+    q = 0.0
+    for x in s.tx(PROBE, since=since, until=until, whole=False):
+        q += 20.0 * (x.end - x.t) / S
+        if x.flags & pl.F_ACKWIN:
+            got = [t for t in rx if x.end < t <= x.end + 15 * MS]
+            q += 9.0 * ((got[0] - x.end) if got else 3000) / S
+    return q
+
+
+def check_cfg_words(s, want):
+    for n, (word, scale) in CFG_WORD.items():
+        v = want.get(n)
+        d = [c for c in pl.CFG if c[0] == n][0][2]
+        assert s.u('probe_cfg_word', word) == (d if v is None else v) * scale, (n, s.u('probe_cfg_word', word))
+
+
+def deadline_of(s, until):
+    """The probe's link deadline: 30 s after the last station reply it received before `until`
+    (the compiled link timeout, probe clock at 0 ppm)."""
+    last = [r for r in s.rx(PROBE, until=until) if r.type != pl.WAKE][-1]
+    return last.t + 30 * S
+
+
+def test_config_one_packet():
+    """The operator's desired set reaches the probe in ONE packet: the CONFIG answering its boot
+    HELLO; the probe reports the new ID in the forced window 100 ms later, READY rises then; the
+    set is confirmed when the station still answers 10 s later. Closures swept across the ACK
+    afterwards trip exactly as with the compiled defaults."""
+    lat = {}
+    for desired in (None, WANT):
+        s = p4_pair(seed=201, desired=desired)
+        if desired:
+            want_id = pl.cfg_id(pl.cfg_block(**WANT))
+            assert s.ss('desiredId') == want_id
+            hello = s.rx(STATION, [pl.HELLO])[0]
+            d = dirs(s)
+            assert len(d) == 1 and d[0][2] == pl.D_CONFIG and d[0][0].L == 30 and d[0][0].end - d[0][0].t == CONFIG_AIR
+            assert d[0][0].t == hello.t + ST_REPLY, (d, hello)
+            ready = s.first_out(FREE, s.t_boot)
+            assert ready - hello.t <= 200 * MS, ready - hello.t
+            assert s.ps('cfg_id') == want_id and s.ps('cfg_state') & 3 == pl.SRC_PROBATION
+            check_cfg_words(s, WANT)
+            rep = [t for t in tails(s) if t[2]['cfg_id'] == want_id][0]
+            assert rep[2]['op'] == pl.D_CONFIG and rep[2]['res'] == pl.DR_APPLIED and rep[0] - d[0][0].end <= 101 * MS
+            s.runfor(11 * S)
+            conf = [t for t in tails(s) if t[2]['src'] == pl.SRC_CONFIRMED][0]
+            assert 10 * S <= conf[0] - d[0][0].end <= 10 * S + 1100 * MS, conf[0] - d[0][0].end
+            assert s.ss('paramState') == PS4['in_sync'] and len(dirs(s)) == 1 and s.ss('configs') == 1
+            report['config_one_packet'] = dict(ready_after_hello_us=ready - hello.t,
+                                               confirmed_after_us=conf[0] - d[0][0].end)
+        else:
+            s.runfor(11 * S)
+            assert not dirs(s) and s.ss('paramState') == PS4['defaults'] and s.ps('cfg_id') == 0
+            check_cfg_words(s, {})
+        out = []
+        for off in range(0, 4100, 100):
+            end = next_ackwin_end(s)
+            tc = end + off
+            s.contact(tc, tc + 50 * MS)
+            s.run(tc + 1 * S)
+            out.append(s.first_out(TRIP, tc) - tc)
+        assert not dirs(s, since=s.t_boot + 12 * S) and s.ss('lateErrors') == 0
+        lat[bool(desired)] = out
+    assert lat[True] == lat[False], (lat[True], lat[False])
+    print('PASS: remote parameters in one packet: the CONFIG answering the boot HELLO (6.24 ms), the new ID '
+          'reported 100 ms later, READY %.0f ms after the HELLO, confirmed %.1f s after the apply; 41 closures '
+          'swept across the ACK trip exactly as with the defaults (%d..%d us).'
+          % (report['config_one_packet']['ready_after_hello_us'] / MS,
+             report['config_one_packet']['confirmed_after_us'] / S, min(lat[True]), max(lat[True])))
+
+
+def test_config_default_one_packet():
+    """probe config default with the probe on the desired set: one 3.04 ms DEFAULTS frame, the
+    probe back on its compiled values, READY dips until it reports them."""
+    s = p4_pair(seed=211, desired=WANT)
+    s.runfor(12 * S)
+    assert s.ss('paramState') == PS4['in_sync']
+    t = s.now()
+    assert cfg_default(s) == 0 and s.ss('desiredId') == 0
+    assert s.out_at(t) == OFF  # READY low at the command: the probe does not run the target any more
+    s.runfor(3 * S)
+    d = dirs(s, since=t)
+    assert len(d) == 1 and d[0][2] == pl.D_DEFAULTS and d[0][0].L == 10 and d[0][0].end - d[0][0].t == DIR_AIR
+    back = s.first_out(FREE, t)
+    assert back - t <= 500 * MS + 100 * MS + LEAD_COLD + HB_TAIL_AIR + ST_FEED + 1 * MS, back - t
+    assert s.ps('cfg_id') == 0 and s.ps('cfg_state') == pl.SRC_DEFAULTS | pl.RV_DEFAULTS << 2
+    check_cfg_words(s, {})
+    assert s.ss('paramState') == PS4['defaults']
+    report['config_default_dip_us'] = back - t
+    print('PASS: probe config default: one DEFAULTS frame (3.04 ms), the probe on its compiled values (revert '
+          'reason DEFAULTS), READY back %.0f ms after the command.' % ((back - t) / MS))
+
+
+def test_config_each_wake():
+    """Sleep and wake three times: every sniff entry reverts the probe to its defaults (here
+    reason SLEEP), every wake HELLO reports them, one CONFIG per wake converges again; the extra
+    probe charge per wake is small."""
+    charge = {}
+    for desired in (None, WANT):
+        s = p4_pair(seed=221, desired=desired)
+        s.runfor(12 * S)
+        q = []
+        for i in range(3):
+            t = s.now()
+            assert s.cmd('sleep') == 0
+            s.runfor(3 * S)
+            assert s.ps('mode') == M_SNIFF and s.ps('cfg_id') == 0
+            assert s.cmd('wake') == 0
+            s.runfor(75 * S)
+            hello = s.tx(PROBE, [pl.HELLO], since=t)[0]
+            tl = [x for x in tails(s, since=t) if x[1] == hello.id][0][2]
+            assert tl['cfg_id'] == 0 and tl['src'] == pl.SRC_DEFAULTS
+            assert tl['reason'] == (pl.RV_SLEEP if desired else pl.RV_NONE), tl
+            assert len(dirs(s, since=t)) == (1 if desired else 0)
+            assert s.ss('paramState') == (PS4['in_sync'] if desired else PS4['defaults']), s.ss('paramState')
+            q.append(probe_charge(s, hello.t, hello.t + 12 * S))
+        charge[bool(desired)] = q
+    extra = [a - b for a, b in zip(charge[True], charge[False])]
+    assert all(0 < x <= 0.2 for x in extra), extra
+    report['config_each_wake_extra_mAs'] = [round(x, 3) for x in extra]
+    print('PASS: sleep/wake x3 with a desired set: defaults at each HELLO (revert reason SLEEP), one CONFIG per wake, '
+          'extra probe charge per wake %.3f..%.3f mA s (bound 0.2).' % (min(extra), max(extra)))
+
+
+def test_config_breaks_link():
+    """A set that breaks the probe's receiver: on probation the link timeout is at most 30 s, so
+    the check-in comes 30 s after the apply, the probe sniffs and reverts (LINK_LOST); the
+    station that watched the set marks it FAILED and never pushes it again; READY high on the
+    defaults."""
+    s = p4_pair(seed=231, desired=WANT, PROBE_DEAF_WITH_CFG=1)
+    applied = s.rx(PROBE, [pl.DIRECTIVE])[0].t
+    s.runfor(40 * S)
+    ci = checkins(s)
+    sn = sniffs(s)
+    assert len(ci) == 1 and ci[0][2]['src'] == pl.SRC_PROBATION and 30 * S <= ci[0][0] - applied <= 30 * S + 101 * MS
+    assert sn and 0 < sn[0] - ci[0][0] <= HB_TAIL_AIR + 3 * MS + 1 * MS
+    assert s.ss('oneWay') == 1  # the station heard it all along: its replies did not reach the probe
+    s.runfor(62 * S)
+    assert s.ss('mark') == PM4['link'] and s.ss('paramState') == PS4['failed_link'] and s.out_at(s.now()) == FREE
+    hello = [t for t in tails(s, since=sn[0]) if t[2]['reason'] == pl.RV_LINK_LOST]
+    assert hello and s.ps('cfg_id') == 0
+    n_dirs = len(dirs(s))
+    for _ in range(5):
+        assert s.cmd('sleep') == 0
+        s.runfor(3 * S)
+        assert s.cmd('wake') == 0
+        s.runfor(62 * S)
+        assert s.ps('linked') and s.out_at(s.now()) == FREE
+    assert len(dirs(s)) == n_dirs == 1 and s.ss('lateErrors') == 0 and s.ss('mark') == PM4['link']
+    print('PASS: a set that breaks the link: check-in 30 s after the apply (probation cap), sniff, revert LINK_LOST, '
+          'FAILED(LINK) at the next wake, no push over 5 more wakes, READY high on the defaults.')
+
+
+def test_config_restarts():
+    """A set that makes the probe reset 2 s after taking it (watchdog, reason 1): two restarts
+    within 10 minutes give FAILED(RESTART) after exactly two pushes; the probe runs its defaults
+    and READY is high."""
+    s = p4_pair(seed=241, desired=WANT, PROBE_RESET_WITH_CFG=2000)
+    s.runfor(30 * S)
+    assert s.ps('crashes') == 2 and s.ss('strikes') == 2 and s.ss('mark') == PM4['restart'], (s.ps('crashes'), s.ss('mark'))
+    assert len(dirs(s, ops=[pl.D_CONFIG])) == 2 and s.ps('cfg_id') == 0 and s.out_at(s.now()) == FREE
+    assert s.ss('paramState') == PS4['failed_restart'] and s.ss('resetReason') == 1
+    print('PASS: a set that resets the probe: 2 pushes, 2 restarts (reason watchdog), FAILED(RESTART), defaults, '
+          'READY high.')
+
+
+def test_config_probe_reset():
+    """A battery pull with the desired set in force: the probe comes back on its defaults
+    (power-on, no strike), one push converges again."""
+    s = p4_pair(seed=251, desired=WANT)
+    s.runfor(12 * S)
+    t = s.now()
+    s.power(PROBE, False)
+    s.runfor(1 * S)
+    s.power(PROBE, True)
+    s.runfor(3 * S)
+    assert s.ss('resetReason') == 0 and s.ss('strikes') == 0 and s.ss('mark') == PM4['none']
+    assert len(dirs(s, since=t)) == 1 and s.ps('cfg_id') == s.ss('desiredId') and s.out_at(s.now()) == FREE
+    print('PASS: battery pull: defaults after the power-on, no restart strike, one push, back in sync.')
+
+
+def test_config_station_restart():
+    """(a) Station power cycle with the probe on the desired set: the station asks with LINK_R_QUERY,
+    the tail shows the set, nothing is sent, READY within 1.5 s of the first frame. (b) The desired
+    set in NVS changed meanwhile: READY low until the probe reports the new set. (c) The station off
+    during the probation: the probe sniffs and reverts (LINK_LOST); the restarted station has no
+    watch, so it pushes once more and the probe converges."""
+    worst = 0
+    for k, (bases, ppm) in enumerate(CLOCKS):
+        s = p4_pair(seed=261 + k, desired=WANT, bases=bases, ppm=ppm)
+        s.runfor(12 * S)
+        n0 = len(dirs(s))
+        s.power(STATION, False)
+        s.runfor(2 * S)
+        t_on = s.now()
+        s.power(STATION, True)
+        s.runfor(3 * S)
+        first = s.rx(STATION, since=t_on)[0]
+        ready = s.first_out(FREE, t_on)
+        assert ready - first.t <= 1500 * MS and len(dirs(s)) == n0 and s.ss('queries') >= 1, (ready - first.t, s.ss('queries'))
+        assert s.ss('paramState') == PS4['in_sync']
+        worst = max(worst, ready - first.t)
+        # (b)
+        s.power(STATION, False)
+        s.runfor(1 * S)
+        s.c('station_nvs_cfg', pl.CFG_INDEX['trigger_burst'], 4)
+        t_on = s.now()
+        s.power(STATION, True)
+        s.runfor(3 * S)
+        want2 = dict(WANT, trigger_burst=4)
+        assert s.ss('desiredId') == pl.cfg_id(pl.cfg_block(**want2))
+        d = dirs(s, since=t_on)
+        assert len(d) == 1 and d[0][2] == pl.D_CONFIG
+        rep = [t for t in tails(s, since=t_on) if t[2]['cfg_id'] == s.ss('desiredId')][0][0]
+        assert all(b == OFF for _, b in s.outs(t_on, rep)) and s.first_out(FREE, t_on) >= rep
+        check_cfg_words(s, want2)
+    # (c)
+    s = p4_pair(seed=265, desired=WANT)
+    applied = s.rx(PROBE, [pl.DIRECTIVE])[0].t
+    s.run(applied + 2 * S)
+    s.power(STATION, False)
+    s.runfor(40 * S)
+    assert sniffs(s, applied) and s.ps('cfg_id') == 0 and s.ps('cfg_state') == pl.SRC_DEFAULTS | pl.RV_LINK_LOST << 2
+    t_on = s.now()
+    s.power(STATION, True)
+    s.runfor(85 * S)
+    assert s.ss('mark') == PM4['none'] and len(dirs(s, since=t_on)) == 1 and s.ss('paramState') == PS4['in_sync']
+    report['config_station_restart_ready_us'] = worst
+    print('PASS: station restart: QUERY, the tail, no DIRECTIVE, READY %.0f ms after the first frame; a desired set '
+          'changed in NVS holds READY until the probe reports it; a LINK_LOST revert the new station did not watch '
+          'is pushed once more and converges.' % (worst / MS))
+
+
+def test_config_two_stations():
+    """Two paired stations, each hearing the probe half of the time (a reply gets through only when
+    one station answers alone; the other's reply clears the probe's pending report) and hearing each
+    other. A station that hears the other one's replies to the probe, or sees its set replaced, twice
+    within 10 minutes stops with CONFLICT and READY low: with different desired sets and with the
+    same one (its view of the probe could be stale either way). The pushes stop: bounded traffic,
+    no push war."""
+    out = []
+    for seed, other in ((271, 4), (272, 4), (274, 4), (275, 3)):
+        s = p4_pair(seed=seed, check=False, ST2=1, ST2_LOSS=32768, ST1_LOSS=32768, ST2_REPLY=400)
+        assert cfg_set(s, 'trigger_burst', 3) == 0
+        assert s.u('station2_cmd', CMD['config_set'], pl.CFG_INDEX['trigger_burst'] << 16 | other) == 0
+        t0 = s.now()
+        s.runfor(600 * S)
+        d1 = [x.t for x in s.tx(STATION, [pl.DIRECTIVE])]
+        d2 = [x.t for x in s.tx(STATION2, [pl.DIRECTIVE])]
+        marks = (s.ss('mark'), s.u('station2_stat', 1))
+        assert len(d1) <= 2 * 8 and len(d2) <= 2 * 8, (seed, len(d1), len(d2))
+        assert not [t for t in d1 + d2 if t > t0 + 60 * S], seed  # the pushes stopped within a minute
+        assert marks == (PM4['conflict'], PM4['conflict']), (seed, marks)
+        assert not s.ss('ready') and not s.u('station2_stat', 3) and s.ss('setupReason') == 3, seed
+        out.append((len(d1), len(d2), marks))
+    report['two_stations'] = out
+    print('PASS: two stations on one probe (4 seeds, different and equal desired sets): CONFLICT with READY low on '
+          'both, the pushes stop within a minute (%s DIRECTIVEs per station in 10 minutes).'
+          % ', '.join('%d+%d' % o[:2] for o in out))
+
+def push_episodes(s):
+    """An upper bound of the push episodes the station can have started: a HELLO it heard after more
+    than the READY timeout of silence (a wake, the first of a boot), plus one per probe boot (its
+    HELLO with BOOT is a reboot even right after other frames)."""
+    n, prev = 0, None
+    for r in s.rx(STATION):
+        if r.type == pl.HELLO and (prev is None or r.t - prev > 350 * MS):
+            n += 1
+        prev = r.t
+    return n + len(s.boots())
+
+
+def test_config_under_loss():
+    """10 % and 30 % frame loss, 3 seeds each: the parameters converge (at 10 % never a failure)
+    or end in NO_ANSWER after at most 6 sends per episode; a RESET ends DONE or FAILED after at
+    most 6 sends, never two reboots. The budget is per episode, not per HELLO: a boot whose
+    replies are all lost (the station hears its HELLOs, repeated every 100 ms for 3 s) gets
+    exactly 6 pushes, then NO_ANSWER; the probe's next wake gets one more episode."""
+    seed = 280
+    t_boot = 200 * MS + seed * 137  # p4_pair()
+    s = p4_pair(seed=seed, desired=WANT, check=False, settle=3500 * MS, ST_MUTE_T0=0, ST_MUTE_T1=t_boot + 3500 * MS)
+    pushed = s.tx(STATION, [pl.DIRECTIVE], whole=False)
+    heard = len(s.rx(STATION, [pl.HELLO]))  # (the first ones may fall into the station's WAKE transmissions)
+    assert heard >= 20 and len(pushed) == 6 and all(x.id in s.cut for x in pushed), (heard, len(pushed))
+    assert s.ss('mark') == PM4['no_answer'] and s.ps('mode') == M_SNIFF
+    s.runfor(65 * S)
+    assert len(dirs(s)) == 1 and s.ss('mark') == PM4['none'] and s.ps('cfg_id') == s.ss('desiredId')
+    out = []
+    for loss in (0.10, 0.30):
+        for seed in (1, 2, 3):
+            s = p4_pair(seed=280 + seed + int(loss * 100), desired=WANT, loss=loss, check=False, settle=30 * S)
+            episodes = push_episodes(s)
+            n = len(dirs(s, ops=[pl.D_CONFIG]))
+            st, mark = s.ss('paramState'), s.ss('mark')
+            assert st in (PS4['in_sync'], PS4['probation']) or mark == PM4['no_answer'], (loss, seed, st, mark)
+            assert n <= 6 * episodes, (loss, seed, n, episodes)
+            if loss < 0.2:
+                assert mark == PM4['none'] and st in (PS4['in_sync'], PS4['probation']), (seed, st, mark)
+            reboots = s.ps('reboots')
+            assert s.cmd('reset') == 0
+            s.runfor(30 * S)
+            slot, tries = s.ss('slotReset'), s.ss('resetTries')
+            assert slot in (SL4['done'], SL4['failed']) and 1 <= tries <= 6, (loss, seed, slot, tries)
+            nrb = s.ps('reboots') - reboots
+            assert nrb <= 1 and (slot != SL4['done'] or nrb == 1), (loss, seed, slot, nrb)
+            out.append((loss, seed, st, n, slot, tries))
+    report['config_under_loss'] = out
+    print('PASS: parameters and RESET under 10 %% / 30 %% loss (3 seeds each): converged %d of 6, at most 6 sends per '
+          'episode, RESET done or failed after at most 6 sends, never a second reboot.'
+          % len([o for o in out if o[2] in (PS4['in_sync'], PS4['probation'])]))
+
+
+def test_checkin_rescue():
+    """The check-in before sniff: (a) the station gone: exactly one check-in frame and window,
+    then sniff. (b) The station's replies lost until just before the check-in slot, a
+    command given 0.4 s before it: delivered in the check-in window (AWAKE: no sniff; a changed
+    desired set: applied, no sniff; probe reset: a reboot instead of the sniff)."""
+    s = p4_pair(seed=291)
+    t = s.now()
+    s.power(STATION, False)
+    s.runfor(35 * S)
+    ci, sn = checkins(s, t), sniffs(s, t)
+    win = [x for x in s.tx(PROBE, since=t) if x.flags & pl.F_ACKWIN and x.t > ci[0][0] - 1]
+    assert len(ci) == 1 and len(sn) == 1 and win[0].L == 21 and 0 < sn[0] - win[0].end <= 3 * MS + 200
+    assert not s.tx(PROBE, since=sn[0] + 1)
+    for what in ('awake', 'config', 'reset'):
+        s = p4_pair(seed=292)
+        t0 = s.now()
+        s.set('ST_MUTE_T0', t0); s.set('ST_MUTE_T1', WRAP - 1)
+        s.runfor(20 * MS)  # a reply that started before t0 has arrived
+        dl = deadline_of(s, s.now())
+        # The check-in is the first slot at or after the deadline (about 93 ms after it here); the replies to
+        # the last regular window (about 7 ms before it) are lost as well.
+        s.set('ST_MUTE_T1', dl + 50 * MS)
+        s.run(dl - 400 * MS)
+        if what == 'awake':
+            assert s.cmd('awake', 30) == 0
+        elif what == 'config':
+            assert cfg_set(s, 'trigger_burst', 3) == 0
+        else:
+            assert s.cmd('reset') == 0
+        s.run(dl + 1 * S)
+        ci = checkins(s, t0)
+        assert len(ci) == 1 and ci[0][0] >= dl, (what, ci)
+        got = s.rx(PROBE, [pl.DIRECTIVE], since=ci[0][0])
+        assert got and got[0].t - ci[0][0] < 15 * MS, (what, got)
+        assert s.ss('muted') >= 1
+        if what == 'reset':
+            rb = s.of(R_REBOOT, ci[0][0])  # (the core reports SNIFF at the reboot step itself)
+            assert rb and not [t for t in sniffs(s, t0) if t != rb[0].t], (rb, sniffs(s, t0))
+        else:
+            s.runfor(300 * S)
+            assert not sniffs(s, t0) and s.ps('linked')
+            if what == 'awake':
+                assert s.ss('slotAwake') in (SL4['running'], SL4['ended'])
+            else:
+                assert s.ps('cfg_id') == s.ss('desiredId') != 0
+    print('PASS: check-in: with the station gone one check-in frame (4.8 ms, tail CHECKIN) and its window, then '
+          'sniff; with the station\'s replies lost up to the check-in slot, an AWAKE, a new desired set and '
+          'a RESET are each delivered in the check-in window (no sniff; reboot).')
+
+
+def test_awake_directive():
+    """probe awake 300 s, then the station gone: no sniff until the AWAKE ends; unlinked, every
+    slot carries a HELLO (AWAKE flag, no BOOT); at the end one check-in, then sniff. probe awake
+    off and probe sleep end it early."""
+    s = p4_pair(seed=301)
+    assert s.cmd('awake', 30) == 0
+    s.runfor(2 * S)
+    assert s.ps('awake') and s.ss('slotAwake') == SL4['running']
+    got = s.rx(PROBE, [pl.DIRECTIVE])[0].t
+    end = got + 300 * S
+    t_off = s.now()
+    s.power(STATION, False)
+    s.runfor(310 * S)
+    sn = sniffs(s, t_off)
+    assert len(sn) == 1 and end <= sn[0] <= end + 101 * MS + HELLO4_AIR + 4 * MS, (sn, end)
+    hellos = s.tx(PROBE, [pl.HELLO], since=t_off)
+    tl = {x[1]: x[2] for x in tails(s, since=t_off)}
+    assert len(hellos) >= 2500 and all(tl[h.id]['pflags'] & pl.P_AWAKE for h in hellos[:-1])
+    assert not any(tl[h.id]['pflags'] & pl.P_BOOT for h in hellos)
+    assert tl[hellos[-1].id]['pflags'] & pl.P_CHECKIN and not tl[hellos[-1].id]['pflags'] & pl.P_AWAKE
+    # probe awake off: the link times out 30 s after the station goes, as without AWAKE.
+    for stop in ('awake_off', 'sleep'):
+        s = p4_pair(seed=302)
+        assert s.cmd('awake', 30) == 0
+        s.runfor(2 * S)
+        t = s.now()
+        if stop == 'awake_off':
+            assert s.cmd('awake', 0) == 0
+            s.runfor(2 * S)
+            assert not s.ps('awake') and s.ss('slotAwake') == SL4['ended']
+            s.power(STATION, False)
+            s.runfor(40 * S)
+            sn = sniffs(s, t)
+            assert sn and sn[0] - t <= 35 * S
+        else:
+            assert s.cmd('sleep') == 0
+            s.runfor(2 * S)
+            assert s.ps('mode') == M_SNIFF and not s.ps('awake') and s.ss('slotAwake') == SL4['ended']
+    print('PASS: probe awake 300 s with the station gone: no sniff until its end (%d HELLOs with the AWAKE flag), '
+          'then one check-in and sniff; probe awake off and probe sleep end it.' % len(hellos))
+
+
+def test_awake_missed_closure():
+    """probe awake with the downlink dead (the station hears the probe, the probe not the station):
+    past its link deadline the probe sends a HELLO without BOOT in every slot, the station stays
+    linked with READY high. A short closure whose TRIGGERED and RELEASED frames all miss the station
+    shows up only as a new trig_count in the next HELLO. That probe did not restart, so the station
+    trips with the late-trip error (loop open, READY low) instead of resyncing the count."""
+    s = p4_pair(seed=306)
+    assert s.cmd('awake', 30) == 0
+    s.runfor(2 * S)
+    assert s.ss('slotAwake') == SL4['running']
+    t0 = s.now()
+    s.set('ST_MUTE_T0', t0); s.set('ST_MUTE_T1', WRAP - 1)
+    s.runfor(33 * S)
+    hellos = s.tx(PROBE, [pl.HELLO], since=t0 + 31 * S)
+    tl = {x[1]: x[2] for x in tails(s, since=t0)}
+    assert len(hellos) >= 15 and not any(tl[h.id]['pflags'] & pl.P_BOOT for h in hellos)
+    assert all(tl[h.id]['pflags'] & pl.P_AWAKE for h in hellos) and s.out_at(s.now()) == FREE and s.ss('lateErrors') == 0
+    x = s.run_until_tx(PROBE, [pl.HELLO], 1 * MS, 1 * S)
+    tc = x.end + 2 * MS
+    s.set('ST_DEAF_T0', tc - 1 * MS); s.set('ST_DEAF_T1', tc + 120 * MS)
+    s.contact(tc, tc + 40 * MS)
+    s.run(tc + 500 * MS)
+    assert len(s.tx(PROBE, [pl.TRIGGERED], since=tc)) == 5 and len(s.tx(PROBE, [pl.RELEASED], since=tc)) == 3
+    assert not s.rx(STATION, [pl.TRIGGERED, pl.RELEASED], since=tc - 1 * MS)
+    nxt = s.rx(STATION, [pl.HELLO], since=tc)[0]
+    out = s.first_out(OFF, tc)
+    assert nxt.t > tc + 120 * MS and out is not None and 0 <= out - nxt.t <= ST_FEED + 1 * MS, (nxt, out)
+    assert s.ss('lateErrors') == 1 and s.ss('lateError') and s.ss('trig') == s.ps('trig')
+    print('PASS: probe awake with the downlink dead: HELLOs without BOOT; a closure missed in full trips at the next '
+          'HELLO (%.0f ms after the edge) with the late-trip error, no silent resync.' % ((out - tc) / MS))
+
+
+def test_reset_directive():
+    """probe reset during a closure: the trip and the release are reported as usual, the RESET goes
+    out in the first window after the release, the probe reboots (reason system reset), READY is
+    low from the command until the HELLO with BOOT. Idle: the reboot follows within one window."""
+    s = p4_pair(seed=311)
+    tc = s.now() + 50 * MS
+    s.contact(tc, tc + 2 * S)
+    s.run(tc + 500 * MS)
+    t = s.now()
+    assert s.cmd('reset') == 0 and s.ss('setupReason') == 4
+    s.run(tc + 5 * S)
+    rel = s.tx(PROBE, [pl.RELEASED], since=tc)
+    d = dirs(s, since=t)
+    reboot = s.of(R_REBOOT, t)
+    assert len(rel) == 3 and len(d) == 1 and d[0][2] == pl.D_RESET and d[0][0].t > rel[-1].end, (rel, d)
+    assert len(reboot) == 1 and reboot[0].t > rel[-1].end and reboot[0].t - d[0][0].end < 1 * MS
+    assert TRIP in [b for _, b in s.outs(tc, t)]
+    hello = s.rx(STATION, [pl.HELLO], since=reboot[0].t)[0]
+    assert all(b == OFF for _, b in s.outs(t, hello.t)) and s.first_out(FREE, t) >= hello.t
+    assert s.ss('slotReset') == SL4['done'] and s.ps('reset_reason') == 6 and s.ss('resetReason') == 6
+    t = s.now()
+    assert s.cmd('reset') == 0
+    s.runfor(2 * S)
+    reboot = s.of(R_REBOOT, t)
+    assert len(reboot) == 1 and reboot[0].t - t <= 500 * MS + 10 * MS and s.ss('slotReset') == SL4['done']
+    print('PASS: probe reset: during a closure the trip and the 3 RELEASED go first, the RESET follows in the next '
+          'window, one reboot (reason system reset), READY low until the HELLO; idle within one window.')
+
+
+def test_directive_sweep():
+    """Closures swept across a CONFIG reply (6.24 ms; sent with READY low) trip within 20 ms (no late
+    error); across the 3.20 ms SIM reply within the existing 3-byte ACK bound."""
+    s = p4_pair(seed=321, LEAD_COLD=1300, LEAD_HOT=260)
+    lat_cfg, lat_sim = [], []
+    for k, off in enumerate(range(0, CONFIG_AIR + 800, 250)):
+        end = next_ackwin_end(s)
+        s.run(end - 30 * MS)
+        assert cfg_set(s, 'trigger_burst', 3 if k % 2 == 0 else 4) == 0 and s.out_at(s.now()) == OFF
+        tc = end + off
+        s.contact(tc, tc + 50 * MS)
+        s.run(tc + 2 * S)
+        d = dirs(s, since=end, until=end + 1 * MS)
+        assert len(d) == 1 and d[0][2] == pl.D_CONFIG and d[0][0].t == end + ST_REPLY, (off, d)
+        first = s.rx(STATION, [pl.TRIGGERED], since=tc)[0]
+        lat_cfg.append(first.t + ST_FEED - tc)
+        assert lat_cfg[-1] < 20 * MS and s.ss('lateErrors') == 0, (off, lat_cfg[-1])
+    for off in range(400, 400 + DIR_ARG_AIR + 41, 80):
+        end = next_ackwin_end(s)
+        s.run(end - 30 * MS)
+        assert s.cmd('sim', 3) == 0
+        tc = end + off
+        s.contact(tc, tc + 50 * MS)
+        s.run(tc + 1 * S)
+        d = dirs(s, since=end, until=end + 1 * MS)
+        assert len(d) == 1 and d[0][2] == pl.D_SIM and d[0][0].end - d[0][0].t == DIR_ARG_AIR, (off, d)
+        lat_sim.append(s.first_out(TRIP, tc) - tc)
+        assert lat_sim[-1] <= HOT_MAX, (off, lat_sim[-1])
+    report['directive_sweep_us'] = dict(config_max=max(lat_cfg), sim_max=max(lat_sim), sim_bound=HOT_MAX)
+    print('PASS: %d closures swept across a CONFIG reply (READY low) trip within %d us (< 20 ms, no late error); '
+          '%d across a SIM reply within %d us (bound %d, the 3-byte ACK).'
+          % (len(lat_cfg), max(lat_cfg), len(lat_sim), max(lat_sim), HOT_MAX))
+
+
+def test_ota_with_desired():
+    """An armed update with a desired set in force: no DIRECTIVE from the offer until the verdict,
+    the trial image is confirmed by a plain ACK, then exactly one push brings the set back."""
+    s = p4_pair(seed=331, desired=WANT)
+    s.runfor(12 * S)
+    assert s.bundle(pl.make_bundle(V2, pl.body(8000, 91), pl.body(8000, 92))) == 1
+    t = s.now()
+    assert s.cmd('update') == 0
+    s.runfor(40 * S)
+    ota = s.ota(t)
+    assert ota[0][1] == OTA_OFFERED and ota[-1][1] == OTA_DONE, ota
+    t_offer, t_done = ota[0][0], ota[-1][0]
+    assert not dirs(s, since=t_offer, until=t_done)
+    reboot = s.of(R_REBOOT, t)[0].t
+    first = [x for x in s.tx(STATION, since=reboot) if x.type != pl.WAKE][0]
+    assert first.type == pl.ACK, first
+    after = dirs(s, since=t_done)
+    assert len(after) == 1 and after[0][2] == pl.D_CONFIG and s.ss('paramState') in (PS4['probation'], PS4['in_sync'])
+    assert s.ss('strikes') == 0 and s.ps('fw') == V2 and not s.ps('trial')
+    print('PASS: update with a desired set: no DIRECTIVE from the offer to the verdict, the trial confirmed by an ACK, '
+          'one push afterwards, no restart strike for the update\'s reboot.')
+
+
+def test_service_old_probe_p4():
+    """Protocol 1 and 3 probe images with a v4 station and a desired set: never a DIRECTIVE, READY as
+    before; after a station restart a protocol 3 probe gets at most 6 QUERY flags, then READY."""
+    s = linked_pair(seed=341, PROBE_PROTO1=1)
+    assert cfg_set(s, 'trigger_burst', 3) == 0
+    s.runfor(5 * S)
+    assert not dirs(s) and s.ss('oldKnown') and s.out_at(s.now()) == FREE
+    assert all(x.L == ACK_L for x in s.tx(STATION, [pl.ACK]))
+    s = p4_pair(seed=342, desired=WANT, PROBE_PROTO3=1)
+    s.runfor(5 * S)
+    assert not dirs(s) and s.ss('oldKnown') and s.ss('paramState') == PS4['old_proto'] and s.ss('proto') == 3
+    s.power(STATION, False)
+    s.runfor(1 * S)
+    t_on = s.now()
+    s.power(STATION, True)
+    s.runfor(6 * S)
+    q = [x for x in s.tx(STATION, [pl.ACK], since=t_on) if x.L == ACK_SVC_L and x.body[2] & pl.R_QUERY]
+    first = s.rx(STATION, since=t_on)[0]
+    ready = s.first_out(FREE, t_on)
+    assert 1 <= len(q) <= 6 and s.ss('oldKnown') and not dirs(s) and ready - first.t <= 6 * 500 * MS + 600 * MS
+    assert s.ps('dropped_dirs') == 0
+    print('PASS: protocol 1 / 3 probes with a v4 station and a desired set: no DIRECTIVE, READY as before; after a '
+          'station restart %d QUERY flags (at most 6), then READY %.1f s after the first frame.'
+          % (len(q), (ready - first.t) / S))
+
+
+def test_new_probe_old_station():
+    """A protocol 4 probe with a station that does not send DIRECTIVE or QUERY (protocol 3 behaviour):
+    the probe runs its defaults, its check-in is answered by an ACK (it stays linked), trips as
+    usual."""
+    import random
+    s = p4_pair(seed=351, ST_OLD=1)
+    assert s.ss('paramState') == PS4['disabled'] and s.ps('cfg_id') == 0
+    t0 = s.now()
+    s.set('ST_MUTE_T0', t0); s.set('ST_MUTE_T1', WRAP - 1)
+    s.runfor(20 * MS)
+    dl = deadline_of(s, s.now())
+    s.set('ST_MUTE_T1', dl + 50 * MS)  # up to the check-in slot (see test_checkin_rescue)
+    s.run(dl + 2 * S)
+    ci = checkins(s, t0)
+    assert len(ci) == 1 and not sniffs(s, t0) and s.ps('linked')
+    ack = s.rx(PROBE, [pl.ACK], since=ci[0][0])[0]
+    assert ack.t - ci[0][0] < 10 * MS
+    closure_cycle(s, 5, random.Random(352))
+    assert not dirs(s) and s.ss('queries') == 0
+    print('PASS: protocol 4 probe with an older station: defaults, the check-in answered by an ACK (stays linked), '
+          'normal trips.')
+
+
 def main():
     test_boot_pairing()
     test_wake_from_sniff()
@@ -1376,6 +2025,23 @@ def main():
     test_service_old_probe()
     test_service_update()
     test_rc_lf_clock()
+    test_config_one_packet()
+    test_config_default_one_packet()
+    test_config_each_wake()
+    test_config_breaks_link()
+    test_config_restarts()
+    test_config_probe_reset()
+    test_config_station_restart()
+    test_config_two_stations()
+    test_config_under_loss()
+    test_checkin_rescue()
+    test_awake_directive()
+    test_awake_missed_closure()
+    test_reset_directive()
+    test_directive_sweep()
+    test_ota_with_desired()
+    test_service_old_probe_p4()
+    test_new_probe_old_station()
     (ROOT / 'build/tests/link-sim-validation.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 
 

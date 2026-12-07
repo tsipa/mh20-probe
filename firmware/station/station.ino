@@ -36,6 +36,7 @@
 #include "MachineOutputs.h"
 #include "DisplayPanel.h"
 #include "ServiceWeb.h"
+#include "ProbeParamText.h"
 
 constexpr int PIN_SCK = 18, PIN_MISO = 19, PIN_MOSI = 23, PIN_CS = 5;
 constexpr int PIN_GDO0 = 26; // IOCFG0 = 0x06: high from sync word to end of packet
@@ -145,6 +146,10 @@ uint32_t savedPairGeneration = 0, seenFrames = 0, rateAt = 0, rateFrames = 0, la
 // Touch statistics in NVS (Link::touches): generation last written, millis() of the last try.
 uint32_t savedTouchGeneration = 0, touchSavedAtMs = 0;
 constexpr uint32_t TOUCH_SAVE_MS = 600000;  // automatic writes at most every 10 minutes
+// The probe's desired parameter set in NVS (Link::desired, one 28-byte blob): generation last written,
+// millis() of the last try (a failed write is retried by loop() while READY is low anyway).
+uint32_t savedCfgGeneration = 0, cfgSavedAtMs = 0, seenEventGeneration = 0;
+constexpr uint32_t CFG_RETRY_MS = 10000;
 bool serviceShown = false;  // service mode reported to the probe (LINK_R_SERVICE)
 uint16_t framesPerSecond = 0;
 
@@ -305,6 +310,22 @@ void loadLinkSettings() {
   }
   probeLink.setTouchStats(touches);  // a blob of another layout: counting starts from zero
   savedTouchGeneration = probeLink.touchGeneration;
+  // The operator's desired probe parameters (StationLink::DesiredConfig). Invalid data (another blob
+  // version, an interrupted write, a value out of range) gives the probe's defaults.
+  StationLink::DesiredConfig desired;
+  bool stored = false;
+  if (prefs.begin("probe-cfg", true)) {
+    stored = prefs.getBytesLength("desired") == sizeof(desired) && prefs.getBytes("desired", &desired, sizeof(desired)) == sizeof(desired);
+    if (!stored && prefs.getBytesLength("desired")) Serial.println("Saved probe parameters invalid or from another version: the probe uses its defaults.");
+    prefs.end();
+  }
+  if (stored && !desired.valid()) {
+    Serial.println("Saved probe parameters invalid or from another version: the probe uses its defaults.");
+    desired = StationLink::DesiredConfig();
+  }
+  probeLink.setDesired(desired);
+  savedCfgGeneration = probeLink.cfgGeneration;
+  seenEventGeneration = probeLink.eventGeneration;
 }
 
 // Writes the touch statistics (one fixed-size blob, rewritten in place) with the outputs held
@@ -326,6 +347,28 @@ bool storeTouchStats() {
   }
   endFlashWrite();
   if (ok) savedTouchGeneration = generation;
+  return ok;
+}
+
+// Writes the desired probe parameters (one fixed-size blob, rewritten in place) with the outputs
+// held LOW (beginFlashWrite), like `probe latency`. Callers: `probe config set|default`, and loop()
+// retrying a failed write while READY is low anyway.
+bool storeDesired() {
+  StationLink::DesiredConfig d;
+  uint32_t generation;
+  portENTER_CRITICAL(&linkLock);
+  d = probeLink.desired; generation = probeLink.cfgGeneration;
+  portEXIT_CRITICAL(&linkLock);
+  cfgSavedAtMs = millis();
+  beginFlashWrite();
+  Preferences prefs;
+  bool ok = prefs.begin("probe-cfg", false);
+  if (ok) {
+    ok = prefs.putBytes("desired", &d, sizeof(d)) == sizeof(d);
+    prefs.end();
+  }
+  endFlashWrite();
+  if (ok) savedCfgGeneration = generation;
   return ok;
 }
 
@@ -450,6 +493,7 @@ int stationState(const StationLink::Link &st, uint32_t now, bool radioAlive) {
 }
 const char *stateLabel(int s) {
   return s == 2 ? "TOUCH" : s == 1 ? "READY" : s == 3 ? "HOLD" : s == 4 ? "SLEEP" : s == 5 ? "WAKE_PAUSED" : s == 7 ? "LATE_TRIP" :
+         s == 8 ? "PROBE_SETUP" :
          s == 6 ? "PROBE_UPDATE" : s == -1 ? "NO_RADIO" : s == -3 ? "MAINTENANCE" : s == -4 ? "OUTPUT_GUARD_FAULT" : "NO_LINK";
 }
 
@@ -475,6 +519,10 @@ String statusJson() {
   bool radioAlive;
   snapshot(st, now, radioAlive);
   const bool result = st.otaState >= StationLink::OTA_DONE && st.otaStatus != StationLink::OTA_ST_NONE;
+  // Remote parameters and directives (setup, params, directives, checkins, oneWay).
+  static char params[2048];
+  ProbeParamText::Out p(params, sizeof(params));
+  ProbeParamText::json(p, st, now);
   return String("{\"state\":\"") + stateLabel(stationState(st, now, radioAlive)) + "\",\"paired\":" + (st.paired ? "true" : "false") +
     ",\"wifi\":\"" + StationService::phaseName(ServiceWeb::policy.phase) + "\",\"serviceLeft\":" +
     String((ServiceWeb::policy.idleLeftMs(millis()) + 999) / 1000) +
@@ -491,7 +539,7 @@ String statusJson() {
     ",\"lateError\":" + (st.lateError ? "true" : "false") + ",\"lateLeft\":" + String((st.lateLeftUs(now) + 999999u) / 1000000u) +
     ",\"touches\":[" + String(st.touches.bins[0]) + "," + String(st.touches.bins[1]) + "," + String(st.touches.bins[2]) + "," +
     String(st.touches.bins[3]) + "," + String(st.touches.bins[4]) + "],\"shortest\":" +
-    jsonNumber(st.touches.shortestMs, st.touches.total() != 0) + "}";
+    jsonNumber(st.touches.shortestMs, st.touches.total() != 0) + params + "}";
 }
 
 void printProbeStatus() {
@@ -542,10 +590,71 @@ void printProbeStatus() {
   else if (!t.shortestMs) Serial.print(" shortest=<1ms");
   else Serial.printf(" shortest=%ums", unsigned(t.shortestMs));
   Serial.printf(" nvs=%s\n", st.touchGeneration == savedTouchGeneration ? "saved" : "pending");
+  // Remote parameters and directives (protocol 4); `probe config` shows the full table.
+  static char line[320];
+  ProbeParamText::Out o(line, sizeof(line));
+  ProbeParamText::statusLine(o, st, now);
+  Serial.println(line);
+}
+
+// Probe parameter and directive commands (`probe config ...`, `probe reset`, `probe awake ...`,
+// `probe sim ...`), from the UART and the service page (POST /probe-command): out is the reply.
+// False for every other line (probeCommand() handles those).
+bool probeExtraCommand(const char *line, String &out) {
+  const StationLink::ParsedCommand p = StationLink::parse(line);
+  static char text[2304];
+  ProbeParamText::Out o(text, sizeof(text));
+  StationLink::Link st;
+  uint32_t now;
+  bool radioAlive;
+  switch (p.cmd) {
+    case StationLink::CMD_CONFIG_SHOW:
+      snapshot(st, now, radioAlive);
+      ProbeParamText::table(o, st, now);
+      break;
+    case StationLink::CMD_CONFIG_ERROR:
+      ProbeParamText::configError(o, p);
+      break;
+    case StationLink::CMD_CONFIG_SET: case StationLink::CMD_CONFIG_DEFAULT: case StationLink::CMD_CONFIG_RETRY: {
+      StationLink::Result r;
+      portENTER_CRITICAL(&linkLock);
+      r = probeLink.apply(p.cmd, p.arg);
+      portEXIT_CRITICAL(&linkLock);
+      kickRadio();
+      // A changed desired set is written at once (READY is low for the write, and until the probe
+      // reports the new set anyway).
+      const bool saved = r != StationLink::RES_OK || p.cmd == StationLink::CMD_CONFIG_RETRY || storeDesired();
+      snapshot(st, now, radioAlive);
+      ProbeParamText::configReply(o, st, now, p, r, saved);
+      break;
+    }
+    case StationLink::CMD_RESET: case StationLink::CMD_AWAKE: case StationLink::CMD_SIM: {
+      StationLink::Result r;
+      portENTER_CRITICAL(&linkLock);
+      r = probeLink.apply(p.cmd, p.arg);
+      portEXIT_CRITICAL(&linkLock);
+      kickRadio();
+      snapshot(st, now, radioAlive);
+      ProbeParamText::directiveReply(o, st, p.cmd, p.arg, r);
+      break;
+    }
+    case StationLink::CMD_INVALID:
+      if (!strncmp(line, "probe awake", 11)) o.add("probe awake <1-1800 s> (rounded up to 10 s) | probe awake off");
+      else if (!strncmp(line, "probe sim", 9)) o.add("probe sim <0-253> | probe sim on | probe sim off");
+      else if (!strncmp(line, "probe config", 12)) o.add("probe config | probe config set <name> <value> | probe config default [<name>] | probe config retry");
+      else return false;
+      break;
+    default:
+      return false;
+  }
+  out = text;
+  return true;
 }
 
 // UART "probe ..." lines (ServiceWeb hook). Returns false for other lines.
 bool probeCommand(const char *line) {
+  String extra;
+  if (probeExtraCommand(line, extra)) { Serial.println(extra); return true; }
   uint32_t arg = 0;
   const StationLink::Command c = StationLink::parseCommand(line, arg);
   if (c == StationLink::CMD_NONE) return false;
@@ -553,6 +662,8 @@ bool probeCommand(const char *line) {
     Serial.println("probe status | probe sleep | probe wake | probe hold | probe pair");
     Serial.println("probe update | probe update off | probe latency <1000-60000 us> | probe latency off");
     Serial.println("probe stats save | probe stats reset");
+    Serial.println("probe config | probe config set <name> <value> | probe config default [<name>] | probe config retry");
+    Serial.println("probe reset | probe awake <1-1800 s>|off | probe sim <n>|on|off");
     return true;
   }
   if (c == StationLink::CMD_STATUS) { printProbeStatus(); return true; }
@@ -566,7 +677,8 @@ bool probeCommand(const char *line) {
   portEXIT_CRITICAL(&linkLock);
   kickRadio();
   switch (c) {
-    case StationLink::CMD_SLEEP: Serial.println("Probe sleep: READY drops now, SLEEP is sent in the next reply window; no WAKE until probe wake or probe hold."); break;
+    case StationLink::CMD_SLEEP: Serial.println("Probe sleep: READY drops now, SLEEP is sent in the next reply window; no WAKE until probe wake or probe hold "
+                                                "(probe awake <s> wakes it for that time only)."); break;
     case StationLink::CMD_WAKE: Serial.println("Normal operation: the station wakes the probe and outputs follow it."); break;
     case StationLink::CMD_HOLD: Serial.println("Hold: the probe stays awake, READY stays low and the loop open. Use probe wake to resume."); break;
     case StationLink::CMD_PAIR: Serial.println("Pairing cleared. The first probe that answers a broadcast WAKE is paired: an active probe "
@@ -606,6 +718,7 @@ void publishPanel(const StationLink::Link &st, int state, uint32_t now) {
   s.lastFrameAt = st.lastFrameUs(); s.lastTouchMs = lastTouchMs; s.framesPerSecond = framesPerSecond;
   s.armed = st.armed; s.bundleVersion = st.bundleVersion(); s.otaState = st.otaState;
   s.otaOffset = st.otaOffset; s.otaSize = st.otaSize;
+  s.setup = st.setupReason(); s.paramsFailed = st.failMark();
   DisplayPanel::publish(s);
 }
 
@@ -624,7 +737,7 @@ void setup() {
   ServiceWeb::Hooks hooks;
   hooks.statusJson = statusJson; hooks.serialLine = probeCommand;
   hooks.bundleBegin = bundleBegin; hooks.bundleWrite = bundleWrite; hooks.bundleEnd = bundleEnd;
-  hooks.bundleAbort = bundleAbort; hooks.arm = armHook;
+  hooks.bundleAbort = bundleAbort; hooks.arm = armHook; hooks.probeCommand = probeExtraCommand;
   ServiceWeb::begin(safeServiceOutputs, hooks);
   DisplayPanel::begin();
   pbundle_info_t info;
@@ -684,6 +797,18 @@ void loop() {
   if (st.touchGeneration != savedTouchGeneration && !st.ready(now) && millis() - touchSavedAtMs >= TOUCH_SAVE_MS &&
       !storeTouchStats())
     Serial.println("Could not save the touch statistics.");
+  // Desired probe parameters: written by the command itself; a failed write is retried here, only
+  // while READY is low anyway and at most every CFG_RETRY_MS.
+  if (st.cfgGeneration != savedCfgGeneration && !st.ready(now) && millis() - cfgSavedAtMs >= CFG_RETRY_MS && !storeDesired())
+    Serial.println("Could not save the probe parameters; the new value applies until the station restarts.");
+  // Parameter and directive events (StationLink::Link::lastEvent; several in one pass: the last one).
+  if (st.eventGeneration != seenEventGeneration) {
+    seenEventGeneration = st.eventGeneration;
+    static char event[256];
+    ProbeParamText::Out o(event, sizeof(event));
+    ProbeParamText::eventLine(o, st);
+    if (event[0]) Serial.println(event);
+  }
   if (st.stats.framesOk != seenFrames) {
     rateFrames += st.stats.framesOk - seenFrames;
     seenFrames = st.stats.framesOk;

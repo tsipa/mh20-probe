@@ -301,6 +301,14 @@ PIN_Status PIN_setOutputValue(PIN_Handle h, PIN_Id id, uint_t v) {
   return PIN_SUCCESS;
 }
 PIN_Status PIN_setInterrupt(PIN_Handle h, PIN_Config c) { (void)h; pin_apply(c, PIN_BM_IRQ); return PIN_SUCCESS; }
+static void contact_change(bool closed);
+/* The contact simulator (BOARD_CONTACT_SIM) drives the contact pin high through R1: a touch. */
+PIN_Status PIN_setOutputEnable(PIN_Handle h, PIN_Id id, bool on) {
+  (void)h;
+  if (id < NPIN) pin[id].out_en = on;
+  if (id == BOARD_CONTACT_DIO) contact_change(on);
+  return PIN_SUCCESS;
+}
 PIN_Status PIN_clrPendInterrupt(PIN_Handle h, PIN_Id id) { (void)h; (void)id; io_event = false; return PIN_SUCCESS; }
 PIN_Status PIN_setConfig(PIN_Handle h, PIN_Config m, PIN_Config c) { (void)h; pin_apply(c, m); return PIN_SUCCESS; }
 PIN_Status PINCC26XX_setMux(PIN_Handle h, PIN_Id id, int32_t mux) {
@@ -398,25 +406,49 @@ void UARTCharPut(uint32_t b, uint8_t c) {
 }
 
 /* ---- ClockP (NoRTOS, 10 us ticks) ----------------------------------------------------------- */
-static ClockP_Fxn clk_fn;
-static uintptr_t clk_arg;
-static bool clk_active;
-static uint32_t clk_ticks;
-static uint64_t clk_deadline;
+/* Several instances (the RTC guard timer, the contact simulator's player), told apart by their
+   ClockP_Struct. */
+#define NCLK 2u
+static struct {
+  ClockP_Handle h;
+  ClockP_Fxn fn;
+  uintptr_t arg;
+  bool active;
+  uint32_t ticks;
+  uint64_t deadline;
+} clks[NCLK];
+static unsigned nclk;
+static unsigned clk_of(ClockP_Handle h) {
+  for (unsigned i = 0; i < nclk; ++i) if (clks[i].h == h) return i;
+  host_halt(HOST_HALT_MODEL);  /* not constructed */
+  return 0;
+}
 uint32_t ClockP_getSystemTickPeriod(void) { return 10u; }
 void ClockP_Params_init(ClockP_Params *p) { p->startFlag = false; p->period = 0; p->arg = 0; }
 ClockP_Handle ClockP_construct(ClockP_Struct *s, ClockP_Fxn f, uint32_t timeout, ClockP_Params *p) {
-  clk_fn = f; clk_ticks = timeout; clk_arg = p ? p->arg : 0;
+  unsigned i = 0;
+  while (i < nclk && clks[i].h != (ClockP_Handle)s) ++i;
+  if (i == NCLK) host_halt(HOST_HALT_MODEL);
+  if (i == nclk) nclk++;
+  clks[i].h = (ClockP_Handle)s; clks[i].fn = f; clks[i].ticks = timeout; clks[i].arg = p ? p->arg : 0;
+  clks[i].active = false;
   return (ClockP_Handle)s;
 }
-void ClockP_setTimeout(ClockP_Handle h, uint32_t ticks) { (void)h; clk_ticks = ticks; }
+void ClockP_setTimeout(ClockP_Handle h, uint32_t ticks) { clks[clk_of(h)].ticks = ticks; }
 /* ClockP counts on the RTC: a timeout of d LF-clock microseconds lasts d / (1 + lf_ppm 1e-6). */
 void ClockP_start(ClockP_Handle h) {
-  (void)h;
-  clk_active = true;
-  clk_deadline = t_us + (uint64_t)clk_ticks * 10u * 1000000u / (uint64_t)(1000000 + lf_ppm);
+  const unsigned i = clk_of(h);
+  clks[i].active = true;
+  clks[i].deadline = t_us + (uint64_t)clks[i].ticks * 10u * 1000000u / (uint64_t)(1000000 + lf_ppm);
 }
-void ClockP_stop(ClockP_Handle h) { (void)h; clk_active = false; }
+void ClockP_stop(ClockP_Handle h) { clks[clk_of(h)].active = false; }
+/* The instance that is due first, or NCLK. */
+static unsigned clk_next(void) {
+  unsigned best = NCLK;
+  for (unsigned i = 0; i < nclk; ++i)
+    if (clks[i].active && (best == NCLK || clks[i].deadline < clks[best].deadline)) best = i;
+  return best;
+}
 
 /* ---- RF driver and radio ---------------------------------------------------------------- */
 static struct {
@@ -438,6 +470,9 @@ static uint32_t ntx;
 #define NRX 1024
 static uint64_t rx_time[NRX];  /* RX windows: start (after any TX in the chain) and length */
 static uint32_t rx_window[NRX], nrx;
+static uint8_t tail_last[LINK_TAIL_LEN];  /* status tail of the last HELLO / HEARTBEAT that carried one */
+static uint32_t ntail;
+static uint8_t frame_buf[LINK_FRAME_MAX];  /* queue_frame(): written by the test */
 
 void RF_Params_init(RF_Params *p) { p->nInactivityTimeout = 0; }
 RF_Handle RF_open(RF_Object *o, RF_Mode *m, RF_RadioSetup *s, RF_Params *p) { (void)m; (void)s; (void)p; rf.h = o; return o; }
@@ -466,6 +501,14 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
         tx_age[ntx] = RF_cmdPropTx.pktLen >= 10u && f[0] == LINK_T_TRIGGERED ? (uint16_t)(f[8] | f[9] << 8) : 0xFFFFu;
         tx_time[ntx] = t;
         ntx++;
+      }
+      {
+        const uint8_t *f = RF_cmdPropTx.pPkt;
+        const unsigned body = f[0] == LINK_T_HELLO ? LINK_BODY_HELLO : f[0] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
+        if (body && RF_cmdPropTx.pktLen == LINK_HEADER_LEN + body + LINK_TAIL_LEN + LINK_CRC_LEN) {
+          for (unsigned i = 0; i < LINK_TAIL_LEN; ++i) tail_last[i] = f[LINK_HEADER_LEN + body + i];
+          ntail++;
+        }
       }
       t += link_airtime_us(RF_cmdPropTx.pktLen);
       rf.tx_end = t; rf.tx_pending = true;
@@ -541,9 +584,10 @@ static void deliver_due(void) {
       cb_pending = false;
       io_event = false;  /* the PIN driver's HWI clears the IOC edge flag */
       if (pin_cb) pin_cb(pin_handle, BOARD_CONTACT_DIO);
-    } else if (clk_active && clk_deadline <= t_us) {
-      clk_active = false;
-      clk_fn(clk_arg);
+    } else if (clk_next() < NCLK && clks[clk_next()].deadline <= t_us) {
+      const unsigned i = clk_next();
+      clks[i].active = false;
+      clks[i].fn(clks[i].arg);
     } else if (rf.busy && rf_next() <= t_us) {
       rf_fire();
     } else {
@@ -557,7 +601,7 @@ static uint64_t next_event(void) {
   uint64_t next = UINT64_MAX;
   if (nsched) next = sched[0].t;
   if (cb_pending && cb_at < next) next = cb_at;
-  if (clk_active && clk_deadline < next) next = clk_deadline;
+  if (clk_next() < NCLK && clks[clk_next()].deadline < next) next = clks[clk_next()].deadline;
   if (rf.busy && rf_next() < next) next = rf_next();
   return next;
 }
@@ -627,6 +671,15 @@ HOST_EXPORT(queue_wake) void h_queue_wake(uint32_t id) {
   link_encode_wake(rx_queued, id ? id : HWREG(FCFG1_BASE + FCFG1_O_MAC_15_4_0), 1u);
   rx_is_queued = true;
 }
+/* Any station frame written to frame_buf() (n bytes, [0] = length byte) for the next RX window. */
+HOST_EXPORT(frame_buf) uint32_t h_frame_buf(void) { return (uint32_t)(uintptr_t)frame_buf; }
+HOST_EXPORT(queue_frame) void h_queue_frame(uint32_t n) {
+  if (n > sizeof rx_queued || n != frame_buf[0] + 1u) host_halt(HOST_HALT_MODEL);
+  for (uint32_t i = 0; i < n; ++i) rx_queued[i] = frame_buf[i];
+  rx_is_queued = true;
+}
+/* Byte i of the status tail of the last HELLO / HEARTBEAT that carried one (stat 31 counts them). */
+HOST_EXPORT(tail_byte) uint32_t h_tail_byte(uint32_t i) { return i < LINK_TAIL_LEN ? tail_last[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(tx_type) uint32_t h_tx_type(uint32_t i) { return i < ntx ? tx_type[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(tx_time) uint64_t h_tx_time(uint32_t i) { return i < ntx ? tx_time[i] : 0u; }
 HOST_EXPORT(op_at) uint32_t h_op_at(uint32_t i) { return i < nops ? ops[i] : 0u; }
@@ -684,6 +737,7 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
     case 28: return io_frozen;
     case 29: return frozen_led_writes;
     case 30: return pad_sleep;
+    case 31: return ntail;
     default: return 0;
   }
 }

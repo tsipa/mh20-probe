@@ -9,7 +9,8 @@ Section 8 compiles app/main.c and bootloader/boot.c against the host model in
 firmware/probe_cc1310/check/host (fake driverlib, PIN, RF, Power, ClockP; time, watchdog,
 radio and contact input simulated) and checks the watchdog, the fault handler (reset, or the
 BOARD_FAULT_HALT halt loop), the bootloader's trial boot and shutdown, the contact edge
-timestamps, the battery reading under TX load and the debug UART pin. It proves the platform logic against the model, not the TI drivers or the hardware.
+timestamps, the battery reading under TX load, the debug UART pin, and the protocol 4 hooks (the
+AWAKE directive holding the power constraints, the SIM directive driving the contact simulator). It proves the platform logic against the model, not the TI drivers or the hardware.
 """
 from pathlib import Path
 import importlib.util
@@ -866,3 +867,128 @@ for ppm in (0, 500, -500, 2000, -2000):
 print('PASS: RC LF clock: with SCLK_LF off by 0 / +-500 / +-2000 ppm, HELLO and sniff periods scale by 1/(1+e), reply '
       'and sniff windows stay 3.000 / 12.000 ms, TRIGGERED.age_us errs by e * age within two RTC ticks (the first, '
       'scheduled frame too; the second, which carries the first hot TX lead estimate, within 170 us).')
+
+# -- Protocol 4 on the platform (main.c): the AWAKE directive holds the debug window's power
+#    constraints (boot_awake_poll), the SIM directive drives the contact simulator --
+sys.path.insert(0, str(ROOT / 'tests'))
+import probe_testlib as pl  # noqa: E402
+
+HOST_P4 = (('probe_host_noawake', ['BOARD_BRINGUP=0', 'BOARD_BOOT_AWAKE_MS=0']), ('probe_host_sim', ['BOARD_CONTACT_SIM=1']))
+HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_P4})
+
+
+def deliver(h, dir_id, op, args=b'', limit_ms=3000):
+    """Queues a DIRECTIVE for the next RX window and steps until the probe has handled it.
+    Returns (model time, dir_res)."""
+    f = pl.directive(PROBE_ID, 1, dir_id, op, args)
+    h.ex['memory'].write(h.store, f, h.frame_buf())
+    h.queue_frame(len(f))
+    end = h.time_us() + limit_ms * 1000
+    while h.time_us() < end:
+        h.app_step()
+        st = h.awake_state(4)
+        if st & 0xFF == dir_id:
+            return h.time_us(), st >> 8 & 0xFF
+    raise AssertionError('directive %d not handled' % dir_id)
+
+
+def held_by(h):
+    return h.constraint(DISALLOW_STANDBY), h.constraint(DISALLOW_IDLE)
+
+
+# AWAKE 30 (300 s) in the boot HELLO's window of the bring-up build (120 s window): both
+# constraints stay held past the window until the AWAKE ends; the sleeps between the HELLOs (the
+# station is gone: unlinked, a HELLO every slot) are WFI with the watchdog fed; released once.
+h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+h.app_init()
+t_dir, res = deliver(h, 1, pl.D_AWAKE, bytes([30]))
+assert res == pl.D_AWAKE << 4 | pl.DR_APPLIED and h.awake_state(0) and held_by(h) == (1, 1), (res, held_by(h))
+h.app_run(200000, 10000000)
+assert h.awake_state(0) and not h.awake_state(2) and h.awake_state(1) and held_by(h) == (1, 1)
+assert h.stat(19) == 0 and not h.awake_state(5)  # no standby so far; unlinked after the 30 s link timeout
+h.app_run(t_dir // 1000 + 299000, 10000000)
+assert held_by(h) == (1, 1) and h.stat(19) == 0
+h.app_run(t_dir // 1000 + 305000, 10000000)
+w = h.wdtd()
+assert held_by(h) == (0, 0) and not h.awake_state(0) and h.mode() == 0 and h.stat(0) == HALT['none'], (held_by(h), h.mode())
+assert w['resets'] == 0 and w['feeds'] > 2900, w  # fed at every step and sleep chunk
+h.app_run(t_dir // 1000 + 430000, 10000000)
+assert h.stat(19) > 100000 and h.stat(0) == HALT['none'] and held_by(h) == (0, 0)  # standby from then on, no second release
+log = bytes(h.uart_byte(i) for i in range(h.stat(14)))
+closed = [l for l in log.split(b'\r\n') if b'debug window closed' in l]
+assert len(closed) == 1 and 299.0 <= float(closed[0][1:closed[0].index(b']')]) <= 302.0, closed
+# AWAKE 0 releases them within one sleep chunk; the probe goes on (linked by that reply).
+h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+h.app_init()
+deliver(h, 1, pl.D_AWAKE, bytes([30]))
+h.app_run(150000, 10000000)
+assert held_by(h) == (1, 1) and not h.awake_state(5)
+t0, res = deliver(h, 2, pl.D_AWAKE, bytes([0]))
+assert res == pl.D_AWAKE << 4 | pl.DR_APPLIED and not h.awake_state(0)
+h.app_step()
+assert held_by(h) == (0, 0) and h.time_us() - t0 <= 1000000 and h.awake_state(5) and h.stat(0) == HALT['none']
+# Without a debug window (BOARD_BOOT_AWAKE_MS=0) and in the field build (30 s window) an AWAKE alone
+# takes and releases both constraints.
+for module, units, window in (('probe_host_noawake', 3, 0), ('probe_host_prod', 6, 30000)):
+    h = Host(module, flash=[(mk.SLOT_BASE[0], factory_a)])
+    h.app_init()
+    assert held_by(h) == ((1, 1) if window else (0, 0)) and h.awake_state(2) == (1 if window else 0)
+    t0, res = deliver(h, 1, pl.D_AWAKE, bytes([units]))
+    h.app_step()
+    assert res == pl.D_AWAKE << 4 | pl.DR_APPLIED and held_by(h) == (1, 1), (module, held_by(h))
+    h.app_run(t0 // 1000 + units * 10000 - 500, 10000000)
+    assert held_by(h) == (1, 1), module
+    h.app_run(t0 // 1000 + units * 10000 + 500, 10000000)
+    assert held_by(h) == (0, 0) and h.stat(0) == HALT['none'] and h.wdt(8) == 0, (module, held_by(h))
+# SIM without the simulator (default build): UNSUPPORTED (build), and the tail says so.
+h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+h.app_init()
+n0 = h.stat(31)
+t0, res = deliver(h, 9, pl.D_SIM, bytes([3]))
+assert res == pl.D_SIM << 4 | pl.DR_UNSUPPORTED and h.awake_state(4) >> 16 == pl.DU_BUILD
+h.app_run(t0 // 1000 + 150, 100000)  # the forced window 100 ms later carries the result
+tail = [h.tail_byte(i) for i in range(8)]
+assert h.stat(31) > n0 and tail[5:] == [9, pl.D_SIM << 4 | pl.DR_UNSUPPORTED, pl.DU_BUILD] and not tail[4] & pl.P_SIM, tail
+print('PASS: AWAKE directive on the platform: the constraints of the debug window stay held past its end until the '
+      'AWAKE ends (300 s of WFI with the watchdog fed, unlinked HELLOs), released once ("debug window closed" at the '
+      'AWAKE end); AWAKE 0 releases them at the next step; with no window (BOARD_BOOT_AWAKE_MS=0) and in the field '
+      'build an AWAKE alone takes and releases them; SIM without the simulator answers UNSUPPORTED in the tail.')
+
+# BOARD_CONTACT_SIM=1: stop releases the contact (DIO0 output off) until select or resume; both
+# start touches again after the 3 s pause.
+SIM_PAUSE_US = 3000000  # deliver() returns after the step that handled the directive has run its next action (<= 0.1 s)
+
+
+def triggered_since(h, t):
+    return [h.tx_time(i) for i in range(h.stat(2)) if h.tx_type(i) == 0x03 and h.tx_time(i) >= t]
+
+
+h = Host('probe_host_sim', flash=[(mk.SLOT_BASE[0], factory_a)])
+h.app_init()
+t0, res = deliver(h, 1, pl.D_SIM, bytes([pl.SIM_STOP]))
+assert res == pl.D_SIM << 4 | pl.DR_APPLIED and not h.pin_state(0) & 1
+h.app_run(20000, 10000000)  # the first touch would come 15 s after the start
+assert not triggered_since(h, 0) and not h.pin_state(0) & 1 and h.awake_state(5)
+assert [h.tail_byte(i) for i in range(5, 8)] == [1, pl.D_SIM << 4 | pl.DR_APPLIED, 0] and h.tail_byte(4) & pl.P_SIM
+assert deliver(h, 2, pl.D_SIM, bytes([250]))[1] == pl.D_SIM << 4 | pl.DR_RANGE  # no such scenario
+t1, res = deliver(h, 3, pl.D_SIM, bytes([3]))
+assert res == pl.D_SIM << 4 | pl.DR_APPLIED
+h.app_run(t1 // 1000 + 8000, 10000000)
+trig = triggered_since(h, t1)
+assert trig and SIM_PAUSE_US - 150000 <= trig[0] - t1 <= SIM_PAUSE_US + 200000, (trig[:2], t1)
+for _ in range(5):  # stop again (BUSY while a simulated touch is on: retried)
+    t2, res = deliver(h, 4, pl.D_SIM, bytes([pl.SIM_STOP]))
+    if res & 15 == pl.DR_APPLIED:
+        break
+    h.app_run(h.time_us() // 1000 + 700, 10000000)
+assert res & 15 == pl.DR_APPLIED
+h.app_run(t2 // 1000 + 6000, 10000000)
+assert not triggered_since(h, t2 + 50000) and not h.pin_state(0) & 1
+t3, res = deliver(h, 5, pl.D_SIM, bytes([pl.SIM_RESUME]))
+assert res == pl.D_SIM << 4 | pl.DR_APPLIED
+h.app_run(t3 // 1000 + 8000, 10000000)
+trig = triggered_since(h, t3)
+assert trig and SIM_PAUSE_US - 150000 <= trig[0] - t3 <= SIM_PAUSE_US + 200000 and h.stat(0) == HALT['none'], (trig[:2], t3)
+print('PASS: SIM directive with the contact simulator: stop releases the contact and no touch follows (also past the '
+      '15 s first touch), an unknown scenario is RANGE, select 3 and resume start touches after the 3 s pause; the '
+      'tail carries the result and the SIM flag.')

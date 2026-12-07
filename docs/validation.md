@@ -12,6 +12,7 @@
 | P3 probe radio board (`hardware/probe_cc1310`, round, 49 mm) | Design checks only | KiCad ERC, DRC (with schematic parity) and the extra checks in `tools/probe.py check` | Clean; not fabricated or assembled ([VERIFY list](../hardware/probe_cc1310/README.md#verify-not-proven-yet)) |
 | Station service mode (Wi-Fi on demand, probe fast blink) | Host tests and co-simulation | `tests/verify_service.py`, `tests/verify_station_link.py`, `tests/verify_probe_core.py`, `tests/verify_link_sim.py` | Pass; page not run in a browser, Wi-Fi not run on the ESP32 |
 | Probe link end to end (probe + station) | Co-simulation and a short bench run | `tests/link_sim_wasm.cpp`, [bench run](#cc1310-probe-bench-run) | Pass at short range |
+| Remote probe parameters, check-in and directives (protocol 4, [probe-link.md](probe-link.md#remote-parameters-and-directives)) | Host tests, co-simulation, platform host model | `tests/verify_probe_core.py`, `tests/verify_station_link.py`, `tests/verify_link_sim.py`, `tests/verify_mkimage.py`, `make check` | Pass; not run on hardware; the station sketch and service page changes not yet compiled with arduino-cli |
 
 ## Bench prototype
 

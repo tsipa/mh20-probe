@@ -1,8 +1,10 @@
 /* HOST TEST ONLY. app/main.c compiled for the host model (host_model.c), with exports that
    drive it from tests/verify_mkimage.py: whole loop steps (app_init, app_step) and single
-   platform functions. Built three times by the test: with the default options (bring-up
-   mode), with BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0 (and more), and with
-   BOARD_BRINGUP=0 (the field configuration). */
+   platform functions. Built five times by the test: with the default options (bring-up
+   mode), with BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0 (and more), with BOARD_BRINGUP=0
+   (the field configuration), with BOARD_BRINGUP=0 BOARD_BOOT_AWAKE_MS=0 (no debug window:
+   only the AWAKE directive holds the power constraints) and with BOARD_CONTACT_SIM=1 (the
+   contact simulator and its SIM directive). */
 #include "host_model.h"
 
 #define main probe_app_main
@@ -33,6 +35,21 @@ HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
   }
 }
 HOST_EXPORT(mode) uint32_t h_mode(void) { return (uint32_t)probe_mode(&core); }
+/* Stay-awake state: 0 an AWAKE runs (probe_awake), 1 the constraints are held (boot_awake),
+   2 the debug window after start is open, 3 the core's AWAKE end (us), 4 the last directive
+   (dir_id | dir_res << 8 | dir_det << 16), 5 linked. */
+HOST_EXPORT(awake_state) uint32_t h_awake_state(uint32_t i) {
+  uint32_t end = 0;
+  const bool on = probe_awake(&core, &end);
+  switch (i) {
+    case 0: return on;
+    case 1: return boot_awake;
+    case 2: return boot_window;
+    case 3: return end;
+    case 4: return core.dir_id | (uint32_t)core.dir_res << 8 | (uint32_t)core.dir_det << 16;
+    default: return probe_linked(&core);
+  }
+}
 HOST_EXPORT(contact_arm) void h_contact_arm(uint32_t on) { contact_arm(on != 0); }
 HOST_EXPORT(make_event) void h_make_event(uint32_t kind) { make_event(&h_ev, (probe_ev_kind_t)kind, false); }
 HOST_EXPORT(battery_mv) uint32_t h_battery_mv(void) { return plat_battery_mv(NULL); }

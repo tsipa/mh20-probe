@@ -157,6 +157,9 @@ int f_program(void *, uint32_t addr, const uint8_t *d, uint32_t n) {
 }
 uint16_t f_battery(void *) { ++battery_reads; return (uint16_t)param[P_BATTERY]; }
 void f_reboot(void *) { rebooted = true; ++reboots; }
+// Contact simulator hook (probe_platform_t.sim): records the calls, answers sim_result.
+uint32_t sim_count, sim_arg_last, sim_result;
+uint8_t f_sim(void *, uint8_t arg) { ++sim_count; sim_arg_last = arg; return (uint8_t)sim_result; }
 
 void log_action(const probe_action_t *a) {
   if (nlog >= LOG_MAX) return;
@@ -292,6 +295,8 @@ void reset(unsigned start, unsigned closed) {
   plat.ctx = nullptr; plat.flash = flash; plat.flash_erase = f_erase; plat.flash_program = f_program;
   plat.battery_mv = f_battery; plat.reboot = f_reboot;
   plat.tx_sched_us[0] = plat.tx_sched_us[1] = 0;
+  plat.sim = nullptr;  // no contact simulator unless sim_mode() turns it on
+  sim_count = sim_arg_last = 0; sim_result = LINK_DR_APPLIED;
 }
 void set_param(unsigned id, unsigned value) {
   if (id >= P_COUNT) return;
@@ -385,6 +390,30 @@ unsigned trial() { return probe_trial(&core); }
 unsigned trig() { return probe_trig_count(&core); }
 unsigned ota_offset() { return probe_ota_offset(&core); }
 EXPORT(service) unsigned service() { return probe_service(&core); }
+// Remote parameters and directives (protocol 4). cfg_word: the config in force (get_cfg is the
+// config given to the next init()).
+EXPORT(cfg_word) unsigned cfg_word(unsigned index) {
+  return index < sizeof core.cfg / sizeof(uint32_t) ? reinterpret_cast<const uint32_t *>(&core.cfg)[index] : 0xDEADBEEFu;
+}
+EXPORT(cfg_id) unsigned cfg_id() { return probe_cfg_id(&core); }
+EXPORT(cfg_state) unsigned cfg_state() { return probe_cfg_state(&core); }
+// Bit 31: an AWAKE runs; the end in the core's clock otherwise in awake_end().
+EXPORT(awake_on) unsigned awake_on() { return probe_awake(&core, nullptr); }
+EXPORT(awake_end) unsigned awake_end() { uint32_t e = 0; probe_awake(&core, &e); return e; }
+// Last directive handled: dir_id | result << 8 | det << 16 (result = the dir_res byte).
+EXPORT(dir_state) unsigned dir_state() { return core.dir_id | (unsigned)core.dir_res << 8 | (unsigned)core.dir_det << 16; }
+// Contact simulator hook for the next init(): enabled = plat.sim set, result = what it answers.
+EXPORT(sim_mode) void sim_mode(unsigned enabled, unsigned result) { plat.sim = enabled ? f_sim : nullptr; sim_result = result; }
+// The shared parameter table (LinkProtocol.h link_cfg_field): k 0 def, 1 min, 2 max, 3 zero_ok,
+// 4 scale; 0xDEADBEEF past the table.
+EXPORT(cfg_field) unsigned cfg_field(unsigned i, unsigned k) {
+  link_cfg_range_t r;
+  if (!link_cfg_field(i, &r)) return 0xDEADBEEFu;
+  const unsigned v[] = {r.def, r.min, r.max, r.zero_ok, r.scale};
+  return k < 5 ? v[k] : 0xDEADBEEFu;
+}
+EXPORT(sim_calls) unsigned sim_calls() { return sim_count; }
+EXPORT(sim_last) unsigned sim_last() { return sim_arg_last; }
 unsigned stat(unsigned id) {
   const unsigned v[] = {battery_reads, reboots, nprogram, nor_violations, bad_ops, (unsigned)nerase};
   return id < sizeof v / sizeof v[0] ? v[id] : 0;

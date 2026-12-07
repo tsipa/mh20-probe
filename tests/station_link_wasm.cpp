@@ -1,9 +1,12 @@
 // Station link logic (firmware/station/StationLink.h, also its pairing save order), output
-// mapping, probe bundle storage and the web upload's request state (ProbeBundleStore.h),
-// driven by tests/verify_station_link.py with frames built in Python.
+// mapping, probe bundle storage, the web upload's request state (ProbeBundleStore.h) and the
+// operator text of the probe parameters (ProbeParamText.h: `probe config`, command replies,
+// event lines, the /status JSON), driven by tests/verify_station_link.py with frames built in
+// Python.
 #include "StationLink.h"
 #include "MachineOutputs.h"
 #include "ProbeBundleStore.h"
+#include "ProbeParamText.h"
 
 // Exports added after the list in scripts/test.py are named here.
 #ifdef __wasm__
@@ -23,6 +26,86 @@ void *memcpy(void *dst, const void *src, size_t n) {
   auto *s = static_cast<const unsigned char *>(src);
   for (size_t i = 0; i < n; ++i) d[i] = s[i];
   return dst;
+}
+// The formatting ProbeParamText.h uses (tests/wasm_libc/stdio.h): flags '-' and '0', a width
+// (digits or '*'), a string precision ('.' digits or '*'), the length 'l' and the conversions
+// d i u x X s c %. Like C99 it returns the length the whole output would have and always
+// terminates the buffer (n > 0); an unknown conversion returns -1.
+int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
+  size_t len = 0;
+  auto put = [&](char c) { if (len + 1 < n) buf[len] = c; ++len; };
+  for (; *fmt; ++fmt) {
+    if (*fmt != '%') { put(*fmt); continue; }
+    ++fmt;
+    bool left = false, zero = false;
+    for (;; ++fmt) {
+      if (*fmt == '-') left = true;
+      else if (*fmt == '0') zero = true;
+      else break;
+    }
+    int width = 0;
+    if (*fmt == '*') { width = va_arg(ap, int); ++fmt; if (width < 0) { left = true; width = -width; } }
+    else while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+    int prec = -1;
+    if (*fmt == '.') {
+      ++fmt; prec = 0;
+      if (*fmt == '*') { prec = va_arg(ap, int); ++fmt; }
+      else while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + (*fmt++ - '0');
+    }
+    bool lng = false;
+    while (*fmt == 'l') { lng = true; ++fmt; }
+    char digits[24];
+    const char *s = digits;
+    int sl = 0;
+    bool neg = false, num = true;
+    switch (*fmt) {
+      case 'd': case 'i': case 'u': case 'x': case 'X': {
+        unsigned long v;
+        if (*fmt == 'd' || *fmt == 'i') {
+          const long sv = lng ? va_arg(ap, long) : va_arg(ap, int);
+          neg = sv < 0;
+          v = neg ? 0ul - static_cast<unsigned long>(sv) : static_cast<unsigned long>(sv);
+        } else {
+          v = lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned);
+        }
+        const unsigned base = *fmt == 'x' || *fmt == 'X' ? 16u : 10u;
+        const char *set = *fmt == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+        char rev[24];
+        int k = 0;
+        do { rev[k++] = set[v % base]; v /= base; } while (v);
+        while (k) digits[sl++] = rev[--k];
+        break;
+      }
+      case 's': {
+        s = va_arg(ap, const char *);
+        if (!s) s = "(null)";
+        while (s[sl] && (prec < 0 || sl < prec)) ++sl;
+        num = false;
+        break;
+      }
+      case 'c': digits[0] = char(va_arg(ap, int)); sl = 1; num = false; break;
+      case '%': digits[0] = '%'; sl = 1; num = false; break;
+      default:
+        if (n) buf[len < n ? len : n - 1] = 0;
+        return -1;
+    }
+    const int body = sl + (neg ? 1 : 0);
+    const int pad = width > body ? width - body : 0;
+    if (!left && !(zero && num)) for (int i = 0; i < pad; ++i) put(' ');
+    if (neg) put('-');
+    if (!left && zero && num) for (int i = 0; i < pad; ++i) put('0');
+    for (int i = 0; i < sl; ++i) put(s[i]);
+    if (left) for (int i = 0; i < pad; ++i) put(' ');
+  }
+  if (n) buf[len < n ? len : n - 1] = 0;
+  return int(len);
+}
+int snprintf(char *buf, size_t n, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  const int r = vsnprintf(buf, n, fmt, ap);
+  va_end(ap);
+  return r;
 }
 }
 
@@ -205,6 +288,119 @@ EXPORT(touchRestore) void touchRestore(unsigned n, unsigned shortest, unsigned m
   link.setTouchStats(t);
 }
 
+// ---- Remote parameters and directives (protocol 4) ----------------------------------------------
+EXPORT(directives) void directives(unsigned on) { link.cfg.directives = on != 0; }
+EXPORT(cfgSet) unsigned cfgSet(unsigned field, unsigned v) {
+  return link.apply(StationLink::CMD_CONFIG_SET, field << 16 | (v & 0xFFFFu));
+}
+EXPORT(cfgDefault) unsigned cfgDefault(unsigned field) { return link.apply(StationLink::CMD_CONFIG_DEFAULT, field); }
+EXPORT(cfgRetry) unsigned cfgRetry() { return link.apply(StationLink::CMD_CONFIG_RETRY, 0); }
+// 0 paramState, 1 target, 2 mark, 3 markField, 4 sends, 5 desiredId, 6 restartStrikes, 7 watchId,
+// 8 overrideStrikes, 9 suspect, 10 cfgGeneration, 11 eventGeneration, 12 matched, 13 tailKnown,
+// 14 oldKnown, 15 queries, 16 nextId, 17 inflight.on, 18 inflight.id, 19 inflight.op, 20 lastSentId,
+// 21 lastEvent.kind, 22 lastEvent.state, 23 lastEvent.op, 24 setupHold, 25 paramMatch,
+// 26 desired gen (block[1]), 27 idSeeded, 28 lastEvent.result.
+EXPORT(paramInfo) unsigned paramInfo(unsigned k) {
+  const auto &p = link.ps;
+  switch (k) {
+    case 0: return link.paramState(); case 1: return link.target(); case 2: return p.mark; case 3: return p.markField;
+    case 4: return p.sends; case 5: return link.desiredId; case 6: return p.restartStrikes; case 7: return p.watchId;
+    case 8: return p.overrideStrikes; case 9: return p.suspect; case 10: return link.cfgGeneration;
+    case 11: return link.eventGeneration; case 12: return p.matched; case 13: return link.probe.tailKnown;
+    case 14: return link.probe.oldKnown; case 15: return link.probe.queries; case 16: return link.nextId;
+    case 17: return link.inflight.on; case 18: return link.inflight.id; case 19: return link.inflight.op;
+    case 20: return p.lastSentId; case 21: return link.lastEvent.kind; case 22: return link.lastEvent.state;
+    case 23: return link.lastEvent.op; case 24: return link.setupHold(); case 25: return link.paramMatch();
+    case 26: return link.desired.block[1]; case 27: return link.idSeeded; case 28: return link.lastEvent.result;
+    default: return 0xDEADBEEFu;
+  }
+}
+// The desired set as the sketch stores it (28 bytes into lineBuf), and restored from it at boot.
+EXPORT(desiredBlob) unsigned desiredBlob() {
+  const uint8_t *p = reinterpret_cast<const uint8_t *>(&link.desired);
+  for (unsigned i = 0; i < sizeof(StationLink::DesiredConfig); ++i) lineBuf[i] = p[i];
+  return sizeof(StationLink::DesiredConfig);
+}
+EXPORT(desiredLoad) unsigned desiredLoad(unsigned n) {
+  if (n != sizeof(StationLink::DesiredConfig)) return 0;  // station.ino checks getBytesLength() the same way
+  StationLink::DesiredConfig d;
+  uint8_t *p = reinterpret_cast<uint8_t *>(&d);
+  for (unsigned i = 0; i < n; ++i) p[i] = lineBuf[i];
+  link.setDesired(d);
+  return d.valid();
+}
+EXPORT(desiredValue) unsigned desiredValue(unsigned i) { return link.desired.value(i); }
+// op 3 RESET, 4 AWAKE, 5 SIM. k: 0 state, 1 id, 2 tries, 3 result, 4 det, 5 arg, 6 untilUs, 7 issuedUs, 8 stamped.
+EXPORT(slotInfo) unsigned slotInfo(unsigned op, unsigned k) {
+  if (op < LINK_D_RESET || op > LINK_D_SIM) return 0xDEADBEEFu;
+  const auto &s = link.slot[op - LINK_D_RESET];
+  const unsigned v[] = {s.state, s.id, s.tries, s.result, s.det, s.arg, s.untilUs, s.issuedUs, s.stamped};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
+}
+EXPORT(setupReason) unsigned setupReason() { return link.setupReason(); }
+EXPORT(awakeLeft) unsigned awakeLeft(unsigned now) { return link.awakeLeftUs(now); }
+// The last parse(): 0 error, 1 field, 2 value, 3 token offset in lineBuf (0xFFFF: none).
+static StationLink::ParsedCommand parsed2;
+EXPORT(parse2) unsigned parse2(unsigned k) {
+  if (k == 9) { parsed2 = StationLink::parse(reinterpret_cast<const char *>(lineBuf)); return parsed2.cmd; }
+  switch (k) {
+    case 0: return parsed2.error; case 1: return parsed2.field; case 2: return parsed2.value;
+    case 3: return parsed2.token ? unsigned(reinterpret_cast<const uint8_t *>(parsed2.token) - lineBuf) : 0xFFFFu;
+    case 4: return parsed2.arg;
+    default: return 0xDEADBEEFu;
+  }
+}
+// The shared header's tail helpers: appends tail fields to the frame in rxBuf (link_append_tail),
+// returns the new size; decodes the frame in rxBuf: 0 ok, 1 has_tail, 2 layout, 3 cfg_id,
+// 4 cfg_state, 5 pflags, 6 dir_id, 7 dir_res, 8 dir_det, 9 type, 10 directive dir_id, 11 op,
+// 12 len, 13 data offset in the frame.
+EXPORT(appendTail) unsigned appendTail(unsigned layout, unsigned cfgId, unsigned state, unsigned pflags, unsigned dirWord) {
+  const link_tail_t t = {uint8_t(layout), uint16_t(cfgId), uint8_t(state), uint8_t(pflags), uint8_t(dirWord),
+                         uint8_t(dirWord >> 8), uint8_t(dirWord >> 16)};
+  return unsigned(link_append_tail(rxBuf, &t));
+}
+static link_msg_t decoded;
+static bool decodedOk;
+EXPORT(decode) unsigned decode(unsigned n, unsigned k) {
+  if (k == 0) decodedOk = link_decode(rxBuf, n, &decoded);
+  if (!decodedOk) return 0;
+  const auto &t = decoded.tail;
+  switch (k) {
+    case 0: return 1; case 1: return decoded.has_tail; case 2: return t.layout; case 3: return t.cfg_id;
+    case 4: return t.cfg_state; case 5: return t.pflags; case 6: return t.dir_id; case 7: return t.dir_res;
+    case 8: return t.dir_det; case 9: return decoded.type; case 10: return decoded.u.directive.dir_id;
+    case 11: return decoded.u.directive.op; case 12: return decoded.u.directive.len;
+    case 13: return unsigned(decoded.u.directive.data - rxBuf);
+    default: return 0xDEADBEEFu;
+  }
+}
+
+// ---- Operator text (ProbeParamText.h) -------------------------------------------------------------
+static char textBuf[4096];
+EXPORT(text) unsigned text() { return unsigned(reinterpret_cast<uintptr_t>(textBuf)); }
+// Formats into textBuf, at most size bytes like the sketch's buffers (0 = all of textBuf), and
+// returns the length. kind: 0 json() (the /status fragment), 1 table() (`probe config`), 2
+// eventLine(), 3 statusLine(), 4 configReply() to the line of the last parse2(9) after
+// Link::apply() returned a (b = saved), 5 directiveReply() to it (result a), 6 configError() of it,
+// 7 the formatter alone: snprintf("[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2, "xyz", -7, 'q').
+EXPORT(paramText) unsigned paramText(unsigned kind, unsigned now, unsigned a, unsigned b, unsigned size) {
+  ProbeParamText::Out o(textBuf, size && size <= sizeof textBuf ? size : sizeof textBuf);
+  const auto r = StationLink::Result(a);
+  switch (kind) {
+    case 0: ProbeParamText::json(o, link, now); break;
+    case 1: ProbeParamText::table(o, link, now); break;
+    case 2: ProbeParamText::eventLine(o, link); break;
+    case 3: ProbeParamText::statusLine(o, link, now); break;
+    case 4: ProbeParamText::configReply(o, link, now, parsed2, r, b != 0); break;
+    case 5: ProbeParamText::directiveReply(o, link, parsed2.cmd, parsed2.arg, r); break;
+    case 6: ProbeParamText::configError(o, parsed2); break;
+    case 7: return unsigned(snprintf(textBuf, size ? size : sizeof textBuf, "[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2,
+                                     "xyz", -7l, 'q'));
+    default: return 0xDEADBEEFu;
+  }
+  return unsigned(o.len);
+}
+
 // Indices mirrored in verify_station_link.py (STAT).
 unsigned stat(unsigned k) {
   const auto &s = link.stats;
@@ -216,6 +412,8 @@ unsigned stat(unsigned k) {
     case 12: return s.lateTrips; case 13: return s.updatesOk; case 14: return s.updatesFailed;
     case 15: return s.serviceHolds; case 16: return s.lateErrors; case 17: return s.firstLost;
     case 53: return link.lastTripBurst;
+    case 54: return s.directives; case 55: return s.configs; case 56: return s.checkins; case 57: return s.oneWay;
+    case 58: return s.queries;
     case 20: return link.paired; case 21: return link.pairedId; case 22: return link.pairGeneration;
     case 23: return link.waking(); case 24: return link.sleepMode; case 25: return link.hold;
     case 26: return link.suspended; case 27: return link.armed; case 28: return link.otaState;

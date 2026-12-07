@@ -3,7 +3,10 @@ platform: boot and first link, sniff and WAKE, heartbeat cadence and reply windo
 timeout, SLEEP, TRIGGERED latency and burst, CONTACT heartbeats, bounce, chatter and release, LED
 pattern (also the fast blink while the station reports service mode), battery, trial
 confirmation and timeout, the OTA client with real images (happy path, rollback and every
-failure), malformed frames, longer bodies of newer stations and 32-bit clock wrap-around."""
+failure), malformed frames, longer bodies of newer stations and 32-bit clock wrap-around; protocol 4:
+the status tail and report delivery, the check-in before every sniff the probe starts itself, remote
+parameters (apply, refuse, busy, probation, confirm, revert, limits, the trip path unchanged) and the
+AWAKE, RESET and SIM directives."""
 from pathlib import Path
 import struct
 import sys
@@ -29,8 +32,11 @@ B_LED, B_IRQ, B_ABORT, B_LONG, B_ABORTED, B_GOT, B_SCHED = 1, 2, 4, 8, 16, 32, 6
 CFG_LINK_TIMEOUT, CFG_TRIAL_CONFIRM = 7, 13
 LEAD_COLD, LEAD_HOT, RX_LEAD, IRQ, ERASE_US = 900, 150, 300, 25, 8000
 ENTRY = struct.Struct('<QQQIIIBBBBBBBB64s4x')  # 112 bytes, see Entry
-HB_AIR, HELLO_AIR, TRIG_AIR, REQ_AIR, ACK_AIR = 3520, 4480, 3520, 4160, 3040
+HB_AIR, HELLO_AIR, TRIG_AIR, REQ_AIR, ACK_AIR = 3520, 5760, 3520, 4160, 3040  # HELLO: 19-byte body with the status tail
+TAIL_HB_AIR = 4800  # HEARTBEAT with the status tail
 V1, V2, V3 = 0x01000001, 0x01000002, 0x01000003
+# A check-in HELLO from sleep (cold start) and its 3 ms reply window: the probe sniffs at its end.
+CHECKIN_WIN = LEAD_COLD + HELLO_AIR + 3000
 # Bases that put the 32-bit wrap before, during boot heartbeats, the trigger burst, the
 # release debounce and the sniff period.
 BASES = (0, WRAP - 1_500_000, WRAP - 2_300_000, WRAP - 14_348_000, WRAP - 40 * S)
@@ -228,25 +234,30 @@ def test_boot_first_link(base):
     assert hello.bits & B_IRQ and hello.bits & B_ABORT and not hello.led
     m = hello.m
     assert m['id'] == ID and m['flags'] == pl.F_RFLAGS | pl.F_ACKWIN and m['trig'] == 0 and m['battery'] == 3000
-    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 3
-    # No station frame yet: every heartbeat slot repeats the HELLO with a reply window.
+    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 4
+    assert m['has_tail'] and hello.tx[0] == 6 + 19 + 2 and pl.airtime(hello.tx) == HELLO_AIR  # 19-byte body: 5.76 ms
+    # No station frame yet: every heartbeat slot repeats the HELLO with a reply window; the slot
+    # at the first-link timeout (3 s) is the check-in: the 31st HELLO, with CHECKIN in its tail.
     hellos = s.tx(pl.HELLO)
-    assert [a.t for a in hellos] == [k * 100 * MS for k in range(30)]  # first-link timeout at 3 s
+    assert [a.t for a in hellos] == [k * 100 * MS for k in range(31)]
     assert not s.tx(pl.HEARTBEAT)
     for k, a in enumerate(hellos):
         assert a.ts == a.t + LEAD_COLD and a.win == 3000 and a.flags == pl.F_RFLAGS | pl.F_ACKWIN
         assert a.m['rssi'] == pl.RSSI_NONE and a.m['fw'] == V1 and a.m['reset'] == 3
         assert a.led == (k % 10 == 1)  # 1 Hz; the first HELLO does not flash
         assert a.bits & B_ABORT and a.bits & B_IRQ
+        assert a.m['tail']['pflags'] == pl.P_BOOT | (pl.P_CHECKIN if k == 30 else 0), (k, a.m['tail'])
     seqs = [a.m['seq'] for a in s.tx()]
     assert seqs == [(seqs[0] + i) % 256 for i in range(len(seqs))]
     sleeps = [a for a in s.acts if a.kind == SLEEP_A and a.t < 3 * S]
     assert all(a.bits & B_IRQ and not a.bits & B_LONG for a in sleeps)
-    sniff = [a for a in s.acts if a.t >= 3 * S]
-    assert sniff[0].kind == SLEEP_A and sniff[0].t == 3 * S and sniff[0].bits == B_LONG and sniff[0].mode == M_SNIFF
-    assert sniff[0].wake == s.clock(63 * S)
+    checkin = hellos[-1]
+    assert checkin.te == 3 * S + CHECKIN_WIN and checkin.ev == EV_RX_TIMEOUT
+    sniff = [a for a in s.acts if a.t > checkin.t]
+    assert sniff[0].kind == SLEEP_A and sniff[0].t == checkin.te and sniff[0].bits == B_LONG and sniff[0].mode == M_SNIFF
+    assert sniff[0].wake == s.clock(checkin.te + 60 * S)
     rxs = [a for a in sniff if a.kind == RX_A]
-    assert [a.t for a in rxs] == [63 * S, 123 * S] and all(a.win == 12000 and a.bits == 0 for a in rxs)
+    assert [a.t for a in rxs] == [checkin.te + 60 * S, checkin.te + 120 * S] and all(a.win == 12000 and a.bits == 0 for a in rxs)
     assert all(a.ts == a.t + RX_LEAD and a.ev == EV_RX_TIMEOUT and a.te == a.ts + 12000 for a in rxs)
     assert all(a.kind != TX_A for a in sniff) and s.stat(0) == 1  # battery read once (boot)
     assert s.u('mode') == M_SNIFF and not s.u('linked')
@@ -263,8 +274,9 @@ def test_sniff_and_wake(base):
     trunc = pl.wake(ID)[:-2]
     too_long = bytes([61]) + pl.wake(ID)[1:]
     ignored = [pl.wake(OTHER), bytes(bad_crc), short_body, trunc, too_long, pl.frame(0x90, ID, 0, [0]),
-               pl.frame(pl.HEARTBEAT, ID, 0, [0, 0, 0, 0, 0]), pl.ack(ID), pl.sleep(ID)]
-    t = 63 * S
+               pl.frame(pl.HEARTBEAT, ID, 0, [0, 0, 0, 0, 0]), pl.ack(ID), pl.sleep(ID),
+               pl.directive(ID, 0, 1, pl.D_AWAKE, b'\x05')]  # (only a WAKE wakes a sniffing probe)
+    t = 63 * S + CHECKIN_WIN  # the first sniff window: 60 s after the check-in that ended the first-link time
     for f in ignored:
         s.cycle(t - 2 * S + 777, t + S, period, f)
         s.run(t + 30 * MS)
@@ -273,7 +285,7 @@ def test_sniff_and_wake(base):
         nxt = s.all()[-1]
         assert nxt.kind == SLEEP_A and nxt.t == rx.te and nxt.wake == s.clock(t + 60 * S) and nxt.bits == B_LONG
         t += 60 * S
-    assert s.tx()[-1].t < 4 * S and s.u('trig') == 0 and all(not a.bits & B_IRQ for a in s.acts if a.t >= 3 * S)
+    assert s.tx()[-1].t < 4 * S and s.u('trig') == 0 and all(not a.bits & B_IRQ for a in s.acts if a.t > 3 * S)
     # A WAKE with a longer body (fields appended by a newer station) still wakes the probe.
     long_wake = pl.frame(pl.WAKE, ID, 0, [0, 0x5A])
     for target, rssi, f in ((ID, -71, pl.wake(ID)), (pl.BROADCAST, -82, pl.wake(pl.BROADCAST)), (ID, -64, long_wake)):
@@ -288,9 +300,10 @@ def test_sniff_and_wake(base):
         again = s.tx(pl.HELLO, since=t)[1]  # not linked yet: the next slot repeats HELLO
         assert again.t == hello.t + 100 * MS and again.m['rssi'] == rssi and again.win == 3000
         assert not s.tx(pl.HEARTBEAT, since=t)
-        s.run(t + 4 * S)  # no station: first-link timeout again
+        s.run(t + 4 * S)  # no station: first-link timeout again, after its check-in HELLO
         back = [a for a in s.all() if a.t > t and a.mode == M_SNIFF][0]
-        assert back.t == hello.t + 3 * S and back.bits == B_LONG
+        assert back.t == hello.t + 3 * S + CHECKIN_WIN and back.bits == B_LONG
+        assert s.tx(pl.HELLO, since=t)[-1].m['tail']['pflags'] & pl.P_CHECKIN
         assert s.stat(0) == (2 if rssi == -71 else 3 if rssi == -82 else 4)  # battery read at every wake
         t = back.t + 60 * S
     s.check_clock()
@@ -316,10 +329,10 @@ def test_sniff_and_wake(base):
     assert trig[0].flags & pl.F_CONTACT and s.u('trig') == 1 and not s.tx(pl.HELLO, since=t)[0].t < trig[-1].te
     s.run(t + 14 * S)
     hello = s.tx(pl.HELLO, since=t)
-    assert 0 <= hello[0].t - (rx.te + 100 * MS) < TRIG_AIR + LEAD_COLD and len(hello) == 30
+    assert 0 <= hello[0].t - (rx.te + 100 * MS) < TRIG_AIR + LEAD_COLD and len(hello) == 31
     assert all(a.flags == pl.F_RFLAGS | pl.F_CONTACT | pl.F_ACKWIN and a.m['rssi'] == -70 for a in hello)
-    back = [a for a in s.all() if a.t > t and a.mode == M_SNIFF][0]
-    assert back.t == rx.te + 3100 * MS  # edge + 100 ms + first-link timeout
+    back = [a for a in s.all() if a.t > rx.te and a.mode == M_SNIFF][0]
+    assert back.t == rx.te + 3100 * MS + CHECKIN_WIN  # edge + 100 ms + first-link timeout, then the check-in
 
 
 # ---- Link, reply windows, malformed frames, SLEEP ---------------------------------------
@@ -340,7 +353,13 @@ def test_link_and_timeout(base):
     s.run(80 * S)
     to_sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
     expect = -(-(last_ack + 30 * S) // (100 * MS)) * 100 * MS  # first heartbeat slot after 30 s
-    assert to_sniff.t == expect and s.tx()[-1].t == expect - 100 * MS
+    # That slot's heartbeat is the check-in: a reply window out of turn and the status tail with
+    # CHECKIN; unanswered, the probe sniffs at the end of the window.
+    checkin = s.tx()[-1]
+    assert checkin.t == expect and checkin.type == pl.HEARTBEAT and checkin.win == 3000 and checkin.flags & pl.F_ACKWIN
+    assert checkin.m['tail']['pflags'] == pl.P_CHECKIN and pl.airtime(checkin.tx) == TAIL_HB_AIR
+    assert to_sniff.t == checkin.te == expect + LEAD_COLD + TAIL_HB_AIR + 3000
+    assert s.tx()[-2].t == expect - 100 * MS and not s.tx()[-2].m['has_tail']
     s.check_clock()
 
 
@@ -361,15 +380,19 @@ def test_malformed_replies():
               pl.frame(pl.ACK, ID, 0, [0]), pl.frame(0x7F, ID, 0, [0] * 5), pl.frame(0x99, ID, 0, [1]),
               pl.frame(pl.HEARTBEAT, ID, 0, [0] * 5), pl.wake(pl.BROADCAST), pl.sleep(OTHER),
               pl.offer(OTHER, 1, V2, 9000, 0),
-              pl.wake(ID)]  # sent blind, not a reply: does not link (see test_wake_in_reply_window)
+              pl.wake(ID),  # sent blind, not a reply: does not link (see test_wake_in_reply_window)
+              pl.frame(pl.DIRECTIVE, ID, 0, [1]),  # DIRECTIVE below its 2-byte minimum
+              pl.directive(OTHER, 0, 1, pl.D_AWAKE, b'\x05')]  # for another probe
     for f in frames:
         s = new_sim()
         s.boot()
         s.run(5 * S, acker(frame=f))
         assert all(a.ev == EV_RX_FRAME for a in s.acts if a.kind == TX_A and a.win), f.hex()
         assert not any(a.flags & pl.F_LINKED for a in s.tx()), f.hex()
-        assert [a for a in s.all() if a.mode == M_SNIFF][0].t == 3 * S, f.hex()
-        assert not s.tx(pl.OTA_RESULT, pl.OTA_REQ)
+        checkin = s.tx(pl.HELLO)[-1]  # the 31st HELLO at 3 s, answered by the same frame: sniff after it
+        assert checkin.t == 3 * S and checkin.m['tail']['pflags'] & pl.P_CHECKIN, f.hex()
+        assert [a for a in s.all() if a.mode == M_SNIFF][0].t == checkin.te, f.hex()
+        assert not s.tx(pl.OTA_RESULT, pl.OTA_REQ) and s.u('dir_state') == 0 and not s.u('awake_on')
 
 
 def test_wake_in_reply_window():
@@ -386,12 +409,15 @@ def test_wake_in_reply_window():
     wins = [a for a in s.acts if a.kind == TX_A and a.win and a.t > last_ack]
     assert wins and all(a.ev == EV_RX_FRAME and a.rx_type == pl.WAKE for a in wins)
     to_sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
-    assert to_sniff.t == -(-(last_ack + 30 * S) // (100 * MS)) * 100 * MS and not s.u('linked')
+    slot = -(-(last_ack + 30 * S) // (100 * MS)) * 100 * MS
+    checkin = wins[-1]  # a WAKE in the check-in window is no answer either
+    assert checkin.t == slot and checkin.m['tail']['pflags'] == pl.P_CHECKIN and to_sniff.t == checkin.te
+    assert not s.u('linked')
     # A trial image that hears only WAKEs is not confirmed and resets at 120 s.
     s = new_sim(image=trial_image())
     s.boot()
     assert s.run(200 * S, waker) == 2 and s.reboot_t == 120 * S
-    assert [a.rx_type for a in s.acts if a.kind == TX_A and a.win] == [pl.WAKE] * 30
+    assert [a.rx_type for a in s.acts if a.kind == TX_A and a.win] == [pl.WAKE] * 31  # 30 HELLOs and the check-in
     assert s.u('trial') and s.stat(2) == 0 and all(a.flags & pl.F_TRIAL and not a.flags & pl.F_LINKED for a in s.tx())
     assert s.flash(pl.SLOT_BASE[0] + pl.OFF_CONFIRMED, 4) == b'\xff' * 4
     assert s.u('boot') == 2 | 0 << 8 | 0xFF << 16  # still unconfirmed: the next boot is another trial
@@ -688,10 +714,14 @@ def test_release_chatter():
     to_sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
     # The reply windows go on from edge + 500 ms, so the closure moves the deadline no further
     # than edge + 100 ms + the first-link time (3.1 s): the 5 s link timeout from the last ACK.
+    # That slot's CONTACT heartbeat is the check-in (a reply window, no tail while closed);
+    # unanswered, the probe sniffs at the end of its window.
     slot = G + -(-(last_ack + 5 * S - G) // (100 * MS)) * 100 * MS
-    assert 0 <= to_sniff.t - slot <= IRQ and not s.u('linked') and s.u('trig') == 1, (to_sniff.t, slot)
-    n = (slot - G) // (100 * MS) - 1
-    assert len(s.tx(pl.HEARTBEAT, since=G)) == n and not any(a.bits & B_IRQ for a in s.all() if a.t >= to_sniff.t)
+    n = (slot - G) // (100 * MS)
+    hbs = s.tx(pl.HEARTBEAT, since=G)
+    assert len(hbs) == n and not any(a.bits & B_IRQ for a in s.all() if a.t >= to_sniff.t)
+    assert hbs[-1].win == 3000 and hbs[-1].flags & pl.F_CONTACT and not hbs[-1].m['has_tail'] and 0 <= hbs[-1].t - slot <= IRQ
+    assert to_sniff.t == hbs[-1].te and not s.u('linked') and s.u('trig') == 1, (to_sniff.t, slot)
     # Chatter that outlasts the 2^31 us reach of a clock difference (35.8 min), the station
     # answering: CONTACT heartbeats still go out at the end.
     s = linked_sim()
@@ -741,11 +771,11 @@ def test_boot_closed():
     tr = s.tx(pl.TRIGGERED)
     assert tr[0].t == 0 and tr[0].m['trig'] == 1 and len(tr) == 5 and all(a.m['age'] == 0xFFFF for a in tr)
     hello = s.tx(pl.HELLO)  # repeated in every heartbeat slot: no station frame yet
-    assert len(hello) == 30 and not s.tx(pl.HEARTBEAT)
+    assert len(hello) == 31 and not s.tx(pl.HEARTBEAT)
     assert all(a.flags == pl.F_RFLAGS | pl.F_CONTACT | pl.F_ACKWIN for a in hello)
-    assert [a.t for a in hello] == [k * 100 * MS for k in range(1, 31)]
+    assert [a.t for a in hello] == [k * 100 * MS for k in range(1, 32)]
     back = [a for a in s.all() if a.mode == M_SNIFF][0]
-    assert back.t == 3100 * MS  # edge + 100 ms + first-link timeout
+    assert back.t == 3100 * MS + CHECKIN_WIN  # edge + 100 ms + first-link timeout, then the check-in HELLO
     # Released 30 ms after boot: the RELEASED repeats carry 0xFFFF too (still no closure time).
     s = new_sim(closed=True)
     s.edge(30 * MS)
@@ -826,11 +856,12 @@ def test_trial(base):
     assert s.stat(2) == 1 and s.stat(3) == 0
     s.run(200 * S, acker())
     assert s.reboot_t is None
-    # No station: sniff at 3 s, reset exactly 120 s after boot (sniff sleep is cut short).
+    # No station: sniff at 3 s (after the check-in), reset exactly 120 s after boot (sniff sleep
+    # is cut short).
     s = new_sim(base, image=trial_image())
     s.boot()
     assert s.run(200 * S) == 2 and s.reboot_t == 120 * S and s.u('trial')
-    assert [a.t for a in s.acts if a.kind == RX_A] == [63 * S]
+    assert [a.t for a in s.acts if a.kind == RX_A] == [63 * S + CHECKIN_WIN]
     assert s.acts[-1].wake == s.clock(120 * S)
     # Confirmation write fails: at most 3 attempts, then the trial timeout resets while linked.
     s = new_sim(base, image=trial_image())
@@ -1481,6 +1512,565 @@ def test_default_config():
     defaults = [s.u('get_cfg', i) for i in range(20)]
     assert defaults == [100000, 5, 3000, 6000, 60 * S, 12000, 3 * S, 30 * S, 5, 20000, 0, 2000, 3,
                         120 * S, S, 200000, 60 * S, 20, 200000, SERVICE_BLINK]
+    # The shared parameter table (LinkProtocol.h) agrees with this mirror and with
+    # probe_default_config(): default x scale is the compiled value of every remote field.
+    for i, (name, unit, d, lo, hi, zok, scale, word) in enumerate(pl.CFG):
+        assert [s.u('cfg_field', i, k) for k in range(5)] == [d, lo, hi, int(zok), scale], name
+        assert d * scale == defaults[word], name
+    assert s.u('cfg_field', len(pl.CFG), 0) == 0xDEADBEEF
+    remote = {c[7] for c in pl.CFG}
+    assert remote == {7, 8, 11, 12, 14, 15, 16, 18, 19}  # never heartbeat, windows, sniff, first-link, slow, trial, OTA
+
+
+# ---- Protocol 4: status tail, check-in, remote parameters, directives ---------------------------
+def tail_of(a):
+    return a.m['tail'] if a.m and a.m['has_tail'] else None
+
+
+def cfg_words(s):
+    return [s.u('cfg_word', i) for i in range(20)]
+
+
+def send(s, f, delay=600):
+    """Steps to the next reply window, answers it with frame f (None: no answer) and executes it;
+    returns the window's action (its frame carries the status tail, if any)."""
+    while not (s.pending().kind == TX_A and s.pending().win):
+        assert s.step() == 0
+    t = s.pending().t
+    s.step((lambda sim, a: (delay, f, -50)) if f else None)
+    return [a for a in s.acts if a.kind == TX_A and a.t == t][-1]
+
+
+def step_until(s, cond, station=None, limit=100000):
+    for _ in range(limit):
+        if cond(s.pending()):
+            return s.pending()
+        s.step(station or acker())
+    raise AssertionError('condition not reached')
+
+
+def dirf(op, args=b'', dir_id=1, target=ID):
+    return pl.directive(target, 0, dir_id, op, args)
+
+
+def dir_state(s):
+    v = s.u('dir_state')
+    return v & 0xFF, v >> 12 & 15, v >> 8 & 15, v >> 16 & 0xFF  # dir_id, op, result, det
+
+
+BLK = pl.cfg_block(link_timeout=60, trigger_burst=3, release_debounce=5, release_repeats=1, led_period=500)
+
+
+def test_tail_hello():
+    s = new_sim()
+    s.boot()
+    s.run(50 * MS)
+    h = s.tx(pl.HELLO)[0]
+    t = tail_of(h)
+    assert h.tx[0] == 27 and h.m['proto'] == 4 and t and pl.airtime(h.tx) == HELLO_AIR
+    assert (t['layout'], t['cfg_id'], t['cfg_state'], t['pflags'], t['dir_id'], t['dir_res'], t['dir_det']) == \
+        (1, 0, 0, pl.P_BOOT, 0, 0, 0)
+    s = new_sim()
+    s.call('sim_mode', 1, pl.DR_APPLIED)  # a rig image: the contact simulator is there
+    s.boot()
+    s.run(50 * MS)
+    assert tail_of(s.tx(pl.HELLO)[0])['pflags'] == pl.P_BOOT | pl.P_SIM
+    # Linked: plain heartbeats, also those with a reply window (no report pending).
+    s = linked_sim()
+    s.run(5 * S, acker())
+    hbs = s.tx(pl.HEARTBEAT)
+    assert len([a for a in hbs if a.win]) >= 8 and all(not a.m['has_tail'] and a.tx[0] == 13 for a in hbs)
+    # SLEEP, then a WAKE: the HELLO after it has no BOOT (the probe has heard the station since reset).
+    send(s, pl.sleep(ID))
+    t0 = s.now()
+    s.cycle(t0 + 50 * S, t0 + 70 * S, 6380, pl.wake(ID))
+    s.run(t0 + 62 * S)
+    h = s.tx(pl.HELLO, since=t0)[0]
+    assert tail_of(h)['pflags'] == 0 and tail_of(h)['cfg_id'] == 0
+
+
+def test_config_apply():
+    s = linked_sim()
+    win = send(s, dirf(pl.D_CONFIG, BLK, 7))
+    t_apply = win.te
+    assert cfg_words(s) == [100000, 5, 3000, 6000, 60 * S, 12000, 3 * S, 60 * S, 3, 20000, 0, 5000, 1,
+                            120 * S, 500 * MS, 200000, 60 * S, 20, 200000, SERVICE_BLINK]  # the rest: defaults
+    assert s.u('cfg_id') == pl.cfg_id(BLK) and s.u('cfg_state') == pl.SRC_PROBATION
+    assert dir_state(s) == (7, pl.D_CONFIG, pl.DR_APPLIED, 0)
+    # The next heartbeat, 100 ms later, opens a window out of turn and carries the result.
+    s.run(t_apply + 150 * MS, acker())
+    nxt = s.tx(pl.HEARTBEAT, since=t_apply)[0]
+    t = tail_of(nxt)
+    assert nxt.t == win.t + 100 * MS and nxt.win == 3000 and nxt.flags & pl.F_ACKWIN and pl.airtime(nxt.tx) == TAIL_HB_AIR
+    assert t['src'] == pl.SRC_PROBATION and t['cfg_id'] == pl.cfg_id(BLK) and (t['dir_id'], t['op'], t['res']) == \
+        (7, pl.D_CONFIG, pl.DR_APPLIED)
+    # The station's reply to it delivered the report: windows are plain again, on a cadence
+    # restarted by the forced one.
+    s.run(t_apply + 3 * S, acker())
+    later = s.tx(pl.HEARTBEAT, since=nxt.te)
+    assert [a.win for a in later[:10]] == [0, 0, 0, 0, 3000] * 2 and all(not a.m['has_tail'] for a in later)
+    # The pushed values act: a closure sends 3 TRIGGERED, the release is debounced 5 ms and sent
+    # once; the LED flashes every 500 ms.
+    lit = [a.t for a in later if a.led]
+    assert len(lit) >= 4 and all(b - a == 500 * MS for a, b in zip(lit, lit[1:])), lit
+    run_to_sleep(s)
+    T = s.now() + 1000
+    s.edge(T, T + 300 * MS)
+    s.run(T + 500 * MS, acker())
+    tr, rel = s.tx(pl.TRIGGERED, since=T), s.tx(pl.RELEASED, since=T)
+    assert len(tr) == 3 and tr[0].t == T + IRQ and len(rel) == 1 and rel[0].t == T + 300 * MS + 5000
+    assert t_apply + 10 * S > s.now()  # all of this on probation
+    # A field left at 0xFFFF keeps this probe's own compiled default, not the station's idea of it.
+    s = new_sim()
+    s.cfg(CFG_LINK_TIMEOUT, 40 * S)
+    s.boot()
+    s.run(2050 * MS, acker())
+    send(s, dirf(pl.D_CONFIG, pl.cfg_block(trigger_burst=3), 2))
+    assert s.u('cfg_word', CFG_LINK_TIMEOUT) == 40 * S and s.u('cfg_word', 8) == 3
+    send(s, dirf(pl.D_DEFAULTS, b'', 3))
+    assert s.u('cfg_word', CFG_LINK_TIMEOUT) == 40 * S and s.u('cfg_word', 8) == 5 and s.u('cfg_id') == 0
+
+
+def test_config_refused():
+    s = linked_sim()
+    n = 0
+    for i, (name, unit, d, lo, hi, zok, scale, word) in enumerate(pl.CFG):
+        for v in sorted({lo - 1, hi + 1} | ({0} if not zok else set())):
+            if v == 0 and zok:
+                continue
+            n += 1
+            send(s, dirf(pl.D_CONFIG, pl.cfg_block(**{name: v}), n % 250 + 1))
+            assert dir_state(s) == (n % 250 + 1, pl.D_CONFIG, pl.DR_RANGE, i), (name, v, dir_state(s))
+            assert s.u('cfg_id') == 0 and cfg_words(s) == [s.u('get_cfg', k) for k in range(20)], (name, v)
+    # The whole block is checked before anything changes: a bad last field keeps fields 0..7.
+    bad_last = pl.cfg_block(link_timeout=60, trigger_burst=2, release_debounce=4, release_repeats=2, led_period=300,
+                            led_closed_period=150, battery_period=20, service_blink_period=150, service_blink_time=5)
+    send(s, dirf(pl.D_CONFIG, bad_last, 200))
+    assert dir_state(s) == (200, pl.D_CONFIG, pl.DR_RANGE, 8) and s.u('cfg_id') == 0
+    assert cfg_words(s) == [s.u('get_cfg', k) for k in range(20)]
+    send(s, dirf(pl.D_CONFIG, pl.cfg_block(layout=2, trigger_burst=3), 201))
+    assert dir_state(s) == (201, pl.D_CONFIG, pl.DR_UNSUPPORTED, pl.DU_LAYOUT)
+    send(s, dirf(pl.D_CONFIG, pl.cfg_block(trigger_burst=3)[:19], 202))
+    assert dir_state(s) == (202, pl.D_CONFIG, pl.DR_FORMAT, 0) and s.u('cfg_id') == 0
+    long_blk = pl.cfg_block(trigger_burst=3) + b'\x11\x22\x33\x44\x55'  # appended bytes: ignored
+    send(s, dirf(pl.D_CONFIG, long_blk, 203))
+    assert dir_state(s) == (203, pl.D_CONFIG, pl.DR_APPLIED, 0) and s.u('cfg_id') == pl.cfg_id(long_blk[:20])
+    send(s, dirf(9, b'', 204))
+    assert dir_state(s) == (204, 9, pl.DR_UNSUPPORTED, pl.DU_OP)
+    assert s.u('linked') and n == 23
+
+
+def contact_window(s, T):
+    """Closes the contact at T and steps to the first CONTACT heartbeat with a reply window."""
+    s.edge(T)
+    return step_until(s, lambda a: a.kind == TX_A and a.win and a.flags & pl.F_CONTACT)
+
+
+def test_config_busy():
+    def busy(s, ops=((pl.D_CONFIG, BLK), (pl.D_DEFAULTS, b''), (pl.D_SIM, b'\x03'))):
+        for k, (op, args) in enumerate(ops):
+            before = cfg_words(s), s.u('cfg_id')
+            win = send(s, dirf(op, args, 50 + k))
+            assert dir_state(s)[1:3] == (op, pl.DR_BUSY), (op, dir_state(s))
+            assert (cfg_words(s), s.u('cfg_id')) == before and s.u('sim_calls') == 0
+        return win
+    # In the window of a CONTACT heartbeat (contact closed); AWAKE and RESET are taken anyway.
+    s = new_sim()
+    s.call('sim_mode', 1, pl.DR_APPLIED)
+    s.boot()
+    s.run(2050 * MS, acker())
+    contact_window(s, s.now() + 1000)
+    busy(s)
+    send(s, dirf(pl.D_AWAKE, b'\x02', 60))
+    assert dir_state(s)[1:3] == (pl.D_AWAKE, pl.DR_APPLIED) and s.u('awake_on')
+    send(s, dirf(pl.D_RESET, b'', 61))
+    assert dir_state(s)[1:3] == (pl.D_RESET, pl.DR_ACCEPTED) and not s.reboot_t
+    busy(s)  # reboot pending (and the contact still closed)
+    send(s, dirf(pl.D_AWAKE, b'\x02', 62))
+    assert dir_state(s)[1:3] == (pl.D_AWAKE, pl.DR_BUSY)
+    # Chatter after a closure: the release is not debounced, edges arrive in the RX event of the
+    # reply itself (the unsettled CONTACT heartbeats are not aborted): BUSY.
+    s = linked_sim()
+    G = s.now() + 1000
+    s.chatter(G, G + 4 * S, 1900, 10)
+    s.run(G + 1 * S, acker())
+    w = busy(s)
+    assert w.flags & pl.F_CONTACT and not w.bits & B_ABORT
+    # OTA mode: BUSY, and the window counts as a miss of the transfer (the offset is asked again).
+    st = OtaStation(new_image(), after=lambda sim, a, n: dirf(pl.D_CONFIG, BLK, 70) if n == 4 else None)
+    s = run_ota(st, until=1 * S)
+    assert st.reqs[3] == st.reqs[4] and dir_state(s)[1:3] == (pl.D_CONFIG, pl.DR_BUSY) and s.u('cfg_id') == 0
+    # A trial image whose confirmation cannot be written stays a trial: BUSY.
+    s = new_sim(image=trial_image())
+    s.param(P_PROG_FAIL_ADDR, pl.SLOT_BASE[0] + pl.OFF_CONFIRMED)
+    s.boot()
+    s.run(2 * S, acker())
+    assert s.u('trial')
+    busy(s, ops=((pl.D_CONFIG, BLK), (pl.D_DEFAULTS, b'')))
+
+
+def test_config_same():
+    s = linked_sim()
+    win = send(s, dirf(pl.D_CONFIG, BLK, 1))
+    t0 = win.te
+    s.run(t0 + 6 * S, acker())
+    send(s, dirf(pl.D_CONFIG, BLK, 2))  # the active block again: APPLIED, no new probation
+    assert dir_state(s) == (2, pl.D_CONFIG, pl.DR_APPLIED, 0) and s.u('cfg_state') == pl.SRC_PROBATION
+    s.run(t0 + 10 * S + 600 * MS, acker())
+    assert s.u('cfg_state') == pl.SRC_CONFIRMED  # at the first reply 10 s after the first apply
+
+
+def test_config_probation():
+    s = linked_sim()
+    win = send(s, dirf(pl.D_CONFIG, pl.cfg_block(link_timeout=300), 4))
+    t0 = win.te
+    s.run(t0 + 9900 * MS, acker())
+    assert s.u('cfg_state') == pl.SRC_PROBATION
+    assert not any(tail_of(a) and tail_of(a)['src'] == pl.SRC_CONFIRMED for a in s.tx())
+    s.run(t0 + 12 * S, acker())
+    assert s.u('cfg_state') == pl.SRC_CONFIRMED
+    wins = [a for a in s.tx(pl.HEARTBEAT, since=t0 + 10 * S) if a.win]
+    first_reply = wins[0]  # the first reply at least 10 s after the apply confirms the set
+    conf = wins[1]         # ... and the next regular window (no forced one) reports it
+    assert conf.t == first_reply.t + 500 * MS and tail_of(conf)['src'] == pl.SRC_CONFIRMED and not tail_of(first_reply)
+    assert not [a for a in s.tx(pl.HEARTBEAT, since=first_reply.te) if a.win and a.t < conf.t]
+    # On probation the link timeout is capped at the compiled 30 s; confirmed it is 300 s.
+    for confirm, limit in ((False, 30 * S), (True, 300 * S)):
+        s = linked_sim()
+        win = send(s, dirf(pl.D_CONFIG, pl.cfg_block(link_timeout=300), 4))
+        if confirm:
+            s.run(win.te + 10500 * MS, acker())
+        last = [a for a in s.acts if a.kind == TX_A and a.win and a.ev == EV_RX_FRAME][-1].te
+        s.ff(last + limit - 200 * MS)
+        assert s.u('linked') and s.u('mode') == M_ACTIVE, (confirm, limit)
+        s.run(last + limit + 200 * MS)
+        ci = [a for a in s.tx(pl.HEARTBEAT) if tail_of(a) and tail_of(a)['pflags'] & pl.P_CHECKIN]
+        assert ci and 0 <= ci[0].t - (last + limit) <= 100 * MS and s.u('mode') == M_SNIFF, (confirm, limit)
+        assert tail_of(ci[0])['src'] == (pl.SRC_CONFIRMED if confirm else pl.SRC_PROBATION)
+
+
+def test_config_revert():
+    def silent_after_apply(confirm):
+        s = linked_sim()
+        win = send(s, dirf(pl.D_CONFIG, BLK, 9))
+        if confirm:
+            s.run(win.te + 10500 * MS, acker())
+        s.run(s.now() + (70 if confirm else 40) * S)  # the station is gone: check-in, sniff (60 s once confirmed)
+        ci = [a for a in s.tx() if tail_of(a) and tail_of(a)['pflags'] & pl.P_CHECKIN]
+        assert len(ci) == 1 and s.u('mode') == M_SNIFF and s.u('cfg_id') == 0
+        assert cfg_words(s) == [s.u('get_cfg', k) for k in range(20)]
+        return s, ci[0]
+    # (a) Silent after the apply: the check-in still shows the set on probation; sniff reverts it
+    # with LINK_LOST, which the HELLO after the next WAKE reports.
+    s, ci = silent_after_apply(False)
+    assert tail_of(ci)['src'] == pl.SRC_PROBATION and ci.t - s.acts[0].t <= 33 * S
+    assert s.u('cfg_state') == pl.SRC_DEFAULTS | pl.RV_LINK_LOST << 2
+    t0 = s.now()
+    s.cycle(t0, t0 + 65 * S, 6380, pl.wake(ID))
+    s.run(t0 + 62 * S)
+    h = s.tx(pl.HELLO, since=t0)[0]
+    assert tail_of(h)['src'] == pl.SRC_DEFAULTS and tail_of(h)['reason'] == pl.RV_LINK_LOST and tail_of(h)['cfg_id'] == 0
+    # (b) Confirmed, then silent: LINK_TIMEOUT.
+    s, ci = silent_after_apply(True)
+    assert tail_of(ci)['src'] == pl.SRC_CONFIRMED and s.u('cfg_state') == pl.RV_LINK_TIMEOUT << 2
+    # (c) SLEEP on probation: reason SLEEP, sniff at once, no check-in frame.
+    s = linked_sim()
+    send(s, dirf(pl.D_CONFIG, BLK, 9))
+    win = send(s, pl.sleep(ID))
+    assert s.u('mode') == M_SNIFF and s.u('cfg_state') == pl.RV_SLEEP << 2 and s.u('cfg_id') == 0
+    s.run(win.te + 65 * S)  # (send() stops after the window: run on, through the first sniff windows)
+    assert not s.tx(since=win.te + 1) and [a.t - win.te for a in s.acts if a.kind == RX_A] == [60 * S]
+    # (d) DEFAULTS op: id 0, reason DEFAULTS, the link timeout from the defaults again.
+    s = linked_sim()
+    send(s, dirf(pl.D_CONFIG, BLK, 9))
+    send(s, dirf(pl.D_DEFAULTS, b'', 10))
+    assert s.u('cfg_id') == 0 and s.u('cfg_state') == pl.RV_DEFAULTS << 2 and dir_state(s) == (10, pl.D_DEFAULTS, pl.DR_APPLIED, 0)
+    assert cfg_words(s) == [s.u('get_cfg', k) for k in range(20)]
+    # (e) A new apply clears the reason.
+    send(s, dirf(pl.D_CONFIG, BLK, 11))
+    assert s.u('cfg_state') == pl.SRC_PROBATION
+    # (f) Sniff timing is identical with and without a pushed set (never remote).
+    runs = []
+    for push in (False, True):
+        s = linked_sim()
+        if push:
+            send(s, dirf(pl.D_CONFIG, pl.cfg_block(link_timeout=5, trigger_burst=2, led_period=200,
+                                                   battery_period=10), 12))
+        else:
+            send(s, pl.ack(ID))
+        s.run(s.now() + 40 * S)
+        enter = [a for a in s.all() if a.mode == M_SNIFF][0]
+        s.run(enter.t + 200 * S)
+        rx = [(a.t - enter.t, a.win) for a in s.acts if a.kind == RX_A]
+        runs.append(rx)
+    assert runs[0] == runs[1] and runs[0][0] == (60 * S, 12000), runs
+
+
+def test_checkin():
+    def linked_then_silent(base=0):
+        s = linked_sim(base)
+        last = [a for a in s.acts if a.kind == TX_A and a.win and a.ev == EV_RX_FRAME][-1].te
+        slot = -(-(last + 30 * S) // (100 * MS)) * 100 * MS
+        s.run(slot - 50 * MS)
+        return s, slot
+    for base in (0, WRAP - 31 * S, WRAP - 30 * S - 2050 * MS):
+        # Link timeout: exactly one extra frame (the slot's heartbeat with a window and CHECKIN)
+        # and one 3 ms window, then sniff.
+        s, slot = linked_then_silent(base)
+        n0 = len(s.tx())
+        s.run(slot + 1 * S)
+        new = s.tx()[n0:]
+        assert len(new) == 1 and new[0].t == slot and new[0].win == 3000 and tail_of(new[0])['pflags'] == pl.P_CHECKIN
+        assert [a for a in s.all() if a.mode == M_SNIFF][0].t == new[0].te
+        s.check_clock()
+    # The answer decides (checked right after the window).
+    answers = {
+        'ack': (pl.ack(ID), lambda s: s.u('linked') and s.u('mode') == M_ACTIVE),
+        'sleep': (pl.sleep(ID), lambda s: s.u('mode') == M_SNIFF and s.pending().kind == SLEEP_A),
+        'awake': (dirf(pl.D_AWAKE, b'\x0c'), lambda s: s.u('awake_on') and s.u('mode') == M_ACTIVE),
+        'config': (dirf(pl.D_CONFIG, BLK), lambda s: s.u('cfg_id') == pl.cfg_id(BLK) and s.u('mode') == M_ACTIVE),
+        'reset': (dirf(pl.D_RESET), lambda s: s.reboot_t is not None),
+        'offer': (pl.offer(ID, 1, V2, 9000, 0), lambda s: s.u('mode') == M_OTA),
+        'wake': (pl.wake(ID), lambda s: s.u('mode') == M_SNIFF),
+        'foreign': (pl.ack(OTHER), lambda s: s.u('mode') == M_SNIFF),
+        'bad crc': (pl.ack(ID)[:-1] + b'\x00', lambda s: s.u('mode') == M_SNIFF),
+    }
+    for name, (f, ok) in answers.items():
+        s, slot = linked_then_silent()
+        s.run(slot - 1)
+        ci = send(s, f)
+        assert ci.t == slot and tail_of(ci)['pflags'] == pl.P_CHECKIN, name
+        assert ok(s), name
+        if name == 'ack':  # linked for another link timeout, then the next check-in
+            s.run(ci.te + 29 * S)
+            assert s.u('linked') and len(s.tx(since=ci.te)) > 250
+            s.run(ci.te + 31 * S)
+            assert s.u('mode') == M_SNIFF
+        if name == 'sleep':
+            s.run(ci.te + 5 * S)
+            assert not s.tx(since=ci.te)  # SLEEP is its own answer: no second check-in
+    # A closure aborting the check-in: the TRIGGERED path, no sniff during the closure, a check-in
+    # again at the moved deadline (edge + 100 ms + 3 s).
+    s, slot = linked_then_silent()
+    s.edge(slot + LEAD_COLD + 1000)
+    s.run(slot + 2 * S)
+    assert s.tx(pl.TRIGGERED)[0].t == slot + LEAD_COLD + 1000 + IRQ and s.u('mode') == M_TRIGGERED
+    s.run(slot + 6 * S)
+    edge = slot + LEAD_COLD + 1000
+    ci = [a for a in s.tx(pl.HEARTBEAT, since=slot + 1) if a.win and a.flags & pl.F_CONTACT][-1]
+    assert abs(ci.t - (edge + 3100 * MS)) <= IRQ and not ci.m['has_tail'] and s.u('mode') == M_SNIFF
+    assert [a for a in s.all() if a.mode == M_SNIFF][0].t == ci.te
+    # The first-link timeout after boot: the 31st HELLO carries CHECKIN (test_boot_first_link).
+
+
+def test_report_delivery():
+    s = linked_sim()
+    w = send(s, dirf(pl.D_SIM, b'\x01', 5))  # no simulator: UNSUPPORTED, reported
+    # Nobody answers: the report rides on every frame with a window until a reply follows one.
+    t0 = s.now()
+    s.run(t0 + 2 * S)
+    wins = [a for a in s.tx(pl.HEARTBEAT, since=t0) if a.win]
+    assert len(wins) >= 4 and all(tail_of(a) and (tail_of(a)['dir_id'], tail_of(a)['res'], tail_of(a)['dir_det']) ==
+                                  (5, pl.DR_UNSUPPORTED, pl.DU_BUILD) for a in wins)
+    assert wins[0].t == w.t + 100 * MS  # the forced window is one-shot: then every 5th again
+    assert all(b.t - a.t == 500 * MS for a, b in zip(wins, wins[1:]))
+    assert all(not a.m['has_tail'] for a in s.tx(pl.HEARTBEAT, since=t0) if not a.win)
+    # A WAKE or a foreign frame in the window does not count as a reply.
+    send(s, pl.wake(ID))
+    send(s, pl.ack(OTHER))
+    assert tail_of(send(s, pl.ack(ID)))  # this one carried it and is answered
+    nxt = send(s, pl.ack(ID))
+    assert not nxt.m['has_tail']
+    # QUERY (a station that restarted): the tail at the next window; with SERVICE both honoured.
+    send(s, pl.ack(ID, rflags=pl.R_QUERY | pl.R_SERVICE))
+    assert s.u('service')
+    q = send(s, pl.ack(ID, rflags=pl.R_SERVICE))
+    assert tail_of(q) and q.win and s.u('service') and not send(s, pl.ack(ID, rflags=pl.R_SERVICE)).m['has_tail']
+    # Never on CONTACT heartbeats, TRIGGERED or RELEASED, even with a report pending.
+    send(s, pl.ack(ID, rflags=pl.R_QUERY))
+    T = s.now() + 1000
+    s.edge(T, T + 1200 * MS)
+    s.run(T + 1100 * MS)
+    assert s.tx(pl.TRIGGERED, since=T) and all(not a.m['has_tail'] for a in s.tx(since=T))
+    s.run(T + 2 * S, acker())
+    assert all(not a.m['has_tail'] for a in s.tx(pl.RELEASED, since=T))
+    first = [a for a in s.tx(pl.HEARTBEAT, since=T + 1200 * MS) if a.win][0]
+    assert tail_of(first)  # the pending report goes out at the first window after the release
+    # Nor on OTA_REQ / OTA_RESULT.
+    s = run_ota(OtaStation(new_image()), until=20 * S)
+    assert all(not a.m['has_tail'] for a in s.tx(pl.OTA_REQ, pl.OTA_RESULT))
+
+
+def test_awake():
+    s = linked_sim()
+    win = send(s, dirf(pl.D_AWAKE, bytes([12]), 3))  # 120 s
+    end = win.te + 120 * S
+    assert s.u('awake_on') and s.u('awake_end') == s.clock(end) and dir_state(s) == (3, pl.D_AWAKE, pl.DR_APPLIED, 0)
+    s.run(win.te + 150 * MS)
+    rep = s.tx(pl.HEARTBEAT, since=win.te)[0]
+    assert tail_of(rep)['pflags'] == pl.P_AWAKE
+    # The station goes silent: no sniff; LINKED clears at the link deadline and every slot
+    # carries a HELLO with a window (no BOOT, AWAKE set), so a restarted station can pair.
+    last = rep.te
+    s.ff(last + 100 * S)
+    assert s.u('mode') == M_ACTIVE and not s.u('linked')
+    s.run(end - 1 * S)
+    hellos = s.tx(pl.HELLO, since=last + 31 * S)
+    assert len(hellos) >= 8 and all(tail_of(a)['pflags'] == pl.P_AWAKE and a.win == 3000 for a in hellos)
+    assert all(b.t - a.t == 100 * MS for a, b in zip(hellos, hellos[1:]))
+    s.run(end + 1 * S)
+    ci = [a for a in s.tx(pl.HELLO, since=end - 1 * S) if tail_of(a)['pflags'] & pl.P_CHECKIN]
+    assert len(ci) == 1 and 0 <= ci[0].t - end <= 100 * MS and s.u('mode') == M_SNIFF and not s.u('awake_on')
+    # AWAKE 0 ends it (reported), 181 is out of range, no argument is FORMAT, SLEEP ends it.
+    s = linked_sim()
+    send(s, dirf(pl.D_AWAKE, bytes([30]), 1))
+    send(s, dirf(pl.D_AWAKE, bytes([0]), 2))
+    assert not s.u('awake_on') and dir_state(s) == (2, pl.D_AWAKE, pl.DR_APPLIED, 0)
+    send(s, dirf(pl.D_AWAKE, bytes([181]), 3))
+    assert dir_state(s) == (3, pl.D_AWAKE, pl.DR_RANGE, 0) and not s.u('awake_on')
+    send(s, dirf(pl.D_AWAKE, b'', 4))
+    assert dir_state(s) == (4, pl.D_AWAKE, pl.DR_FORMAT, 0)
+    send(s, dirf(pl.D_AWAKE, bytes([180]), 5))
+    w = send(s, dirf(pl.D_AWAKE, bytes([180]), 5))  # re-sent: the end moves to its arrival
+    assert s.u('awake_end') == s.clock(w.te + 1800 * S)
+    send(s, pl.sleep(ID))
+    assert not s.u('awake_on') and s.u('mode') == M_SNIFF
+    # The end of an AWAKE is reported, and a reset clears it.
+    s = linked_sim(WRAP - 5 * S)
+    w = send(s, dirf(pl.D_AWAKE, bytes([1]), 6))
+    s.run(w.te + 12 * S, acker())
+    assert not s.u('awake_on')
+    assert [a for a in s.tx(pl.HEARTBEAT, since=w.te + 10 * S) if tail_of(a)][0].m['tail']['pflags'] == 0
+    s.boot()
+    assert not s.u('awake_on')
+
+
+def test_reset_directive():
+    # Contact open: reboot right after the window, exactly once; the re-init HELLO has BOOT, dir 0.
+    s = linked_sim()
+    w = send(s, dirf(pl.D_RESET, b'', 8))
+    assert s.reboot_t == w.te and s.stat(1) == 1
+    s.boot(0, reason=6)
+    s.run(s.now() + 50 * MS)
+    h = s.tx(pl.HELLO)[-1]
+    assert tail_of(h)['pflags'] == pl.P_BOOT and tail_of(h)['dir_id'] == 0 and h.m['reset'] == 6
+    # Twice: one reboot (the second never arrives before it). In a CONTACT window: ACCEPTED, the
+    # reboot after the release and the 3 RELEASED.
+    s = linked_sim()
+    contact_window(s, s.now() + 1000)
+    w = send(s, dirf(pl.D_RESET, b'', 9))
+    assert dir_state(s) == (9, pl.D_RESET, pl.DR_ACCEPTED, 0) and s.reboot_t is None
+    send(s, dirf(pl.D_RESET, b'', 9))
+    run_to_sleep(s)
+    R = s.now() + 1000
+    s.edge(R)
+    s.run(R + 1 * S, acker())
+    rel = s.tx(pl.RELEASED)
+    assert len(rel) == 3 and s.reboot_t == rel[2].te and s.stat(1) == 1
+    # In OTA: BUSY.
+    st = OtaStation(new_image(), after=lambda sim, a, n: dirf(pl.D_RESET, b'', 10) if n == 3 else None)
+    s = run_ota(st, until=1 * S)
+    assert dir_state(s)[1:3] == (pl.D_RESET, pl.DR_BUSY) and s.reboot_t is None and s.u('mode') == M_OTA
+
+
+def test_sim_directive():
+    s = linked_sim()
+    send(s, dirf(pl.D_SIM, b'\x03', 1))
+    assert dir_state(s) == (1, pl.D_SIM, pl.DR_UNSUPPORTED, pl.DU_BUILD) and s.u('sim_calls') == 0
+    assert not tail_of(s.tx(pl.HELLO)[0])['pflags'] & pl.P_SIM
+    for result in (pl.DR_APPLIED, pl.DR_RANGE):
+        s = new_sim()
+        s.call('sim_mode', 1, result)
+        s.boot()
+        s.run(2050 * MS, acker())
+        for k, arg in enumerate((3, pl.SIM_RESUME, pl.SIM_STOP)):
+            send(s, dirf(pl.D_SIM, bytes([arg]), k + 1))
+            assert s.u('sim_last') == arg and s.u('sim_calls') == k + 1 and dir_state(s) == (k + 1, pl.D_SIM, result, 0)
+        send(s, dirf(pl.D_SIM, b'', 9))
+        assert dir_state(s)[2] == pl.DR_FORMAT and s.u('sim_calls') == 3
+
+
+def test_directive_duplicate():
+    s = linked_sim()
+    w1 = send(s, dirf(pl.D_CONFIG, BLK, 1))
+    w2 = send(s, dirf(pl.D_CONFIG, BLK, 1))  # a retransmission: no second probation
+    assert s.u('cfg_id') == pl.cfg_id(BLK) and w2.t > w1.t
+    s.run(w1.te + 10 * S + 600 * MS, acker())
+    assert s.u('cfg_state') == pl.SRC_CONFIRMED
+    wa = send(s, dirf(pl.D_AWAKE, bytes([10]), 2))
+    assert s.u('awake_end') == s.clock(wa.te + 100 * S)
+    wb = send(s, dirf(pl.D_AWAKE, bytes([10]), 2))  # the same AWAKE again: its end moves to the new arrival
+    assert s.u('awake_end') == s.clock(wb.te + 100 * S) and wb.te > wa.te
+    w = send(s, dirf(pl.D_RESET, b'', 3))
+    assert s.reboot_t == w.te and s.stat(1) == 1  # a RESET twice can only reboot once: the first one does
+    s = linked_sim()
+    # dir_id 0: ignored, but the frame still counts as a reply (link refresh).
+    before = dir_state(s)
+    w = send(s, dirf(pl.D_RESET, b'', 0))
+    assert dir_state(s) == before and s.reboot_t is None and s.u('linked')
+
+
+def test_trip_unchanged():
+    """The first TRIGGERED of a closure leaves at the same time with the same age_us whatever set
+    runs; the burst count changes only the number of frames."""
+    def closures(push):
+        s = linked_sim()
+        if push is not None:
+            send(s, dirf(pl.D_CONFIG, push, 1))
+        else:
+            send(s, pl.ack(ID))
+        out = []
+        for k in range(12):
+            run_to_sleep(s)
+            T = s.now() + 1000 + 3777 * k % 50000  # while the probe sleeps between heartbeats
+            s.edge(T, T + 30 * MS)
+            s.run(T + 400 * MS, acker())
+            tr = s.tx(pl.TRIGGERED, since=T)
+            out.append((tr[0].t - T, tr[0].ts - T, tr[0].m['age'], tr[0].m['burst'], len(tr)))
+            assert all(not a.m['has_tail'] for a in s.tx(since=T) if a.type != pl.HEARTBEAT or a.flags & pl.F_CONTACT)
+        return out
+    base, burst5, burst2 = closures(None), closures(pl.cfg_block(trigger_burst=5, led_period=300)), closures(
+        pl.cfg_block(trigger_burst=2))
+    assert [x[:4] for x in base] == [x[:4] for x in burst5] == [x[:4] for x in burst2]
+    assert all(x[4] == 5 for x in base + burst5) and all(x[4] == 2 for x in burst2)
+
+
+def test_config_bounds():
+    """Every field at its minimum, its maximum and 0 where allowed: closures, service blink,
+    battery reads, sniff and wake, across the clock wrap; nothing overflows."""
+    sets = [{c[0]: c[3] for c in pl.CFG}, {c[0]: c[4] for c in pl.CFG},  # every field at its min, at its max
+            {c[0]: 0 if c[5] else c[3] for c in pl.CFG}]                # 0 where allowed
+    for f in sets:
+        s = new_sim(WRAP - 20 * S)
+        s.boot()
+        s.run(2050 * MS, flagged_acker())
+        send(s, pl.ack(ID, rflags=pl.R_SERVICE))
+        send(s, dirf(pl.D_CONFIG, pl.cfg_block(**f), 1))
+        assert s.u('cfg_id') == pl.cfg_id(pl.cfg_block(**f)), f
+        for k in range(4):
+            run_to_sleep(s, flagged_acker())
+            T = s.now() + 1000
+            s.edge(T, T + 20 * MS + k * 400 * MS)
+            s.run(T + 1500 * MS, flagged_acker())
+            assert len(s.tx(pl.TRIGGERED, since=T)) == f['trigger_burst'] and len(s.tx(pl.RELEASED, since=T)) == f['release_repeats']
+        s.ff(s.now() + 40 * S, flagged_acker())
+        assert s.u('linked')
+        send(s, pl.sleep(ID))
+        t0 = s.now()
+        s.cycle(t0, t0 + 70 * S, 6380, pl.wake(ID))
+        s.run(t0 + 65 * S, flagged_acker())
+        assert s.u('linked') and s.u('cfg_id') == 0
+        s.check_clock()
+
+
+def test_trial_directive():
+    """A DIRECTIVE is a station reply: it confirms a trial image like an ACK (the station never
+    sends one to a TRIAL frame; this is the second line of defence)."""
+    s = new_sim(image=trial_image())
+    s.boot()
+    w = send(s, dirf(pl.D_AWAKE, b'\x00', 3))
+    assert not s.u('trial') and w.flags & pl.F_TRIAL and s.stat(2) == 1
+    assert dir_state(s) == (3, pl.D_AWAKE, pl.DR_APPLIED, 0)
 
 
 def main():
@@ -1538,6 +2128,37 @@ def main():
     test_ota_reboot_deferred()
     print('PASS: OTA happy path with lazy erase, LED and trial boot/confirm, rollback, offer rejections, timeouts, '
           'CRC/header/flash failures, station abort, SLEEP, contact closure during transfer or results.')
+    test_tail_hello()
+    test_checkin()
+    test_report_delivery()
+    print('PASS: protocol 4 status tail (HELLO always, BOOT until the first reply, SIM with the hook; heartbeats only '
+          'with a check-in or a pending report, never on CONTACT, trip or OTA frames; the report repeats until a reply '
+          'follows a frame that carried it, QUERY asks for it); check-in before every probe-initiated sniff (one '
+          'frame and one window; ACK stays, SLEEP sniffs without a second check-in, AWAKE, CONFIG, RESET, OTA_OFFER '
+          'obeyed; WAKE, foreign and bad frames sniff; a closure moves it; clock wrap).')
+    test_config_apply()
+    test_config_refused()
+    test_config_busy()
+    test_config_same()
+    test_config_probation()
+    test_config_revert()
+    test_config_bounds()
+    test_trip_unchanged()
+    print('PASS: remote parameters: CONFIG applies all fields from one frame (all-ones = own default), result and ID '
+          'in the forced window 100 ms later; refused whole on any bad field (RANGE + field, layout, short block); '
+          'BUSY with the contact closed, under chatter, in OTA (a miss), with a reboot pending or on a trial; the '
+          'active set again changes nothing; probation 10 s (link timeout capped at 30 s), CONFIRMED at the next '
+          'reply; reverted at every sniff (LINK_LOST / LINK_TIMEOUT / SLEEP) and by DEFAULTS; sniff timing never '
+          'changes; every field at min, max and 0; first TRIGGERED identical with any set.')
+    test_awake()
+    test_reset_directive()
+    test_sim_directive()
+    test_directive_duplicate()
+    test_trial_directive()
+    print('PASS: directives: AWAKE (no sniff, HELLO every slot while unlinked, check-in at its end, AWAKE 0, range, '
+          'format, SLEEP, reset, re-sent), RESET (at once with the contact open, after the release and its repeats, '
+          'BUSY in OTA, one reboot), SIM (unsupported without the hook, its result otherwise), duplicates harmless, '
+          'dir_id 0 ignored, a DIRECTIVE confirms a trial like an ACK.')
 
 
 if __name__ == '__main__':

@@ -5,7 +5,10 @@ bodies, only to frames with RFLAGS: never to protocol 1 probes), tolerant decodi
 contact bounce), the late-trip error (READY low until 2 minutes after the release), touch-length
 statistics, timer wrap, the
 pairing save order (StationLink.h), probe bundle storage and the web upload's request state
-(ProbeBundleStore.h).
+(ProbeBundleStore.h); protocol 4: the status tail and DIRECTIVE codecs, the probe config / reset /
+awake / sim parser, the desired-set NVS blob, the parameter push and its gating, budgets, failure
+marks, restart strikes and conflicts, READY in PROBE_SETUP, LINK_R_QUERY, the one-shot slots and the
+reboot detection, and the operator text of ProbeParamText.h (table, replies, event lines, /status JSON).
 Frames and bundles are built here independently from the C headers."""
 from pathlib import Path
 import json
@@ -91,8 +94,149 @@ def parse(f):
         assert len(b) == 13; m.update(slot=b[0], fw=int.from_bytes(b[1:5], 'little'), size=int.from_bytes(b[5:9], 'little'), crc=int.from_bytes(b[9:13], 'little'))
     elif t == OTA_DATA: assert 4 <= len(b) <= 51; m.update(offset=int.from_bytes(b[:3], 'little'), data=bytes(b[3:]))
     elif t == OTA_ABORT: assert len(b) == 1; m.update(reason=b[0])
+    elif t == DIRECTIVE: assert len(b) >= 2; m.update(dir_id=b[0], op=b[1], args=bytes(b[2:]))
     else: raise AssertionError('unexpected station frame type %x' % t)
     return m
+
+# ---- Protocol 4: status tail, DIRECTIVE, remote parameters ------------------------------------
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe_testlib as pl  # noqa: E402  (cfg_block, cfg_id and the table mirror)
+DIRECTIVE, R_QUERY = 0x87, 0x02
+D_CONFIG, D_DEFAULTS, D_RESET, D_AWAKE, D_SIM = 1, 2, 3, 4, 5
+DR_NONE, DR_APPLIED, DR_ACCEPTED, DR_BUSY, DR_RANGE, DR_FORMAT, DR_UNSUPPORTED = range(7)
+SRC_DEFAULTS, SRC_PROBATION, SRC_CONFIRMED = 0, 1, 2
+RV_NONE, RV_LINK_LOST, RV_LINK_TIMEOUT, RV_SLEEP, RV_DEFAULTS = range(5)
+P_CHECKIN, P_BOOT, P_AWAKE, P_SIM = 1, 2, 4, 8
+PS = {n: i for i, n in enumerate('disabled unknown old_proto old_layout defaults pending sent probation in_sync '
+                                 'failed_no_answer failed_link failed_restart rejected layout conflict unknown_set'.split())}
+PT_NONE, PT_DESIRED, PT_DEFAULTS = 0, 1, 2
+PM = {n: i for i, n in enumerate('none no_answer link restart rejected layout conflict defaults_failed'.split())}
+SL = {n: i for i, n in enumerate('none pending sent accepted running done ended failed rejected unsupported expired '
+                                 'cancelled'.split())}
+SU = {n: i for i, n in enumerate('none reading sending conflict reset unknown_set'.split())}
+CMD.update(config_show=14, config_set=15, config_default=16, config_retry=17, config_error=18, reset=19, awake=20, sim=21)
+RES_UNCHANGED = 4
+CE = {n: i for i, n in enumerate('none unknown_name not_a_number out_of_range missing_value'.split())}
+STAT.update(directives=54, configs=55, checkins=56, oneWay=57, queries=58)
+ST['setup'] = 8
+PI = {n: i for i, n in enumerate('state target mark field sends desiredId strikes watchId overrides suspect cfgGen evGen '
+                                 'matched tailKnown oldKnown queries nextId inflight inflightId inflightOp lastSentId '
+                                 'evKind evState evOp setupHold match gen idSeeded evResult'.split())}
+def pi(name): return call('paramInfo', PI[name]) & 0xFFFFFFFF
+def slot(op, k=0): return call('slotInfo', op, k) & 0xFFFFFFFF
+def tl(cfg_id=0, src=SRC_DEFAULTS, reason=RV_NONE, pflags=0, dir_id=0, op=0, res=0, det=0, layout=1):
+    return pl.tail(layout, cfg_id, src, reason, pflags, dir_id, op, res, det)
+
+class P4:
+    """A protocol 4 probe as the station sees it (written from docs/probe-link.md, independently of
+    probe_core.c): frames with the status tail where the probe sends it (HELLO always; a heartbeat
+    with a window, the contact open and a check-in or a pending report), and what it does with the
+    station's replies. Knobs: busy (BUSY to CONFIG/DEFAULTS/SIM), deaf (ignores every reply),
+    sim (simulator result, None = no simulator), refuse (answer RANGE to CONFIG), other_layout
+    (answer UNSUPPORTED/layout to CONFIG), trig (trig_count in its frames)."""
+    def __init__(p, s, t0=1000, pid=None, reset=1):
+        p.s, p.pid, p.t, p.reset = s, PID if pid is None else pid, t0, reset
+        p.seq = 0
+        p.trig = 0
+        p.cfg_id, p.src, p.reason = 0, SRC_DEFAULTS, RV_NONE
+        p.boot, p.awake, p.report, p.tail_out, p.force = True, False, False, False, False
+        p.dir = (0, 0, 0, 0)  # dir_id, op, result, det
+        p.busy = p.deaf = p.refuse = p.other_layout = False
+        p.sim = None
+        p.replies = []
+    def tail(p, checkin=False):
+        pf = (P_BOOT if p.boot else 0) | (P_CHECKIN if checkin else 0) | (P_AWAKE if p.awake else 0) | (P_SIM if p.sim is not None else 0)
+        return tl(p.cfg_id, p.src, p.reason, pf, *p.dir)
+    def frame(p, kind='hb', win=True, contact=False, checkin=False, tail=None, flags=0, seq=None):
+        fl = RFLAGS | flags | (ACKWIN if win or checkin or p.force else 0) | (CONTACT if contact else 0)
+        if tail is None:
+            tail = kind == 'hello' or (bool(fl & ACKWIN) and not contact and (checkin or p.report))
+        tb = p.tail(checkin) if tail else b''
+        p.tail_out = bool(tb)
+        p.force = False
+        sq = p.seq if seq is None else seq
+        p.seq = (sq + 1) & 0xFF
+        if kind == 'hello':
+            return frame(HELLO, p.pid, sq, bytes([fl, p.trig]) + (2950).to_bytes(2, 'little') + (0x00010000).to_bytes(4, 'little') +
+                         bytes([p.reset, 0xC4, 4]) + tb)
+        return frame(HEARTBEAT, p.pid, sq, bytes([fl, p.trig]) + (2950).to_bytes(2, 'little') + bytes([0xC4]) + tb)
+    def send(p, kind='hb', dt=100000, lost=False, **kw):
+        """Sends one frame dt after the last one; returns the station's reply (parsed) or None."""
+        p.t += dt
+        f = p.frame(kind, **kw)
+        if lost:  # the station did not hear it
+            return None
+        r = p.s.feed(f, p.t)
+        if r:
+            p.s.done(p.t + 1700)
+            p.replies.append(r)
+            if not p.deaf:
+                p.take(r)
+        return r
+    def take(p, r):
+        if p.tail_out: p.report = False
+        p.tail_out = False
+        p.boot = False
+        if r['type'] == ACK and r['rflags'] & R_QUERY: p.report = True
+        if r['type'] == SLEEP:
+            p.awake = False
+            if p.src != SRC_DEFAULTS: p.cfg_id, p.src, p.reason = 0, SRC_DEFAULTS, RV_SLEEP
+        if r['type'] != DIRECTIVE or not r['dir_id']:
+            return
+        op, a = r['op'], r['args']
+        res, det = DR_APPLIED, 0
+        if op == D_CONFIG:
+            if p.busy: res = DR_BUSY
+            elif p.other_layout or not a or a[0] != 1: res, det = DR_UNSUPPORTED, 1
+            elif len(a) < 20: res = DR_FORMAT
+            elif p.refuse: res, det = DR_RANGE, 2
+            else:
+                nid = pl.cfg_id(a)
+                if not (p.src != SRC_DEFAULTS and nid == p.cfg_id): p.cfg_id, p.src, p.reason = nid, SRC_PROBATION, RV_NONE
+        elif op == D_DEFAULTS:
+            if p.busy: res = DR_BUSY
+            elif p.src != SRC_DEFAULTS: p.cfg_id, p.src, p.reason = 0, SRC_DEFAULTS, RV_DEFAULTS
+        elif op == D_RESET: res = DR_ACCEPTED
+        elif op == D_AWAKE:
+            if not a: res = DR_FORMAT
+            elif a[0] > 180: res = DR_RANGE
+            else: p.awake = a[0] > 0
+        elif op == D_SIM:
+            if p.busy: res = DR_BUSY
+            elif p.sim is None: res, det = DR_UNSUPPORTED, 2
+            else: res = p.sim
+        else: res = DR_UNSUPPORTED
+        p.dir = (r['dir_id'], op, res, det)
+        p.report = p.force = True
+    def confirm(p):  # the probation is over at the next reply (the probe's clock)
+        if p.src == SRC_PROBATION: p.src = SRC_CONFIRMED; p.report = True
+    def sniff(p, reason=None):  # a probe-initiated sniff: back to defaults
+        if p.src != SRC_DEFAULTS:
+            p.cfg_id, p.reason = 0, reason if reason is not None else (RV_LINK_LOST if p.src == SRC_PROBATION else RV_LINK_TIMEOUT)
+            p.src = SRC_DEFAULTS
+        p.awake = False
+    def became(p, cfg_id, src, reason=RV_NONE):  # its set changed without us (another station): reported
+        p.cfg_id, p.src, p.reason, p.report = cfg_id, src, reason, True
+    def restart(p, reset=1):
+        p.cfg_id, p.src, p.reason, p.boot, p.awake, p.report, p.dir, p.seq = 0, SRC_DEFAULTS, RV_NONE, True, False, False, (0, 0, 0, 0), 0
+        p.reset = reset
+    def tick(p, **kw):
+        """The next heartbeat (100 ms grid): a reply window every 5th, or out of turn after a
+        directive. Returns (window?, reply)."""
+        win = p.force or getattr(p, 'hb', 0) >= 4 or kw.get('checkin', False)  # a check-in forces the window
+        r = p.send('hb', win=win, **kw)
+        p.hb = 0 if win else getattr(p, 'hb', 0) + 1
+        return win, r
+    def window(p, **kw):
+        """Heartbeats up to and including the next one with a reply window; returns its reply."""
+        while True:
+            win, r = p.tick(**kw)
+            if win:
+                return r
+    def hello(p, dt=100000, **kw):
+        p.hb = 0
+        return p.send('hello', dt=dt, **kw)
 
 # ---- Bundle builder (ProbeImageFormat.h layout) -------------------------------------------
 def image(slot, fw, body):
@@ -879,14 +1023,16 @@ def service_flag(base):
     started); other replies are unchanged; off again, the 2-byte ACK means "no flags"."""
     s = Station(base, PID)
     assert not stat('service')
-    r = s.feed(heartbeat(PID, 1, ACKWIN | RFLAGS, 0), 100000); s.done(101700)
-    assert r['type'] == ACK and r['L'] == 10 and r['rflags'] == 0             # flag off: plain ACK
-    call('service', 1); assert stat('service')
     # No HELLO since the station started (a probe that stayed linked across a restart): the
-    # frame alone decides.
+    # frame alone decides. A frame with RFLAGS and no status tail is also asked for the tail
+    # (LINK_R_QUERY, protocol 4) until the probe turns out to be older (a frame without RFLAGS
+    # here).
+    r = s.feed(heartbeat(PID, 1, ACKWIN | RFLAGS, 0), 100000); s.done(101700)
+    assert r['type'] == ACK and r['L'] == 11 and r['rflags'] == R_QUERY       # service off: only the query
+    call('service', 1); assert stat('service')
     assert stat('proto') == 0
     r = s.feed(heartbeat(PID, 2, ACKWIN | RFLAGS, 0), 200000); s.done(201700)
-    assert r['type'] == ACK and r['L'] == 11 and r['rflags'] == 1 and r['ack_seq'] == 2   # protocol 2 probe
+    assert r['type'] == ACK and r['L'] == 11 and r['rflags'] == 1 | R_QUERY and r['ack_seq'] == 2   # protocol 2+ probe
     assert s.reply_by() == 200000 + 3000 - 1280 - 200                         # same reply deadline
     r = s.feed(heartbeat(PID, 3, ACKWIN, 0), 250000); s.done(251700)
     assert r['type'] == ACK and r['L'] == 10 and r['rflags'] == 0 and r['ack_seq'] == 3   # protocol 1 probe
@@ -1016,6 +1162,983 @@ def service_update(base):
     call('command', CMD['update_off'], 0); call('clearBundle'); call('service', 0)
 
 
+# ---- Protocol 4: remote parameters and directives ------------------------------------------------
+BLK = pl.cfg_block(link_timeout=60, trigger_burst=3)  # ID 0x47E5 (the pinned vector)
+def set_desired(**fields):
+    for k, v in fields.items():
+        assert call('cfgSet', pl.CFG_INDEX[k], v) in (RES_OK, RES_UNCHANGED), k
+
+# ProbeParamText.h, formatted by the station's link state (station_link_wasm.cpp paramText()).
+def ptext(kind, now=0, a=0, b=0, size=0):
+    n = call('paramText', kind, now % 2**32, a, b, size)
+    return bytes(mem.read(store, call('text'), call('text') + n)).decode('ascii')
+def run_cmd(text, now, saved=1):
+    """What station.ino probeExtraCommand() replies: parse, Link::apply(), the reply text
+    (saved = the NVS write of a changed desired set succeeded)."""
+    mem.write(store, text.encode() + b'\0', call('line'))
+    c = call('parse2', 9)
+    if c == CMD['config_error']: return ptext(6)
+    if c == CMD['config_show']: return ptext(1, now)
+    r = call('command', c, call('parse2', 4))
+    if c in (CMD['config_set'], CMD['config_default'], CMD['config_retry']): return ptext(4, now, r, saved)
+    assert c in (CMD['reset'], CMD['awake'], CMD['sim']), (text, c)
+    return ptext(5, now, r)
+SLOT_TEXT = 'none pending sent accepted running done ended failed rejected unsupported expired cancelled'.split()
+def status_json(now, size=2048):
+    """The fragment statusJson() appends to /status (station.ino: a 2048-byte buffer), parsed the way
+    the service page does (r.json()); its structure as the page reads it: params.rows by index
+    [name, unit, desired|null, default, min, max, zeroOk, probe|null]. Returns the parsed object."""
+    frag = ptext(0, now, size=size)
+    assert frag.startswith(',') and len(frag) < size - 1, (len(frag), frag[-40:])  # never cut
+    d = json.loads('{' + frag[1:] + '}')
+    assert set(d) == {'setup', 'params', 'directives', 'checkins', 'oneWay'}, sorted(d)
+    pr = d['params']
+    assert set(pr) == {'state', 'reason', 'desired', 'probe', 'source', 'revert', 'layout', 'sends', 'rows'}, sorted(pr)
+    assert isinstance(pr['state'], str) and isinstance(pr['sends'], int) and len(pr['rows']) == 9
+    for row, (name, unit, dflt, lo, hi, zok, scale, word) in zip(pr['rows'], pl.CFG):
+        assert len(row) == 8 and row[:2] == [name, unit] and row[3:7] == [dflt, lo, hi, bool(zok)], row
+        assert (row[2] is None or isinstance(row[2], int)) and (row[7] is None or isinstance(row[7], int)), row
+    assert set(d['directives']) == {'reset', 'awake', 'sim'}
+    for v in d['directives'].values():
+        assert v['state'] in SLOT_TEXT, v
+    return d
+
+def decode_tail():
+    def dec(f, k):
+        mem.write(store, f, call('rx'))
+        return call('decode', len(f), 0) and call('decode', len(f), k)
+    t = tl(0x47E5, SRC_CONFIRMED, RV_LINK_LOST, P_BOOT | P_AWAKE, 9, D_CONFIG, DR_APPLIED, 0)
+    h4 = hello(PID, 1, ACKWIN | RFLAGS, 0, proto=4)
+    h4 = frame(HELLO, PID, 1, h4[7:-2] + t)
+    hb4 = frame(HEARTBEAT, PID, 2, heartbeat(PID, 2, ACKWIN | RFLAGS, 0)[7:-2] + t)
+    for f, n in ((h4, 19), (hb4, 13)):
+        assert f[0] == 6 + n + 2 and dec(f, 1) == 1
+        assert [dec(f, k) for k in range(2, 9)] == [1, 0x47E5, SRC_CONFIRMED | RV_LINK_LOST << 2, P_BOOT | P_AWAKE, 9,
+                                                     D_CONFIG << 4 | DR_APPLIED, 0]
+    for f in (hello(PID, 1, ACKWIN, 0), heartbeat(PID, 2, 0, 0), released(PID, 3, 0, 1, age=5)):  # protocol 3 frames
+        assert dec(f, 0) and not dec(f, 1)
+    # A body between the minimum and minimum + 8 carries no tail (only appended fields of a later version).
+    assert dec(frame(HEARTBEAT, PID, 2, bytes([0, 0, 0, 0, 0, 1, 2, 3])), 0) and not dec(frame(HEARTBEAT, PID, 2, bytes(12)), 1)
+    for n in range(0, 51):
+        d = frame(DIRECTIVE, PID, 4, bytes([7, D_AWAKE]) + bytes(range(n)))
+        assert dec(d, 9) == DIRECTIVE and dec(d, 10) == 7 and dec(d, 11) == D_AWAKE and dec(d, 12) == n and dec(d, 13) == 9
+    assert not dec(frame(DIRECTIVE, PID, 4, bytes([7])), 0)
+    # link_append_tail: length byte and CRC rewritten.
+    base = heartbeat(PID, 5, ACKWIN | RFLAGS, 3)
+    mem.write(store, base + bytes(16), call('rx'))
+    n = call('appendTail', 1, 0x1234, SRC_PROBATION, P_CHECKIN, 7 | (D_SIM << 4 | DR_RANGE) << 8 | 4 << 16)
+    out = bytes(mem.read(store, call('rx'), call('rx') + n))
+    assert out == frame(HEARTBEAT, PID, 5, base[7:-2] + tl(0x1234, SRC_PROBATION, 0, P_CHECKIN, 7, D_SIM, DR_RANGE, 4)), out.hex()
+
+def parse_commands():
+    def p(text):
+        mem.write(store, text.encode() + b'\0', call('line'))
+        return tuple(call('parse2', k) & 0xFFFFFFFF for k in (9, 4, 0, 1, 2))
+    assert p('probe config')[0] == CMD['config_show'] and p('probe config retry')[0] == CMD['config_retry']
+    assert p('probe config default')[:2] == (CMD['config_default'], 0xFF)
+    assert p('probe reset')[0] == CMD['reset']
+    for i, (name, unit, d, lo, hi, zok, scale, word) in enumerate(pl.CFG):
+        assert p('probe config default ' + name)[:2] == (CMD['config_default'], i), name
+        for v in (lo, hi) + ((0,) if zok else ()):
+            assert p('probe config set %s %d' % (name, v))[:2] == (CMD['config_set'], i << 16 | v), (name, v)
+        for v in (lo - 1, hi + 1, 65535) + (() if zok else (0,)):
+            if v == 0 and zok or (v == lo - 1 and zok and v == 0):
+                continue
+            r = p('probe config set %s %d' % (name, v))
+            assert r[0] == CMD['config_error'] and r[2:] == (CE['out_of_range'], i, v), (name, v, r)
+    r = p('probe config set trigger_burst 12345678')  # 8 digits
+    assert r[0] == CMD['config_error'] and r[2] == CE['out_of_range'] and r[4] == 0xFFFFFFFF
+    assert p('probe config set trigger_burst 6x')[2:4] == (CE['not_a_number'], 1)
+    assert p('probe config set trigger_burst -3')[2] == CE['not_a_number']
+    assert p('probe config set burst 3')[2] == CE['unknown_name'] and call('parse2', 3) == len('probe config set ')
+    assert p('probe config set trigger_burstx 3')[2] == CE['unknown_name']
+    assert p('probe config set trigger_burst')[2:4] == (CE['missing_value'], 1)
+    assert p('probe config set trigger_burst ')[2] == CE['missing_value']
+    assert p('probe config set')[2] == CE['missing_value'] and p('probe config set ')[2] == CE['unknown_name']
+    assert p('probe config default burst')[:3] == (CMD['config_error'], 0, CE['unknown_name'])
+    assert p('probe config default trigger_burst x')[2] == CE['unknown_name']
+    for text, arg in (('1', 1), ('10', 1), ('11', 2), ('45', 5), ('600', 60), ('1800', 180), ('off', 0)):
+        assert p('probe awake ' + text)[:2] == (CMD['awake'], arg), text
+    for text in ('0', '1801', '99999', 'x', '', ' 5'):
+        assert p('probe awake ' + text)[0] == CMD['invalid'], text
+    for text, arg in (('0', 0), ('253', 253), ('on', 0xFE), ('off', 0xFF)):
+        assert p('probe sim ' + text)[:2] == (CMD['sim'], arg), text
+    for text in ('254', '255', '1000', 'x', ''):
+        assert p('probe sim ' + text)[0] == CMD['invalid'], text
+    for text in ('probe configs', 'probe config sets', 'probe resets', 'probe awake', 'probe sim'):
+        assert p(text)[0] == CMD['invalid'], text
+    # The older commands keep their codes.
+    for word in ('status', 'sleep', 'wake', 'hold', 'pair', 'update'): assert p('probe ' + word)[0] == CMD[word]
+    assert p('probe latency 6500')[:2] == (CMD['latency'], 6500) and p('probe stats reset')[0] == CMD['stats_reset']
+
+def desired_blob():
+    call('init')
+    assert call('desiredBlob') == 28
+    blob = bytes(mem.read(store, call('line'), call('line') + 28))
+    assert blob == (0x31474643).to_bytes(4, 'little') + bytes([1, 0]) + b'\xff' * 18 + bytes(4)  # the default object
+    assert call('paramInfo', PI['desiredId']) == 0 and pi('cfgGen') == 0
+    # Set and default bump cfgGeneration; the same value again, retry and a restore do not.
+    assert call('cfgSet', 0, 60) == RES_OK and call('cfgSet', 1, 3) == RES_OK and pi('cfgGen') == 2
+    assert pi('desiredId') == 0x47E5 and pi('gen') == 0
+    assert call('cfgSet', 1, 3) == RES_UNCHANGED and pi('cfgGen') == 2
+    assert call('cfgSet', 1, 6) == RES_INVALID and call('cfgSet', 9, 3) == RES_INVALID and pi('cfgGen') == 2
+    assert call('cfgRetry') == RES_INFO and pi('cfgGen') == 2  # nothing to retry
+    call('desiredBlob')
+    good = bytes(mem.read(store, call('line'), call('line') + 28))
+    assert good[4:24] == BLK
+    call('init')
+    mem.write(store, good, call('line'))
+    assert call('desiredLoad', 28) == 1 and pi('desiredId') == 0x47E5 and pi('cfgGen') == 0
+    assert call('cfgDefault', 1) == RES_OK and call('desiredValue', 1) == 0xFFFF and pi('cfgGen') == 1
+    assert call('cfgDefault', 1) == RES_UNCHANGED and call('cfgDefault', 0xFF) == RES_OK and pi('desiredId') == 0
+    assert call('cfgDefault', 0xFF) == RES_UNCHANGED and pi('cfgGen') == 2
+    # Anything else gives the defaults: bad magic, layout, reserved byte, a value out of range, 0
+    # where it is not allowed, a wrong size.
+    bad = []
+    for off, val in ((0, 0x44), (4, 2), (24, 1), (27, 9)):
+        b = bytearray(good); b[off] = val; bad.append(bytes(b))
+    b = bytearray(good); b[6:8] = (301).to_bytes(2, 'little'); bad.append(bytes(b))
+    b = bytearray(good); b[8:10] = (0).to_bytes(2, 'little'); bad.append(bytes(b))
+    for b in bad:
+        call('init'); call('cfgSet', 4, 500)
+        mem.write(store, b, call('line'))
+        assert call('desiredLoad', 28) == 0 and pi('desiredId') == 0 and call('desiredValue', 4) == 0xFFFF, b.hex()
+    b = bytearray(good); b[20:22] = (0).to_bytes(2, 'little')  # service_blink_period 0: allowed
+    call('init'); mem.write(store, bytes(b), call('line'))
+    assert call('desiredLoad', 28) == 1 and call('desiredValue', 7) == 0
+    assert call('desiredLoad', 27) == 0
+
+def gen_clash():
+    """Two blocks with equal CRC found by linear algebra over GF(2) (the CRC is affine in the
+    message bits); the station must give the second one gen 1 when the probe runs the first."""
+    def block(a, b): return pl.cfg_block(link_timeout=a, led_period=b)
+    b0 = 1000
+    cols = [pl.crc16(block(60, b0 ^ (1 << k))) ^ pl.crc16(block(60, b0)) for k in range(16)]
+    def solve(target):  # the b with crc16(block(a, b)) == target for a fixed a (Gaussian elimination)
+        rows = [(cols[k], 1 << k) for k in range(16)]
+        basis = []
+        for v, m in rows:
+            for bv, bm in basis:
+                if v ^ bv < v: v, m = v ^ bv, m ^ bm
+            if v: basis.append((v, m)); basis.sort(reverse=True)
+        x, mask = target, 0
+        for bv, bm in basis:
+            if x ^ bv < x: x, mask = x ^ bv, mask ^ bm
+        return None if x else mask
+    X = block(60, b0)
+    found = None
+    for a in range(5, 301):
+        if a == 60: continue
+        d = solve(pl.crc16(block(a, b0)) ^ pl.crc16(X))
+        if d is not None and 200 <= (b0 ^ d) <= 10000:
+            found = (a, b0 ^ d); break
+    assert found, 'no clash found'
+    a2, b2 = found
+    assert pl.cfg_id(block(a2, b2)) == pl.cfg_id(X) and block(a2, b2) != X
+    # The probe runs X (confirmed); the operator moves to Y in two single-field steps.
+    s = Station(0, PID)
+    set_desired(link_timeout=60, led_period=b0)
+    assert pi('desiredId') == pl.cfg_id(X) and pi('gen') == 0
+    p = P4(s); p.cfg_id, p.src = pl.cfg_id(X), SRC_CONFIRMED
+    p.hello()
+    assert pi('match')
+    assert call('cfgSet', 0, a2) == RES_OK and pi('gen') == 0                          # one field: never a clash
+    assert call('cfgSet', 4, b2) == RES_OK and pi('gen') == 1 and pi('desiredId') != pl.cfg_id(X)
+    assert not pi('match') and pi('desiredId') == pl.cfg_id(pl.cfg_block(gen=1, link_timeout=a2, led_period=b2))
+    # One-field changes from gen 0 always keep gen 0 (CRC-16 detects every 16-bit burst).
+    call('init')
+    rng2 = random.Random(16)
+    for _ in range(300):
+        i = rng2.randrange(9); _, _, d, lo, hi, zok, _, _ = pl.CFG[i]
+        v = rng2.randint(lo, hi)
+        r = call('cfgSet', i, v)
+        assert r in (RES_OK, RES_UNCHANGED) and pi('gen') == 0, (i, v)
+
+def config_push(base):
+    s = Station(base, PID)
+    set_desired(link_timeout=60, trigger_burst=3)
+    p = P4(s)
+    p.dir = (41, D_SIM, DR_UNSUPPORTED, 2)  # what it reported before the station restarted
+    assert not s.ready(p.t)
+    r = p.hello()
+    assert r['type'] == DIRECTIVE and r['op'] == D_CONFIG and r['args'] == BLK and r['dir_id'] == 42 and r['L'] == 6 + 22 + 2
+    assert s.reply_by() == p.t + 3000 - 1280 - 200 and stat('directives') == 1 and stat('configs') == 1
+    assert not s.ready(p.t) and s.state(p.t) == ST['setup'] and call('setupReason') == SU['sending']
+    d = status_json(s.t(p.t))
+    assert d['setup'] == 'sending probe parameters' and d['params']['state'] == 'sent 1/6' and d['params']['probe'] is None
+    assert d['params']['source'] == 'defaults' and d['params']['rows'][0][2] == 60 and d['params']['rows'][0][7] == 30
+    win, r = p.tick()  # forced window: the report with the new ID
+    assert win and r['type'] == ACK and s.ready(p.t) and pi('state') == PS['probation'] and pi('watchId') == 0x47E5
+    p.confirm(); r = p.window()
+    assert r['type'] == ACK and s.ready(p.t)
+    r = p.window()
+    assert pi('state') == PS['in_sync'] and pi('watchId') == 0 and s.ready(p.t) and pi('evState') == PS['in_sync']
+    assert stat('directives') == 1  # one packet
+    assert ptext(2) == 'Probe parameters 47E5 confirmed (2 changed from the defaults).'
+    d = status_json(s.t(p.t))
+    assert d['setup'] is None and d['params']['state'] == 'in sync' and d['params']['desired'] == d['params']['probe'] == '47E5'
+    assert d['params']['source'] == 'confirmed' and [r[7] for r in d['params']['rows'][:3]] == [60, 3, 2]
+    assert ptext(3, s.t(p.t)) == ('Parameters desired=47E5 probe=47E5 confirmed revert=none state=in sync sends=0/6 | reset=- '
+                                  'awake=- sim=- | checkins=0 one_way=0 directives=1 queries=0')
+    # `probe config` as documented in docs/probe-link.md.
+    t = ptext(1, s.t(p.t)).split('\n')
+    assert t[:5] == ['Probe parameters (layout 1): desired 47E5 (2 changed), probe 47E5 confirmed, state in sync, sends 0/6.',
+                     'name                  unit    desired   probe   default  range',
+                     'link_timeout          s       60 *      60      30       5-300',
+                     'trigger_burst         frames  3 *       3       5        2-5',
+                     'release_debounce      ms      default   2       2        1-10'], t[:5]
+    assert t[10:] == ['service_blink_time    s       default   120     120      0 (while the service flag is set) or 10-1800',
+                      "* = set by you; default = the probe's built-in value; probe ? = not known.",
+                      'Directives: reset -, awake -, sim -.'], t[10:]
+    # All-default desired, probe on its defaults: no push, READY at once.
+    s = Station(base, PID); p = P4(s)
+    assert p.hello()['type'] == ACK and s.ready(p.t) and pi('state') == PS['defaults'] and stat('directives') == 0
+    # A probe on a station set with the target DEFAULTS: one DEFAULTS op.
+    s = Station(base, PID); p = P4(s); p.cfg_id, p.src = 0x1234, SRC_CONFIRMED
+    r = p.hello()
+    assert r['type'] == DIRECTIVE and r['op'] == D_DEFAULTS and r['args'] == b'' and r['L'] == 10 and not s.ready(p.t)
+    win, r = p.tick()
+    assert win and r['type'] == ACK and s.ready(p.t) and pi('state') == PS['defaults']
+
+def config_gating(base):
+    def fresh_pair(**probe):
+        s = Station(base, PID); set_desired(trigger_burst=3)
+        p = P4(s)
+        for k, v in probe.items(): setattr(p, k, v)
+        return s, p
+    # No DIRECTIVE to a frame with CONTACT, OTA or TRIAL (the probe's trial is confirmed by a plain ACK).
+    for flags in (CONTACT, OTA, TRIAL):
+        s, p = fresh_pair()
+        r = p.send('hello', flags=flags)
+        assert r['type'] == ACK and stat('directives') == 0, flags
+    # With the contact closed at the station although the frame has no CONTACT: a window heartbeat
+    # whose trig_count changed (a closure missed in full) closes it; the next one opens it again.
+    s, p = fresh_pair()
+    p.hello(); p.tick()
+    assert pi('match') and stat('directives') == 1
+    set_desired(trigger_burst=4)  # a push is wanted
+    p.trig = 1
+    r = p.send('hb', win=True)
+    assert r['type'] == ACK and s.contact(p.t) and stat('directives') == 1 and stat('closures') == 1
+    r = p.send('hb', win=True)
+    assert not s.contact(p.t) and r['type'] == DIRECTIVE and r['op'] == D_CONFIG and stat('directives') == 2
+    # Not linked by a tail yet, an older probe, another layout, directives off.
+    s, p = fresh_pair()
+    assert p.send('hb', tail=False)['type'] == ACK and stat('directives') == 0
+    s, p = fresh_pair()
+    assert s.feed(hello(PID, 1, ACKWIN | RFLAGS, 0, proto=3), 5000)['type'] == ACK and pi('oldKnown') and stat('directives') == 0
+    s, p = fresh_pair()
+    r = s.feed(frame(HELLO, PID, 0, hello(PID, 0, ACKWIN | RFLAGS, 0, proto=4)[7:-2] + tl(layout=2, pflags=P_BOOT)), 5000)
+    assert r['type'] == ACK and pi('state') == PS['old_layout'] and s.ready(5000)
+    s, p = fresh_pair(); call('directives', 0)
+    r = p.hello()
+    assert r['type'] == ACK and r['rflags'] == 0 and stat('directives') == 0 and pi('state') == PS['disabled'] and s.ready(p.t)
+    # OTA_TRANSFER / OTA_VERIFY: no DIRECTIVE.
+    for st in (OTA_TRANSFER, OTA_VERIFY):
+        s, p = fresh_pair()
+        assert load_bundle(BUNDLE) == 1 and call('command', CMD['update'], 0) == RES_OK
+        p.hello(); s.done(p.t + 2000)  # the OFFER goes first (OFFER > params)
+        assert p.replies[-1]['type'] == OTA_OFFER
+        s.feed(ota_req(PID, 3, OTA | RFLAGS, 1, 0, FW_NEW), p.t + 20000); s.done(p.t + 31000)
+        if st == OTA_VERIFY:
+            for i in range(3): s.feed(ota_result(PID, 4, OTA | RFLAGS, 0, FW_NEW), p.t + 40000 + 3600 * i)
+        assert stat('otaState') == st
+        p.t += 50000
+        # A probe still transferring says OTA (a frame without it ends OTA_TRANSFER); in OTA_VERIFY
+        # the old image's frame before its reset carries no flag that gates.
+        r = p.send('hb', flags=OTA if st == OTA_TRANSFER else 0)
+        assert r['type'] in (ACK,) and stat('directives') == 0 and stat('otaState') == st, (st, r)
+        call('clearBundle')
+    # Priority: one-shot > SLEEP > OFFER > params > ACK. A RESET waits for a frame without BOOT
+    # (see directives()); nothing goes before it meanwhile: not SLEEP, which would swallow it.
+    s, p = fresh_pair()
+    assert call('command', CMD['reset'], 0) == RES_OK and call('command', CMD['sleep'], 0) == RES_OK
+    r = p.hello()
+    assert r['type'] == ACK and slot(D_RESET) == SL['pending'] and stat('sleeps') == 0
+    r = p.window()
+    assert r['type'] == DIRECTIVE and r['op'] == D_RESET and slot(D_RESET) == SL['sent']
+    assert p.send('hb', win=True)['type'] == SLEEP  # the next window: SLEEP before the push (sniff reverts anyway)
+    s, p = fresh_pair()
+    assert load_bundle(BUNDLE) == 1 and call('command', CMD['update'], 0) == RES_OK
+    assert p.hello()['type'] == OTA_OFFER and stat('directives') == 0
+    call('clearBundle')
+    # One per window, RESET > AWAKE > SIM.
+    s, p = fresh_pair(sim=DR_APPLIED)
+    for c, a in (('sim', 3), ('awake', 6), ('reset', 0)): assert call('command', CMD[c], a) == RES_OK
+    r = p.hello(); assert r['type'] == ACK and stat('directives') == 0  # BOOT: neither the RESET nor what it would undo
+    r = p.window(); assert r['op'] == D_RESET
+    win, r = p.tick(); assert win and r['op'] == D_AWAKE
+    win, r = p.tick(); assert win and r['op'] == D_SIM
+    win, r = p.tick(); assert win and r['op'] == D_CONFIG
+    win, r = p.tick(); assert win and r['type'] == ACK
+
+def config_lost_and_budget(base):
+    s = Station(base, PID); set_desired(trigger_burst=3)
+    p = P4(s); p.deaf = True  # the probe never hears our replies
+    r = p.hello(); assert r['op'] == D_CONFIG
+    first = r['dir_id']
+    # CONTACT frames are not judged; the next eligible frame without the result proves the loss.
+    p.send('hb', contact=True); assert pi('inflight') and pi('sends') == 1
+    n = 1
+    while n < 6:
+        r = p.window()
+        assert r['type'] == DIRECTIVE and r['op'] == D_CONFIG, n
+        n += 1
+        assert pi('sends') == n and r['dir_id'] != first or n == 1
+    r = p.window()
+    assert r['type'] == ACK and pi('mark') == PM['no_answer'] and pi('target') == PT_DEFAULTS and s.ready(p.t)
+    assert pi('state') == PS['failed_no_answer'] and stat('configs') == 6 and pi('evState') == PS['failed_no_answer']
+    assert ptext(2) == "Probe parameters FAILED: no answer after 6 tries; trying again at the probe's next wake."
+    d = status_json(s.t(p.t))
+    assert d['params']['reason'] == 'no answer' and d['setup'] is None and d['params']['state'] == 'FAILED: no answer after 6 tries'
+    for _ in range(10): r = p.window(); assert r['type'] == ACK
+    # A new session (a HELLO after the link lapsed) gets one more episode.
+    p.deaf = False
+    p.t += 2 * 1000000; s.poll(p.t)
+    r = p.hello()
+    assert r['op'] == D_CONFIG and pi('mark') == PM['none'] and pi('sends') == 1
+    win, r = p.tick(); assert win and r['type'] == ACK and pi('state') == PS['probation']
+    # BUSY is pushed again (counted), and an operator change or retry resets the budget.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.busy = True
+    p.hello()
+    for _ in range(5): r = p.window(); assert r['op'] == D_CONFIG
+    r = p.window(); assert r['type'] == ACK and pi('mark') == PM['no_answer']
+    assert call('cfgRetry') == RES_OK and pi('mark') == PM['none'] and pi('sends') == 0 and pi('cfgGen') == 1
+    p.busy = False
+    r = p.window(); assert r['op'] == D_CONFIG
+    win, r = p.tick(); assert win and pi('match')
+    # (The resend of a one-shot keeps its id; a CONFIG push takes a new id each time.)
+    # One episode per probe session, not per HELLO: a probe that never hears us repeats its HELLO
+    # with BOOT every slot (same boot, seq counting on); 6 pushes, then NO_ANSWER and only ACKs.
+    # Its next boot (seq back to 0) is a new session with one more episode.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.deaf = True
+    ops = [p.hello()['type'] for _ in range(12)]
+    assert ops == [DIRECTIVE] * 6 + [ACK] * 6 and stat('configs') == 6 and pi('mark') == PM['no_answer'], ops
+    p.restart(1)
+    assert p.hello()['op'] == D_CONFIG and pi('sends') == 1 and pi('strikes') == 0
+
+def config_rejected(base):
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.refuse = True
+    r = p.hello(); assert r['op'] == D_CONFIG
+    win, r = p.tick()
+    assert win and pi('mark') == PM['rejected'] and pi('field') == 2 and pi('state') == PS['rejected']
+    assert r['type'] == ACK and s.ready(p.t)  # the probe is on its defaults: READY high
+    assert ptext(2) == 'Probe parameters REJECTED by the probe: release_debounce out of its range; it runs its defaults.'
+    d = status_json(s.t(p.t))
+    assert d['params']['reason'] == 'rejected: release_debounce' and d['params']['state'] == "REJECTED: release_debounce out of the probe's range"
+    for _ in range(5): assert p.window()['type'] == ACK
+    # A probe still on another set gets DEFAULTS.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.cfg_id, p.src = 0x2222, SRC_CONFIRMED; p.refuse = True
+    r = p.hello(); assert r['op'] == D_CONFIG and not s.ready(p.t)
+    win, r = p.tick(); assert win and pi('mark') == PM['rejected'] and r['op'] == D_DEFAULTS
+    win, r = p.tick(); assert win and r['type'] == ACK and s.ready(p.t) and pi('state') == PS['rejected']
+
+def config_layout(base):
+    """The probe answers CONFIG with UNSUPPORTED/layout (an image with another parameter layout that
+    still reports layout 1, or a bug): mark LAYOUT, target DEFAULTS, never another CONFIG; READY high
+    with the probe on its defaults; a probe still on another set gets DEFAULTS; a change retries."""
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.other_layout = True
+    r = p.hello(); assert r['op'] == D_CONFIG
+    win, r = p.tick()
+    assert win and r['type'] == ACK and pi('mark') == PM['layout'] and pi('field') == 1 and pi('target') == PT_DEFAULTS
+    assert pi('state') == PS['layout'] and pi('evState') == PS['layout'] and s.ready(p.t) and call('setupReason') == SU['none']
+    assert ptext(2) == 'Probe parameters not supported by the probe (another parameter layout); it runs its defaults.'
+    d = status_json(s.t(p.t))
+    assert d['params']['reason'] == 'other layout' and d['params']['state'] == 'not supported (layout)'
+    for _ in range(5): assert p.window()['type'] == ACK
+    p.t += 2 * 1000000; s.poll(p.t)
+    assert p.hello()['type'] == ACK and stat('configs') == 1  # a new session does not retry it either
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.cfg_id, p.src = 0x2222, SRC_CONFIRMED
+    p.other_layout = True
+    r = p.hello(); assert r['op'] == D_CONFIG and not s.ready(p.t)
+    win, r = p.tick(); assert win and pi('mark') == PM['layout'] and r['op'] == D_DEFAULTS and not s.ready(p.t)
+    win, r = p.tick(); assert win and r['type'] == ACK and s.ready(p.t) and pi('state') == PS['layout']
+    set_desired(trigger_burst=4)
+    assert pi('mark') == PM['none'] and p.window()['op'] == D_CONFIG
+
+def config_link_failure(base):
+    def pushed():
+        s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+        p.hello(); p.tick()
+        assert pi('watchId') == pl.cfg_id(pl.cfg_block(trigger_burst=3))
+        return s, p
+    # Watched on probation, then reverted by a link loss: FAILED(LINK), no more pushes.
+    s, p = pushed()
+    p.sniff(); p.t += 61 * 1000000; s.poll(p.t)
+    r = p.hello()
+    assert r['type'] == ACK and pi('mark') == PM['link'] and pi('state') == PS['failed_link'] and s.ready(p.t)
+    assert ptext(2) == ('Probe parameters FAILED: the link was lost within 10 s of applying them; the probe runs its defaults. '
+                        'Change a value or use probe config retry.')
+    assert status_json(s.t(p.t))['params']['revert'] == 'link lost'
+    for _ in range(3):
+        p.t += 61 * 1000000; s.poll(p.t)
+        assert p.hello()['type'] == ACK
+    assert stat('configs') == 1
+    # LINK_LOST that no watch of this station boot covers (a fresh station): ignored, pushed again.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.reason = RV_LINK_LOST
+    assert p.hello()['op'] == D_CONFIG and pi('mark') == PM['none']
+    # LINK_TIMEOUT (after the confirmation) is no failure.
+    s, p = pushed()
+    p.confirm(); p.window(); p.window()
+    assert pi('watchId') == 0
+    p.sniff(); p.t += 61 * 1000000; s.poll(p.t)
+    assert p.hello()['op'] == D_CONFIG and pi('mark') == PM['none']
+    # The desired set changed meanwhile: not this set's failure.
+    s, p = pushed()
+    set_desired(trigger_burst=4)
+    p.sniff(); p.t += 61 * 1000000; s.poll(p.t)
+    r = p.hello()
+    assert r['op'] == D_CONFIG and pi('mark') == PM['none'] and r['args'] == pl.cfg_block(trigger_burst=4)
+
+def config_restart_strikes(base):
+    def taken(reset=1):
+        s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s, reset=reset)
+        p.hello(); p.tick()
+        assert pi('suspect')
+        return s, p
+    # Two resets (not power-on) within 10 minutes of taking the set: FAILED(RESTART).
+    s, p = taken()
+    p.restart(1); r = p.hello(dt=50000)
+    assert pi('strikes') == 1 and r['op'] == D_CONFIG
+    p.tick()
+    p.restart(1); r = p.hello(dt=50000)
+    assert pi('strikes') == 2 and pi('mark') == PM['restart'] and r['type'] == ACK and s.ready(p.t)
+    assert pi('state') == PS['failed_restart']
+    assert ptext(2) == ('Probe parameters FAILED: the probe restarted twice after taking them; it runs its defaults. Change a '
+                        'value or use probe config retry.')
+    # Not counted: a power-on (battery change), after our RESET, during an update's reboot, after 10 minutes.
+    s, p = taken()
+    p.restart(0); p.hello(dt=50000); p.tick(); p.restart(0); p.hello(dt=50000)
+    assert pi('strikes') == 0 and pi('mark') == PM['none']
+    s, p = taken()
+    assert call('command', CMD['reset'], 0) == RES_OK
+    r = p.window(); assert r['op'] == D_RESET
+    p.restart(6); r = p.hello(dt=50000)
+    assert pi('strikes') == 0 and slot(D_RESET) == SL['done']
+    s, p = taken()
+    p.window()
+    p.t += 601 * 1000000
+    for k in range(0, 601 * 1000000, 5000000): s.poll(p.t - 601 * 1000000 + k)
+    s.poll(p.t)
+    assert not pi('suspect')
+    p.restart(1); p.hello(dt=50000)
+    assert pi('strikes') == 0
+    s, p = taken()
+    assert load_bundle(BUNDLE) == 1 and call('command', CMD['update'], 0) == RES_OK
+    r = p.window(); assert r['type'] == OTA_OFFER
+    for i in range(3): s.feed(ota_result(PID, 9, OTA | RFLAGS, 0, FW_NEW), p.t + 20000 + 3600 * i)
+    assert stat('otaState') == OTA_VERIFY
+    p.restart(6); p.t += 100000; s.feed(p.frame('hello', flags=TRIAL | SLOT_B), p.t); s.done(p.t + 2000)
+    assert pi('strikes') == 0
+    call('clearBundle')
+    # A crash while taking it (the HELLO with BOOT and seq 0 while our CONFIG is in flight) counts too.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.deaf = True
+    p.hello()
+    p.restart(1); p.hello(dt=50000)
+    p.restart(1); r = p.hello(dt=50000)
+    assert pi('mark') == PM['restart'] and r['type'] == ACK
+    # ... but a HELLO repeated because our reply to a BOOT HELLO was lost (seq not 0) does not,
+    # whatever the reply was (here an ACK: the HELLOs carry CONTACT, no push).
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.deaf = True
+    p.hello(); p.hello(); p.hello()
+    assert pi('strikes') == 0 and pi('sends') == 3
+    s, p = taken()
+    p.restart(1); p.deaf = True
+    assert p.send('hello', dt=50000, contact=True)['type'] == ACK and pi('strikes') == 1
+    assert p.send('hello', contact=True)['type'] == ACK and p.send('hello', contact=True)['type'] == ACK
+    assert pi('strikes') == 1 and pi('mark') == PM['none']
+
+def config_conflict(base):
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.window()
+    assert pi('matched')
+    other = pl.cfg_id(pl.cfg_block(trigger_burst=2))
+    p.became(other, SRC_PROBATION)  # another station pushed its set (reported by the probe)
+    r = p.window()
+    assert pi('overrides') == 1 and r['op'] == D_CONFIG and pi('mark') == PM['none']
+    p.tick()
+    p.became(other, SRC_PROBATION)
+    r = p.window()
+    assert pi('overrides') == 2 and pi('mark') == PM['conflict'] and r['type'] == ACK
+    assert not s.ready(p.t) and s.state(p.t) == ST['setup'] and call('setupReason') == SU['conflict']
+    assert pi('state') == PS['conflict'] and pi('evState') == PS['conflict']
+    assert ptext(2) == ('Probe parameters CONFLICT: another station is paired to this probe (it answers it or changed its '
+                        'parameters). READY stays low. Pair only one station (probe pair).')
+    d = status_json(s.t(p.t))
+    assert d['setup'] == 'probe parameters conflict' and d['params']['state'] == 'CONFLICT' and d['params']['reason'] == 'conflict'
+    for _ in range(5): assert p.window()['type'] == ACK
+    assert call('cfgRetry') == RES_OK and pi('mark') == PM['none'] and p.window()['op'] == D_CONFIG
+    # Frames of another station for our probe (we never hear our own transmissions): CONFLICT after
+    # two within 10 minutes, also when both stations want the same set, because the other one's
+    # replies can clear the probe's pending report before we hear its tail (our view goes stale).
+    # A WAKE (sent blind), a frame for another probe, or no tail known yet (nothing to protect)
+    # does not count.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.window()
+    assert pi('matched') and s.ready(p.t)
+    assert s.feed(frame(WAKE, PID, 9, bytes([0])), p.t + 5000) is None
+    assert s.feed(frame(ACK, OTHER, 9, bytes([0xC4, 3])), p.t + 6000) is None and pi('overrides') == 0
+    assert s.feed(frame(ACK, PID, 10, bytes([0xC4, 3])), p.t + 7000) is None
+    assert pi('overrides') == 1 and pi('mark') == PM['none'] and s.ready(p.t + 7000)
+    assert s.feed(frame(DIRECTIVE, PID, 11, bytes([5, D_AWAKE, 1])), p.t + 8000) is None
+    assert pi('mark') == PM['conflict'] and not s.ready(p.t + 8000) and pi('evState') == PS['conflict']
+    assert stat('foreign') == 4 and p.window()['type'] == ACK
+    s = Station(base, PID)
+    for k in range(3): s.feed(frame(ACK, PID, k, bytes([0, 0])), 1000 + 100 * k)
+    assert pi('overrides') == 0 and pi('mark') == PM['none']
+    # A DEFAULTS by someone else counts too; reverts by sniff (SLEEP, LINK_*) and reboots never do.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.window()
+    p.became(0, SRC_DEFAULTS, RV_DEFAULTS)
+    p.window()
+    assert pi('overrides') == 1
+    for reason in (RV_SLEEP, RV_LINK_LOST, RV_LINK_TIMEOUT):
+        s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+        p.hello(); p.tick(); p.window()
+        p.became(0, SRC_DEFAULTS, reason)
+        p.window()
+        assert pi('overrides') == 0, reason
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.window()
+    p.restart(1); p.hello(dt=50000)
+    assert pi('overrides') == 0
+    # Two overrides more than 10 minutes apart: no conflict.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.window()
+    p.became(other, SRC_PROBATION); p.window(); p.tick()
+    for _ in range(6050): p.tick()  # 10 min 5 s of heartbeats (the station pushes and the probe takes it)
+    s.poll(p.t)
+    p.became(other, SRC_PROBATION); p.window()
+    assert pi('overrides') == 1 and pi('mark') == PM['none']
+
+def config_ready(base):
+    # Unknown parameters after a station restart (heartbeats with RFLAGS, no tail yet): READY low.
+    s = Station(base, PID); p = P4(s); p.boot = False
+    win, r = p.tick()
+    assert not s.ready(p.t) and s.state(p.t) == ST['setup'] and call('setupReason') == SU['reading']
+    d = status_json(s.t(p.t))
+    assert d['setup'] == 'reading probe parameters' and d['params']['state'] == "unknown (reading the probe's status)"
+    assert d['params']['probe'] is None and d['params']['source'] is None and d['params']['layout'] is None
+    assert all(row[7] is None for row in d['params']['rows'])
+    r = p.window()
+    assert r['rflags'] == R_QUERY
+    r = p.window()
+    assert pi('tailKnown') and s.ready(p.t) and r['rflags'] == 0
+    # Protocol 1-3 (no tail): READY as before.
+    for f in (heartbeat(PID, 1, ACKWIN, 0), hello(PID, 1, ACKWIN | RFLAGS, 0, proto=3), hello(PID, 1, ACKWIN, 0, proto=1)):
+        s = Station(base, PID); set_desired(trigger_burst=3)
+        r = s.feed(f, 1000)
+        assert r['type'] == ACK and s.ready(1000) and pi('oldKnown') and pi('state') == PS['old_proto'] and stat('directives') == 0
+    # On defaults READY stays high with every failure mark; low in DEFAULTS_FAILED and CONFLICT.
+    s = Station(base, PID); p = P4(s); p.cfg_id, p.src = 0x2222, SRC_CONFIRMED; p.busy = True
+    p.hello()
+    for _ in range(5): p.window()
+    r = p.window()
+    assert pi('mark') == PM['defaults_failed'] and not s.ready(p.t) and call('setupReason') == SU['unknown_set']
+    assert pi('state') == PS['unknown_set']
+    assert ptext(2) == ('Probe keeps unknown parameters and does not take its defaults: READY stays low. Use probe reset or '
+                        'remove the battery.')
+    d = status_json(s.t(p.t))
+    assert d['setup'] == 'probe runs unknown parameters' and d['params']['probe'] == '2222' and d['params']['reason'] == 'defaults refused'
+    # The state codes.
+    s = Station(base, PID); p = P4(s)
+    assert call('command', CMD['reset'], 0) == RES_OK
+    p.hello()
+    assert not s.ready(p.t) and call('setupReason') == SU['reset'] and s.state(p.t) == ST['setup']
+    d = status_json(s.t(p.t))
+    assert d['setup'] == 'probe reset pending' and d['directives']['reset'] == dict(state='pending', id=0, tries=0, arg=0, det=0)
+
+def query(base):
+    s = Station(base, PID); call('service', 1)
+    p = P4(s); p.boot = False; p.deaf = True  # QUERY and SERVICE together, until the budget is used up
+    for k in range(6):
+        r = p.window()
+        assert r['rflags'] == R_QUERY | 1 and r['L'] == 11 and not s.ready(p.t), k
+    assert stat('queries') == 6 and p.window()['rflags'] == 1 and s.ready(p.t)
+    # A protocol 4 probe answers the first QUERY with its tail at its next window: READY.
+    s = Station(base, PID); p = P4(s); p.boot = False
+    assert p.window()['rflags'] == R_QUERY and not s.ready(p.t)
+    assert p.window()['rflags'] == 0 and pi('tailKnown') and s.ready(p.t) and stat('queries') == 1
+    s = Station(base, PID); p = P4(s); p.boot = False
+    p.deaf = True  # an older probe ignores the bit: after 6 queries it counts as protocol 3
+    for k in range(6): assert p.window()['rflags'] == R_QUERY
+    r = p.window()
+    assert r['rflags'] == 0 and pi('oldKnown') and s.ready(p.t)
+    # A late tail flips it back; a HELLO resets the count.
+    p.deaf = False; p.report = True
+    p.window()
+    assert pi('tailKnown') and not pi('oldKnown')
+    # A frame without RFLAGS: protocol 1, never a QUERY.
+    s = Station(base, PID)
+    r = s.feed(heartbeat(PID, 1, ACKWIN, 0), 1000)
+    assert r['L'] == 10 and pi('oldKnown') and stat('queries') == 0
+    s = Station(base, PID); p = P4(s); p.boot = False; p.deaf = True
+    for k in range(3): p.window()
+    p.deaf = False
+    p.send('hello', tail=False)  # a protocol 3 HELLO: old
+    assert pi('oldKnown') and pi('queries') == 0
+
+def directives(base):
+    s = Station(base, PID); p = P4(s); p.sim = DR_APPLIED
+    p.hello(); p.tick()
+    # RESET: READY low at the command, sent at the next eligible window, DONE on the HELLO with BOOT.
+    assert call('command', CMD['reset'], 0) == RES_OK and not s.ready(p.t) and slot(D_RESET) == SL['pending']
+    r = p.window()
+    assert r['op'] == D_RESET and r['args'] == b'' and slot(D_RESET) == SL['sent'] and slot(D_RESET, 2) == 1
+    p.restart(6); p.hello(dt=40000)
+    assert slot(D_RESET) == SL['done'] and s.ready(p.t) and pi('evOp') == D_RESET and pi('evState') == SL['done']
+    rid = slot(D_RESET, 1)
+    assert ptext(2) == 'Probe directive %d reset: done (probe restarted).' % rid
+    # AWAKE given under probe sleep: sleep mode stays; the station answers ACK instead of SLEEP
+    # while the AWAKE runs, SLEEP once it is over. RUNNING with its estimated end; ended by the
+    # estimate, a HELLO with BOOT, probe sleep, a tail without the AWAKE flag.
+    assert call('command', CMD['sleep'], 0) == RES_OK
+    assert call('command', CMD['awake'], 60) == RES_OK and stat('sleepMode')
+    r = p.window()
+    assert r['op'] == D_AWAKE and r['args'] == bytes([60])
+    win, r = p.tick()
+    assert win and r['type'] == ACK and slot(D_AWAKE) == SL['running'] and call('awakeLeft', s.t(p.t)) > 590 * 1000000
+    aid = slot(D_AWAKE, 1)
+    assert ptext(2) == 'Probe directive %d awake 600 s: running.' % aid
+    d = status_json(s.t(p.t))
+    assert d['directives']['awake']['state'] == 'running' and d['directives']['awake']['units'] == 60
+    assert 590 <= d['directives']['awake']['left'] <= 600
+    assert p.window()['type'] == ACK and not s.ready(p.t) and stat('sleeps') == 0  # running: no SLEEP; READY low (sleep mode)
+    s.poll(p.t + 600 * 1000000)
+    assert slot(D_AWAKE) == SL['ended']
+    assert p.window()['type'] == SLEEP and stat('sleepMode')  # over: sleep mode applies again
+    call('command', CMD['wake'], 0)
+    call('command', CMD['awake'], 60); p.window(); p.tick()
+    assert slot(D_AWAKE) == SL['running']
+    p.awake = False; p.report = True; p.window()  # a tail without AWAKE: over
+    assert slot(D_AWAKE) == SL['ended']
+    call('command', CMD['awake'], 60); p.window(); p.tick()
+    call('command', CMD['sleep'], 0)
+    assert p.window()['type'] == SLEEP and slot(D_AWAKE) == SL['ended']
+    call('command', CMD['wake'], 0)
+    p.t += 2000000; s.poll(p.t); p.restart(1); p.hello()
+    call('command', CMD['awake'], 60); p.window(); p.tick()
+    p.restart(1); p.hello(dt=40000)
+    assert slot(D_AWAKE) == SL['ended']
+    # probe sleep cancels a pending AWAKE.
+    call('command', CMD['awake'], 3); call('command', CMD['sleep'], 0)
+    assert slot(D_AWAKE) == SL['cancelled']
+    assert ptext(2) == 'Probe directive awake 30 s: cancelled (probe sleep).'  # never sent: no id yet
+    call('command', CMD['wake'], 0)
+    # SIM: unsupported and range answers.
+    p.sim = None
+    call('command', CMD['sim'], 3); p.window(); p.tick()
+    assert slot(D_SIM) == SL['unsupported'] and slot(D_SIM, 4) == 2
+    assert ptext(2) == 'Probe directive %d sim 3: unsupported (no simulator in this probe image).' % slot(D_SIM, 1)
+    p.sim = DR_RANGE
+    call('command', CMD['sim'], 99); p.window(); p.tick()
+    assert slot(D_SIM) == SL['rejected']
+    # Lost: the same id again; at most 6 sends, then FAILED; a replaced command takes a new id.
+    p.deaf = True
+    call('command', CMD['sim'], 4)
+    ids = [p.window()['dir_id'] for _ in range(6)]
+    assert len(set(ids)) == 1 and slot(D_SIM, 2) == 6
+    assert p.window()['type'] == ACK and slot(D_SIM) == SL['failed'] and slot(D_SIM, 3) == DR_NONE
+    assert ptext(2) == 'Probe directive %d sim 4: failed (no answer after 6 tries).' % ids[0]
+    call('command', CMD['sim'], 5)
+    assert p.window()['dir_id'] != ids[0]
+    call('command', CMD['sim'], 6)  # replaced while in flight
+    assert not pi('inflight') and p.window()['args'] == bytes([6])
+    p.deaf = False
+    # Expiry: not delivered within 120 s; that releases the READY hold of a RESET.
+    call('command', CMD['reset'], 0)
+    p.t += 1000; s.poll(p.t)
+    assert slot(D_RESET) == SL['pending'] and slot(D_RESET, 8) == 1 and not s.ready(p.t)
+    p.t += 120 * 1000000; s.poll(p.t)
+    assert slot(D_RESET) == SL['expired'] and pi('evState') == SL['expired']
+    assert not pi('setupHold') and call('setupReason') == SU['none']
+    # (The SIM sent to the deaf probe above expired in the same poll: the last event.)
+    assert slot(D_SIM) == SL['expired'] and ptext(2) == 'Probe directive %d sim 6: expired (not delivered within 120 s).' % slot(D_SIM, 1)
+    # An AWAKE in flight across a HELLO with BOOT is sent again.
+    call('command', CMD['awake'], 2)
+    r = p.window(); assert r['op'] == D_AWAKE
+    p.deaf = True; p.restart(1); p.deaf = False
+    r = p.hello(dt=40000)
+    assert r['op'] == D_AWAKE and slot(D_AWAKE, 2) == 2
+    # Unpair clears the slots; an older probe refuses commands.
+    call('command', CMD['sim'], 3)
+    assert call('command', CMD['pair'], 0) == RES_OK and slot(D_SIM) == SL['none'] and not pi('tailKnown')
+    s = Station(base, PID); s.feed(hello(PID, 1, ACKWIN, 0, proto=3), 1000)
+    assert call('command', CMD['reset'], 0) == RES_INVALID and call('command', CMD['awake'], 3) == RES_INVALID
+    # ... and one that turns out to be protocol 1-3 only after the command: unsupported at once
+    # (READY is not held until the expiry while nothing will happen).
+    s = Station(base, PID)
+    assert call('command', CMD['reset'], 0) == RES_OK and call('command', CMD['awake'], 6) == RES_OK and not s.ready(0)
+    r = s.feed(hello(PID, 1, ACKWIN | RFLAGS, 0, proto=3), 1000)
+    assert r['type'] == ACK and pi('oldKnown') and slot(D_RESET) == SL['unsupported'] and slot(D_AWAKE) == SL['unsupported']
+    assert slot(D_RESET, 3) == DR_UNSUPPORTED and slot(D_RESET, 4) == 0 and not pi('setupHold') and s.ready(1000)
+    assert ptext(2) == 'Probe directive awake 60 s: unsupported by the probe.'
+
+def reset_rules(base):
+    """RESET corner cases. (a) It answers no HELLO with BOOT: the probe has not heard us since its
+    reset, and a reboot answered there could not be told from a repeat of the same boot if the next
+    HELLO were lost. That window gets an ACK (ending BOOT), the RESET follows in the next one, and
+    its reboot is recognized even with the first HELLO of the new boot lost: never a second RESET.
+    (b) A one-way run of BOOT HELLOs longer than 255 frames: the wrapped seq is the same boot (no
+    restart strike, no new push episode). (c) A RESET that may be armed on the probe never expires:
+    sent to a heartbeat, then a closure that outlasts the 120 s (CONTACT frames are not judged):
+    still SENT and READY low; the first eligible frame without its result shows it lost: EXPIRED
+    then (too late to send again), READY back. Accepted: still held after 120 s, done at the
+    reboot."""
+    # (a)
+    s = Station(base, PID); p = P4(s)
+    assert call('command', CMD['reset'], 0) == RES_OK
+    r = p.hello()
+    assert r['type'] == ACK and slot(D_RESET) == SL['pending'] and slot(D_RESET, 2) == 0 and not s.ready(p.t)
+    r = p.window()
+    assert r['op'] == D_RESET and slot(D_RESET, 2) == 1
+    p.restart(6)
+    p.send('hello', dt=40000, lost=True)  # seq 0 of the new boot: lost at the station
+    r = p.hello()                          # seq 1
+    assert slot(D_RESET) == SL['done'] and r['type'] == ACK and stat('directives') == 1 and s.ready(p.t)
+    # The same after a send judged lost and not sent again yet (PENDING, here because the window
+    # frame showed a closure missed in full): the probe restarted after the command.
+    s = Station(base, PID); p = P4(s); p.hello(); p.tick()
+    call('command', CMD['reset'], 0)
+    p.deaf = True
+    assert p.window()['op'] == D_RESET
+    p.trig = 1
+    r = p.send('hb', win=True)
+    assert r['type'] == ACK and slot(D_RESET) == SL['pending'] and slot(D_RESET, 2) == 1
+    p.deaf = False
+    p.restart(0); r = p.hello(dt=40000)
+    assert slot(D_RESET) == SL['done'] and r['type'] == ACK and stat('directives') == 1
+    # A HELLO with BOOT of a boot older than the command (BOOT lasts until a station reply) does not
+    # complete a RESET never sent.
+    s = Station(base, PID); p = P4(s)
+    call('command', CMD['reset'], 0)
+    p.seq = 77; p.hello()
+    assert slot(D_RESET) == SL['pending']
+    # (b)
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.deaf = True
+    p.seq = 250
+    ops = [p.hello()['type'] for _ in range(12)]  # seq 250..255, 0..5
+    assert ops == [DIRECTIVE] * 6 + [ACK] * 6 and pi('strikes') == 0 and pi('mark') == PM['no_answer'], (ops, pi('strikes'))
+    # (c)
+    s = Station(base, PID); p = P4(s); p.hello(); p.tick()
+    call('command', CMD['reset'], 0)
+    p.deaf = True
+    r = p.window(); assert r['op'] == D_RESET and slot(D_RESET) == SL['sent']
+    p.send('hb', win=True, contact=True)
+    p.t += 125 * 1000000 - 100000
+    p.send('hb', win=True, contact=True); s.poll(p.t + 1000)
+    assert slot(D_RESET) == SL['sent'] and pi('setupHold') and call('setupReason') == SU['reset']
+    p.deaf = False
+    r = p.send('hb', win=True)
+    assert r['type'] == ACK and slot(D_RESET) == SL['expired'] and not pi('setupHold') and s.ready(p.t)
+    assert stat('directives') == 1
+    s = Station(base, PID); p = P4(s); p.hello(); p.tick()
+    call('command', CMD['reset'], 0)
+    r = p.window(); assert r['op'] == D_RESET
+    win, r = p.tick()
+    assert win and slot(D_RESET) == SL['accepted']
+    assert ptext(2) == 'Probe directive %d reset: accepted, the probe restarts once its contact is open.' % slot(D_RESET, 1)
+    p.t += 125 * 1000000; s.poll(p.t)
+    assert slot(D_RESET) == SL['accepted'] and pi('setupHold')
+    p.restart(6); p.hello(dt=40000)
+    assert slot(D_RESET) == SL['done'] and s.ready(p.t)
+
+def hello_count(base):
+    """A protocol 4 HELLO without BOOT from a probe the station hears all along (a stay-awake whose
+    downlink died: unlinked, it sends a HELLO in every slot) is no restart: a changed trig_count is
+    a closure missed in full, so it trips with the late-trip error, as a HEARTBEAT would. A HELLO
+    with BOOT, without a tail (protocol 1-3) or after a lapse resyncs the count. In OTA_VERIFY only a
+    restarted probe gives the verdict."""
+    s = Station(base, PID, late=True); p = P4(s)
+    p.hello(); p.tick()
+    p.awake = True; p.deaf = True
+    assert p.send('hello')['type'] == ACK and not s.contact(p.t) and stat('closures') == 0
+    p.trig = 1
+    p.send('hello')
+    assert s.contact(p.t) and stat('closures') == 1 and stat('lateErrors') == 1 and not s.ready(p.t)
+    p.send('hello')
+    assert not s.contact(p.t) and stat('closures') == 1
+    # Resynced: BOOT, a lapse, no tail.
+    for how in ('boot', 'lapse', 'old'):
+        s = Station(base, PID, late=True); p = P4(s)
+        p.hello(); p.tick()
+        p.trig = 7
+        if how == 'boot':
+            p.restart(1); p.hello()
+        elif how == 'lapse':
+            p.t += 2 * 1000000; s.poll(p.t); p.hello()
+        else:
+            p.send('hello', tail=False)
+        assert not s.contact(p.t) and stat('closures') == 0 and stat('lateErrors') == 0, how
+    s = Station(base, PID); p = P4(s)
+    assert load_bundle(BUNDLE) == 1 and call('command', CMD['update'], 0) == RES_OK
+    p.hello(); s.done(p.t + 2000)
+    assert p.replies[-1]['type'] == OTA_OFFER
+    s.feed(ota_req(PID, 3, OTA | RFLAGS, 1, 0, FW_NEW), p.t + 20000); s.done(p.t + 31000)
+    for i in range(3): s.feed(ota_result(PID, 4, OTA | RFLAGS, 0, FW_NEW), p.t + 40000 + 3600 * i)
+    assert stat('otaState') == OTA_VERIFY
+    p.t += 50000
+    p.send('hello')  # the old image (slot A), BOOT clear: its reset still waits
+    assert stat('otaState') == OTA_VERIFY
+    p.restart(1); p.send('hello')  # back after a reset, still the old image: failed
+    assert stat('otaState') == OTA_FAILED and stat('otaStatus') == ST_OLD_VERSION
+    call('clearBundle')
+
+def awake_sleep(base):
+    """probe awake under probe sleep: the station wakes the sleeping probe (WAKE cycle) for the AWAKE
+    and lets it sleep again afterwards; probe awake off never wakes it; probe sleep ends a running
+    AWAKE (SLEEP in the next window); an AWAKE never delivered ends the waking at its expiry."""
+    s = Station(base, PID); p = P4(s); p.hello(); p.tick()
+    call('command', CMD['sleep'], 0)
+    assert p.window()['type'] == SLEEP
+    p.t += 2000000
+    assert s.poll(p.t) is None and not stat('waking')                 # sleep mode: no WAKE
+    assert call('command', CMD['awake'], 0) == RES_OK and s.poll(p.t + 1000) is None and stat('sleepMode')
+    assert call('command', CMD['awake'], 3) == RES_OK
+    w = s.poll(p.t + 2000)
+    assert w and w['type'] == WAKE and w['id'] == PID and stat('sleepMode')
+    s.done(p.t + 5000)
+    r = p.hello()
+    assert r['op'] == D_AWAKE and r['args'] == bytes([3])
+    win, r = p.tick()
+    assert win and r['type'] == ACK and slot(D_AWAKE) == SL['running']
+    call('command', CMD['sleep'], 0)
+    assert slot(D_AWAKE) == SL['ended'] and p.window()['type'] == SLEEP
+    call('command', CMD['awake'], 3)
+    p.t += 2000000
+    assert s.poll(p.t)['type'] == WAKE
+    s.done(p.t + 3000)
+    p.t += 121 * 1000000
+    s.poll(p.t)
+    assert slot(D_AWAKE) == SL['expired'] and s.poll(p.t + 10000) is None and not stat('waking')
+
+def param_text(base):
+    """The operator text of ProbeParamText.h as the sketch prints it (docs/probe-link.md and the
+    spec's exact messages), and the /status fragment at its largest within the sketch's buffer."""
+    assert ptext(7, 0, 42, 0xBEEF) == '[   42|ab  |BEEF|xy|-7|q%]'  # the host formatter itself
+    assert call('paramText', 7, 0, 42, 0xBEEF, 8) == 26  # C99: the full length, the output cut and terminated
+    assert bytes(mem.read(store, call('text'), call('text') + 8)) == b'[   42|\0'
+    SAVED = (' Saved (READY is held low for the write); the probe takes it in its next reply window and READY returns '
+             'when it reports it. Change parameters while the machine is not probing.')
+    LATER = ' Saved; sent when the station next hears the probe (it wakes a sleeping probe within a minute).'
+    s = Station(base, PID); p = P4(s); p.hello(); p.tick()
+    now = s.t(p.t)
+    assert run_cmd('probe config set trigger_burst 3', now) == 'trigger_burst = 3 frames (default 5, range 2-5).' + SAVED
+    assert run_cmd('probe config set trigger_burst 3', now) == 'trigger_burst is already 3 frames. Nothing changed.'
+    assert run_cmd('probe config set trigger_burst 9', now) == 'trigger_burst: 9 frames is outside 2-5 frames. Nothing changed.'
+    assert run_cmd('probe config set service_blink_time 5', now) == \
+        'service_blink_time: 5 s is outside 0 (while the service flag is set) or 10-1800 s. Nothing changed.'
+    assert run_cmd('probe config set trigger_burst 6x', now) == "trigger_burst: '6x' is not a whole number of frames."
+    assert run_cmd('probe config set burst 3', now) == (
+        "Unknown parameter 'burst'. Parameters: link_timeout trigger_burst release_debounce release_repeats led_period "
+        "led_closed_period battery_period service_blink_period service_blink_time.")
+    assert run_cmd('probe config set trigger_burst 4', now, saved=0) == (
+        'trigger_burst = 4 frames (default 5, range 2-5). Could not save the probe parameters; the new value applies '
+        'until the station restarts.')
+    assert run_cmd('probe config set service_blink_period 0', now).startswith('service_blink_period = 0 (no service blink) ')
+    assert run_cmd('probe config default trigger_burst', now) == 'trigger_burst = probe default (5 frames).' + SAVED
+    assert run_cmd('probe config default trigger_burst', now) == 'trigger_burst is already the probe default (5 frames). Nothing changed.'
+    assert run_cmd('probe config default', now) == \
+        'All probe parameters = probe defaults. Saved; the probe returns to its built-in values in its next reply window.'
+    assert run_cmd('probe config default', now) == 'All probe parameters are already the probe defaults. Nothing changed.'
+    assert run_cmd('probe config retry', now) == 'Nothing to retry (state: defaults (nothing set, probe on its defaults)).'
+    assert run_cmd('probe reset', now) == ('Probe reset: READY drops now; the probe restarts in its next reply window with '
+                                           'the contact open and comes back with its defaults.')
+    assert run_cmd('probe awake 600', now) == (
+        'Probe awake 600 s: sent in the next reply window. The probe stays out of sniff and standby (a debugger can connect '
+        'without RST) until then, probe awake off or probe sleep.')
+    assert run_cmd('probe awake off', now) == 'Probe awake off: sent in the next reply window; the probe may sleep again.'
+    assert run_cmd('probe sim 3', now) == 'Probe sim 3: sent in the next reply window (rig images only; others answer unsupported).'
+    assert run_cmd('probe sim off', now).startswith('Probe sim off: ') and run_cmd('probe sim on', now).startswith('Probe sim on: ')
+    call('command', CMD['sleep'], 0)
+    assert run_cmd('probe awake 45', now).endswith(
+        'probe sleep. probe sleep stays on: the station wakes the probe for this and lets it sleep again afterwards.')
+    # In sync and with a failure mark: retry.
+    s = Station(base, PID); set_desired(link_timeout=60, trigger_burst=3); p = P4(s)
+    p.hello(); p.tick(); p.confirm(); p.window(); p.window()
+    assert run_cmd('probe config retry', s.t(p.t)) == 'Nothing to retry (state: in sync).'
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.refuse = True
+    p.hello(); p.tick()
+    assert run_cmd('probe config retry', s.t(p.t)) == 'Probe parameters: failure mark cleared, sending again in the next reply window.'
+    # Not linked; a protocol 3 probe.
+    s = Station(base, PID)
+    assert run_cmd('probe config set trigger_burst 3', s.t(0)) == 'trigger_burst = 3 frames (default 5, range 2-5).' + LATER
+    assert run_cmd('probe config default trigger_burst', s.t(0)) == 'trigger_burst = probe default (5 frames).' + LATER
+    s.feed(hello(PID, 1, ACKWIN | RFLAGS, 0, proto=3), 1000)
+    assert run_cmd('probe config set trigger_burst 3', s.t(1000)) == (
+        'trigger_burst = 3 frames (default 5, range 2-5). Saved, but the paired probe (protocol 3) has no remote parameters: '
+        'it runs its built-in values.')
+    assert run_cmd('probe reset', s.t(1000)) == 'The paired probe (protocol 3) does not support this; remove its battery to restart it.'
+    assert run_cmd('probe awake 60', s.t(1000)) == 'The paired probe (protocol 3) does not support this.'
+    d = status_json(s.t(1000))
+    assert d['params']['state'] == 'not supported (probe protocol 3)' and d['setup'] is None
+    s = Station(base, PID); call('directives', 0)
+    assert run_cmd('probe sim 1', s.t(0)) == 'Directives are off on this station.'
+    assert status_json(s.t(0))['params']['state'] == 'disabled'
+    # The largest /status fragment: every field at its widest (maximum) value, the probe's values
+    # known, all three slots busy: it fits statusJson()'s 2048-byte buffer with room to spare.
+    s = Station(base, PID); p = P4(s); p.sim = DR_APPLIED
+    p.hello(); p.tick()
+    for i, (name, unit, dflt, lo, hi, zok, scale, word) in enumerate(pl.CFG):
+        assert call('cfgSet', i, hi) == RES_OK, name
+    p.deaf = True
+    call('command', CMD['awake'], 180); p.window()
+    call('command', CMD['sim'], 253); call('command', CMD['reset'], 0)
+    d = status_json(s.t(p.t))
+    big = len(ptext(0, s.t(p.t)))
+    assert d['directives']['awake']['state'] == 'sent' and d['directives']['reset']['state'] == 'pending', d['directives']
+    assert all(r[2] == r[5] for r in d['params']['rows']) and big < 2047 - 200, big  # keep a margin for longer texts
+    return big
+
+def result_repeat(base):
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s)
+    r = p.hello(); assert r['op'] == D_CONFIG
+    # The frame with the result is lost at the station: nothing judged, the next one carries it.
+    p.tick(lost=True)
+    assert pi('inflight') and pi('sends') == 1
+    r = p.window()
+    assert r['type'] == ACK and not pi('inflight') and pi('match') and pi('sends') == 0 and stat('configs') == 1
+
+def id_seeding(base):
+    s = Station(base, PID); p = P4(s); p.dir = (200, D_SIM, DR_APPLIED, 0)
+    call('command', CMD['sim'], 1)
+    assert p.hello()['dir_id'] == 201 and pi('idSeeded')
+    s = Station(base, PID); p = P4(s); p.dir = (255, D_SIM, DR_APPLIED, 0)
+    call('command', CMD['sim'], 1)
+    assert p.hello()['dir_id'] == 1  # 0 skipped at the wrap
+    # The probe's last reported id is skipped: seeded to 6, then the probe reports 6 (another
+    # station's directive, say): the next command takes 7.
+    s = Station(base, PID); p = P4(s); p.dir = (5, D_SIM, DR_APPLIED, 0)
+    p.hello()
+    assert pi('nextId') == 6
+    p.dir = (6, D_SIM, DR_APPLIED, 0); p.report = True
+    p.window()
+    call('command', CMD['sim'], 1)
+    assert p.window()['dir_id'] == 7
+    # Stale results are not ours: wrong op nibble, wrong cfg_id.
+    s = Station(base, PID); set_desired(trigger_burst=3); p = P4(s); p.deaf = True
+    r = p.hello(); i = r['dir_id']
+    p.dir = (i, D_DEFAULTS, DR_APPLIED, 0); p.report = True
+    p.window()  # the op does not match: lost, pushed again
+    assert pi('sends') == 2
+    p.dir = (pi('inflightId'), D_CONFIG, DR_APPLIED, 0); p.cfg_id, p.src = 0x1111, SRC_PROBATION; p.report = True
+    r = p.window()
+    assert pi('sends') == 3 and r['op'] == D_CONFIG
+
+def checkins(base):
+    s = Station(base, PID); p = P4(s)
+    p.hello(); p.tick()
+    p.window(checkin=True)
+    assert stat('checkins') == 1 and stat('oneWay') == 1  # we heard it all along: our replies did not reach it
+    p.t += 2000000; s.poll(p.t)
+    p.send('hello', checkin=True)
+    assert stat('checkins') == 2 and stat('oneWay') == 1
+    # The answer follows the normal priority: a pending one-shot, SLEEP, the push, ACK.
+    call('command', CMD['awake'], 30)
+    assert p.window(checkin=True)['op'] == D_AWAKE
+
 for base in BASES:
     pairing_and_wake(base)
 print('PASS: broadcast WAKE cycle, sync hold, pairing by HELLO (never id 0), replies and their deadline, READY 350 ms '
@@ -1063,6 +2186,50 @@ print('PASS: late-trip error: trips up to 20 ms after the contact edge are fine,
       'fixed-latency budget, a trip still shown, unpairing, hold/sleep states, off with lateUs = 0, cleared by a restart.')
 bundle_store()
 print('PASS: bundle storage: streamed erase/write, validation, invalidation, truncation, oversize.')
+decode_tail()
+parse_commands()
+desired_blob()
+gen_clash()
+print('PASS: protocol 4 frames (status tail on HELLO 19 / HEARTBEAT 13 bytes, none on shorter bodies, DIRECTIVE '
+      'bodies 2..52, link_append_tail), probe config/reset/awake/sim parser (boundaries, errors with field and value, '
+      'rounding), desired-set NVS blob (28 bytes, validity, generation counting), gen against CRC clashes.')
+for base in BASES:
+    config_push(base)
+    config_gating(base)
+    config_lost_and_budget(base)
+    config_rejected(base)
+    config_layout(base)
+    config_link_failure(base)
+    config_restart_strikes(base)
+    config_conflict(base)
+    config_ready(base)
+print('PASS: remote parameters: one CONFIG at the HELLO, READY low until the probe reports the target; gating (CONTACT, '
+      'OTA, TRIAL, a closure seen by trig_count only, OTA_TRANSFER/VERIFY, no tail, older probe, other layout, directives '
+      'off) and priority (one-shot > SLEEP > OFFER > push > ACK); 6 sends per episode (also over repeated HELLOs of one '
+      'boot) then NO_ANSWER (READY high on defaults), a new session retries; REJECTED; LAYOUT; FAILED(LINK) only for a '
+      'set watched on probation; restart strikes (not power-on, our RESET, an update, after 10 min); CONFLICT after two '
+      'overrides or frames of another station in 10 min; READY rules and state PROBE_SETUP.')
+for base in BASES:
+    query(base)
+    directives(base)
+    reset_rules(base)
+    hello_count(base)
+    awake_sleep(base)
+    result_repeat(base)
+    id_seeding(base)
+    checkins(base)
+print('PASS: LINK_R_QUERY after a station restart (at most 6, then protocol 3), one-shot directives (RESET holds READY '
+      'until the HELLO with BOOT, never answers a HELLO with BOOT, never a second reboot with the first new HELLO lost, '
+      'never expires while it may be armed; AWAKE running/ended and under probe sleep; SIM unsupported/rejected; same id '
+      'resent at most 6 times; expiry after 120 s releases READY; replace; unpair; an older probe found later), the 8-bit '
+      'seq wrap in a BOOT run, a HELLO without BOOT compares trig_count (late trip), a lost result is not resent, ids '
+      'seeded from the probe, check-in counting.')
+big = 0
+for base in BASES:
+    big = param_text(base)
+print('PASS: operator text (ProbeParamText.h): the probe config table as documented, command replies and event lines '
+      'word for word, the /status fragment valid JSON in every state with the rows the page reads by index (largest '
+      '%d bytes of the 2048-byte buffer).' % big)
 result = {'passed': True, 'timer_bases': list(BASES),
           'scope': 'StationLink and ProbeBundleStore logic with simulated radio timing and NOR flash; CC1101, ESP32 tasks and real probe untested.'}
 (ROOT / 'station-link-validation.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
