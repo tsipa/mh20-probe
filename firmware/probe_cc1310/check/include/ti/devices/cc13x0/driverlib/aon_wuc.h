@@ -10,8 +10,10 @@
 #define AONWUC_AUX_WAKEUP       0x00000001
 #define AONWUC_AUX_ALLOW_SLEEP  0x00000000
 #define AONWUC_AUX_POWER_ON     0x00000020
+#define AONWUC_JTAG_POWER_ON    0x00000040
 
 static inline void AONWUCAuxWakeupEvent(uint32_t ui32Mode) { (void)ui32Mode; }
 static inline uint32_t AONWUCPowerStatusGet(void) { return 0; }
 static inline void AONWUCShutDownEnable(void) {}
+static inline void AONWUCJtagPowerOff(void) {}
 #endif

@@ -149,6 +149,13 @@
 #error "BOARD_BOOT_AWAKE_MS: at most 2147483 ms"
 #endif
 #define BOARD_BOOT_AWAKE_CHUNK_US 1000000u  /* well below the 4 s watchdog reset */
+/* At the end of the debug window, request the JTAG power domain off (AONWUCJtagPowerOff):
+   a debugger session leaves it on until a power-on reset, a pin reset does not clear it, and
+   with it on standby is not the real one. It takes effect only with no debugger attached; a
+   debugger that connects later powers it up again. 0 = leave it as it is (bench A/B tests). */
+#ifndef BOARD_JTAG_PD_OFF
+#define BOARD_JTAG_PD_OFF      1
+#endif
 
 /* ---- Timing constants ------------------------------------------------------------------ */
 #define BOARD_CPU_HZ           48000000u /* RCOSC_HF, trimmed by SetupTrimDevice() */

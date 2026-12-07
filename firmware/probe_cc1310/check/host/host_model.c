@@ -363,7 +363,11 @@ void PRCMDeepSleep(void) { op(OP_DEEP_SLEEP); host_halt(HOST_HALT_DEEP_SLEEP); }
 void AONWUCAuxWakeupEvent(uint32_t mode) {
   if (mode == AONWUC_AUX_WAKEUP) { aux_on = true; op(OP_AUX_WAKE); } else op(OP_AUX_ALLOW_SLEEP);
 }
-uint32_t AONWUCPowerStatusGet(void) { return aux_on ? AONWUC_AUX_POWER_ON : 0u; }
+/* JTAG power domain: on after a debugger session (the model starts with it on, as after
+   flashing); AONWUCJtagPowerOff() switches it off (no debugger attached in the model). */
+static bool jtag_pd = true;
+uint32_t AONWUCPowerStatusGet(void) { return (aux_on ? AONWUC_AUX_POWER_ON : 0u) | (jtag_pd ? AONWUC_JTAG_POWER_ON : 0u); }
+void AONWUCJtagPowerOff(void) { jtag_pd = false; }
 void AONWUCShutDownEnable(void) { shutdown_latched = true; pad_sleep = io_frozen = true; op(OP_SHUTDOWN_EN); }
 void AONIOCFreezeDisable(void) { io_frozen = false; op(OP_IOC_UNLATCH); }  /* IOCLATCH only */
 void PowerCtrlPadSleepDisable(void) { pad_sleep = false; op(OP_IO_UNFREEZE); }  /* SLEEPCTL only */

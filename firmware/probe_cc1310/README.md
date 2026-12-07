@@ -623,13 +623,17 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   3.3 V UART; with the LaunchPad wiring above it is the XDS110's backchannel UART (the
   "Application/User UART" serial port). One timestamped line per event, like `dmesg`:
   ```
-  [0.000] mh20 probe boot: fw 00000006, slot A, reset: pin or watchdog, id 12345678
-  [0.006] vdds 3320 mV, chip id 2b9be02f, radio open, contact NC
+  [0.000] mh20 probe boot: fw 00000008, slot A, reset: pin or watchdog, id 12345678
+  [0.006] vdds 3320 mV, chip id 2b9be02f, radio open, contact NC, JTAG power domain off
   [0.011] debug window: no standby for 120 s, a debugger can connect without RST
   [0.012] mode ACTIVE, not linked
   [0.410] mode ACTIVE, linked
-  [120.000] debug window closed: standby allowed
+  [120.000] debug window closed: standby allowed, JTAG power domain off
   ```
+  The JTAG power domain: a debugger session leaves it on, and standby is not the real one
+  while it is; the end of the debug window requests it off (`BOARD_JTAG_PD_OFF`, default 1;
+  a debugger that connects later powers it up again). On the bench it was already off
+  after an app-only flash followed by a pin reset.
   Each line carries the time of its event. Mode and link changes (noted after every core
   step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
   their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf fs`,

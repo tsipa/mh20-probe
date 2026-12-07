@@ -191,6 +191,7 @@ check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 app/main.c board/board.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 -DBOARD_BOOT_AWAKE_MS=0 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_JTAG_PD_OFF=0 app/main.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 -DBOARD_CONTACT_NC=0 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=2147484u app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DSTARTUP_BOOTLOADER -DBOARD_FAULT_HALT=1 linker/startup_gcc.c

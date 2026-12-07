@@ -127,6 +127,7 @@ void VIMSLineBufEnable(uint32_t base);
 #define AONWUC_AUX_WAKEUP      0x00000001u
 #define AONWUC_AUX_ALLOW_SLEEP 0x00000000u
 #define AONWUC_AUX_POWER_ON    0x00000020u
+#define AONWUC_JTAG_POWER_ON   0x00000040u
 #define AUX_WUC_POWER_OFF      0x00000001u
 void GPIO_writeDio(uint32_t dio, uint32_t value);
 void IOCPortConfigureSet(uint32_t dio, uint32_t port, uint32_t config);
@@ -145,6 +146,7 @@ void PRCMDeepSleep(void);
 void AONWUCAuxWakeupEvent(uint32_t mode);
 uint32_t AONWUCPowerStatusGet(void);
 void AONWUCShutDownEnable(void);
+void AONWUCJtagPowerOff(void);
 void AUXWUCPowerCtrl(uint32_t mode);
 
 /* ---- UART (debug log) ----------------------------------------------------------------------- */

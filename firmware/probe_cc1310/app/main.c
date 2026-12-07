@@ -33,6 +33,7 @@
 #include DeviceFamily_constructPath(driverlib/aon_batmon.h)
 #include DeviceFamily_constructPath(driverlib/aon_event.h)
 #include DeviceFamily_constructPath(driverlib/aon_rtc.h)
+#include DeviceFamily_constructPath(driverlib/aon_wuc.h)
 #include DeviceFamily_constructPath(driverlib/cpu.h)
 #include DeviceFamily_constructPath(driverlib/rf_data_entry.h)
 #include DeviceFamily_constructPath(driverlib/rf_mailbox.h)
@@ -72,16 +73,17 @@ extern const uint8_t __slot_base[];
 /* RAT ticks per microsecond (radio timer runs at 4 MHz). */
 #define RAT_PER_US         4u
 /* Scheduled TX start (probe_platform_t.tx_sched_us): the first TRIGGERED of a closure starts
-   exactly this long after the core step, so its age_us is exact. Measured on the bench (rig,
-   616 touches): step -> TX start from sleep (radio power-up, setup, CMD_FS) at most 1.95 ms;
-   with the radio on, after aborting a reply window, at most 0.44 ms. The leads cover that
-   with margin; a start that is late anyway goes out at once and is logged ("tx late"). The
-   cost is a constant delay: about 0.65 ms more than the average radio start. */
+   exactly this long after the core step, so its age_us is exact. Measured on the bench:
+   step -> TX start with the radio off (power-up, setup, CMD_FS) at most 1.95 ms after WFI and
+   about 2.37 ms after standby (XOSC_HF starts from cold); with the radio on, after aborting a
+   heartbeat or reply window, up to 0.65 ms. The leads cover that with margin; a start that is
+   late anyway goes out at once and is logged ("tx late"). The cost is a constant delay of
+   about 1 ms over the average radio start (irrelevant behind a fixed-latency budget). */
 #ifndef TX_SCHED_HOT_US
-#define TX_SCHED_HOT_US    600u
+#define TX_SCHED_HOT_US    800u
 #endif
 #ifndef TX_SCHED_COLD_US
-#define TX_SCHED_COLD_US   2300u
+#define TX_SCHED_COLD_US   2600u
 #endif
 /* Start trigger -> TX start as this platform measures it (TX end in the radio callback minus
    the air time): 0.318 ms on the bench, the same from sleep and with the radio on, within one
@@ -92,8 +94,9 @@ extern const uint8_t __slot_base[];
 #ifndef TX_START_LAG_US
 #define TX_START_LAG_US    320u
 #endif
-/* A scheduled TX that started this much after its time is logged. */
-#define TX_LATE_LOG_US     100u
+/* A scheduled TX that started this much after its time is logged (one RTC tick of jitter
+   in the measurement is normal). */
+#define TX_LATE_LOG_US     40u
 
 /* Command status codes (rf_mailbox.h / rf_prop_mailbox.h): 0x08xx and 0x38xx are errors. */
 static inline bool rf_status_error(uint16_t st) {
@@ -346,7 +349,12 @@ static void log_rec(const log_rec_t *r) {
       break;
     case LOG_K_WAKE: log_str("wake: "); log_str(r->text); break;
     case LOG_K_SLEEP: log_str("sleep "); log_dec(r->value); log_str(" ms"); break;
-    case LOG_K_WINDOW: log_str("debug window closed: standby allowed"); break;
+    case LOG_K_WINDOW:
+      log_str("debug window closed: standby allowed");
+      log_str(!r->value ? ", JTAG power domain off"
+              : BOARD_JTAG_PD_OFF ? ", JTAG power domain was on (debugger session since power-on): off"
+                                  : ", JTAG power domain on (left on: BOARD_JTAG_PD_OFF=0)");
+      break;
     case LOG_K_SIM: log_str("sim touch #"); log_dec(r->value); log_str(" "); log_str(r->text); break;
     case LOG_K_SIM_DONE: log_str("sim "); log_str(r->text); log_str(" done: "); log_dec(r->value); log_str(" touches"); break;
     case LOG_K_TRIG:  /* see log_trig() */
@@ -485,16 +493,22 @@ static bool rx_entry_take(void) {
 
 /* Posts op and waits for its end, a contact edge (if abortable) or the guard time. On the
    edge or the guard everything queued is aborted hard (the callback reports it). Returns 0
-   when the command ended, 1 on a contact edge, 2 on the guard time or a post error. */
+   when the command ended, 1 on a contact edge, 2 on the guard time or a post error.
+   The wait holds DISALLOW_IDLE: TI's idle mode powers the CPU domain down, and waking it
+   for the radio interrupt took about 60 us on the bench. That delayed the TX-end timestamp
+   (which times the TX start for age_us and the learned lead) and the next frame of a
+   TRIGGERED burst. WFI costs nothing next to the radio's own current. */
 static int rf_exec(RF_Op *op, uint32_t guard_us, bool abortable) {
   rf_done = false;
   const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
                                      RF_EventLastCmdDone | RF_EventCmdDone | RF_EventRxEntryDone |
                                      RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
   if (ch < 0) { LOG_RF("rf post", (uint32_t)ch); return 2; }
+  Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
   timer_start(guard_us);
   IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
   ClockP_stop(clk);
+  Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
   if (rf_done) return 0;
   const int why = contact_abort_pending(abortable) ? 1 : 2;
   RF_flushCmd(rf, RF_CMDHANDLE_FLUSH_ALL, 0);
@@ -647,7 +661,13 @@ static void rf_sleep(void) {
    port, so a cJTAG connect fails (board.h). With DISALLOW_STANDBY and DISALLOW_IDLE held the
    policy only executes WFI (PRCMSleep()) with the CPU domain on, and a debugger can always
    connect without the RST line. The first loop step or sleep chunk after the window releases
-   both constraints. */
+   both constraints.
+   At the end of the window the JTAG power domain is also switched off: a debugger session
+   (flashing, a memory read) leaves it on, a pin reset does not clear it (only a power-on
+   reset does), and while it is on standby is not the real one. AONWUCJtagPowerOff() only
+   takes effect with no debugger attached; one that connects later powers the domain up
+   again by itself, so debug access is not affected. The log line says whether it was on. */
+static bool jtag_pd_on(void) { return (AONWUCPowerStatusGet() & AONWUC_JTAG_POWER_ON) != 0; }
 static bool boot_awake;            /* the two constraints are held */
 static uint32_t boot_awake_end_us;
 
@@ -664,10 +684,15 @@ static void boot_awake_start(void) {
 
 static void boot_awake_poll(void) {
   if (boot_awake && (int32_t)(now_us() - boot_awake_end_us) >= 0) {
+    const bool jtag_was_on = jtag_pd_on();
+#if BOARD_JTAG_PD_OFF
+    AONWUCJtagPowerOff();
+#endif
     Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
     Power_releaseConstraint(PowerCC26XX_DISALLOW_STANDBY);
     boot_awake = false;
-    LOG_EVENT(LOG_K_WINDOW, NULL, 0, 0);
+    LOG_EVENT(LOG_K_WINDOW, NULL, jtag_was_on ? 1u : 0u, 0);
+    (void)jtag_was_on;  /* builds without the log */
   }
 }
 
@@ -1066,7 +1091,8 @@ static void log_boot(uint32_t reset_reason) {
         log_str(", id "); log_hex(probe_id, 8));
   EVLOG(log_str("vdds "); log_dec(plat_battery_mv(NULL)); log_str(" mV, chip id ");
         log_hex(HWREG(FCFG1_BASE + FCFG1_O_ICEPICK_DEVICE_ID), 8);
-        log_str(", radio open, contact "); log_str(BOARD_CONTACT_NC ? "NC" : "NO"));
+        log_str(", radio open, contact "); log_str(BOARD_CONTACT_NC ? "NC" : "NO");
+        log_str(jtag_pd_on() ? ", JTAG power domain on" : ", JTAG power domain off"));
 }
 /* Records a change of the core's mode or link state; called after every core step, so a
    mode that lasts only a few steps (RELEASING, OTA, a short touch) is still logged. */

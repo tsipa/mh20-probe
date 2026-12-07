@@ -552,7 +552,7 @@ def test_glitch_and_aborts():
         assert all(a.m['age'] == a.ts - k for a in s.tx(pl.TRIGGERED)[1:5])  # learned after one frame
 
 
-SCHED_HOT, SCHED_COLD = 600, 2300  # the CC1310 platform's TX_SCHED_HOT_US / TX_SCHED_COLD_US
+SCHED_HOT, SCHED_COLD = 800, 2600  # the CC1310 platform's TX_SCHED_HOT_US / TX_SCHED_COLD_US
 
 
 def sched_sim(base=0, hot=SCHED_HOT, cold=SCHED_COLD, link=True, **kw):

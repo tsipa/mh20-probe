@@ -358,15 +358,20 @@ its flashes in service mode.
 - **Latency from contact closure to the end of TRIGGERED at the station:**
   - interrupt and radio start-up: measured on the CC1310 bench (contact simulator, 616
     touches) 1.67 ms typical and at most 2.07 ms from the edge to the first preamble bit
-    from sleep, about 0.56 ms with the radio on;
+    with the radio off and the CPU in WFI, about 2.37 ms after standby (the 24 MHz crystal
+    starts from cold; waking from standby itself takes about 0.3 ms, the edge time is
+    captured by the RTC in hardware), about 0.56 ms with the radio on;
   - the first TRIGGERED of a closure is therefore scheduled (`probe_platform_t.tx_sched_us`):
-    it starts exactly 2.3 ms (radio on: 0.6 ms) after the core step that saw the edge, and
+    it starts exactly 2.6 ms (radio on: 0.8 ms) after the core step that saw the edge, and
     its `age_us` is the exact edge -> TX start time. Without scheduling `age_us` came from
     the learned start-up delay and missed by 60 µs typical, up to 0.46 ms (the station's
-    fixed-latency trip jittered by that much). Measured with scheduling: `age_us` within
-    -24 to +20 µs of the TX start (one RTC tick), and in fixed-latency mode (9 ms) all 550
-    trips of a bench run, the four with a first TRIGGERED lost to the station's ACK included,
-    at exactly 9000 µs. The cost is a constant 0.6 ms (edge to station about 5.8 ms);
+    fixed-latency trip jittered by that much). The probe waits for radio commands in WFI,
+    not in TI's idle mode: waking the CPU power domain for the radio interrupt took about
+    60 µs and skewed the TX timing. Measured with scheduling, before and after the debug
+    window (with standby): `age_us` within -18 to +14 µs of the TX start (p1-p99, one RTC
+    tick), and in fixed-latency mode (9 ms) every trip of a bench run, those with a first
+    TRIGGERED lost to the station's ACK included, at exactly 9000 µs. The cost is a
+    constant 1 ms (edge to station 6.1 ms; 6.16 ms at p99);
   - frame air time: 3.52 ms.
   - Worst case without loss, about 7.7 ms: a station receiver that is busy when the first
     TRIGGERED starts misses it, and the back-to-back second one trips. The receiver is busy

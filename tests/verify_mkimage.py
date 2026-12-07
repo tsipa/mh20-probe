@@ -820,7 +820,8 @@ log = bytes(h.uart_byte(i) for i in range(h.stat(14)))
 lines = [l for l in log.split(b'\r\n') if l]
 for want in (b'mode ACTIVE, not linked', b'mode TRIGGERED, not linked', b'mode RELEASING, not linked',
              b'mode SNIFF, not linked', b'] sleep ', b' ms\r\n', b'wake: timer',
-             b'debug window closed: standby allowed'):
+             b', JTAG power domain on\r\n',  # banner: the model starts as after flashing
+             b'debug window closed: standby allowed, JTAG power domain was on (debugger session since power-on): off'):
     assert want in log, (want, log)
 assert all(l.startswith(b'[') for l in lines) and len(lines) < 30, lines  # events only: no line per step
 stamps = [float(l[1:l.index(b']')]) for l in lines]
