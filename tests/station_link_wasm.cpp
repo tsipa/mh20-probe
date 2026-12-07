@@ -188,6 +188,23 @@ EXPORT(upl) unsigned upl(unsigned op, unsigned arg) {
   }
 }
 
+// Touch statistics (StationLink::TouchStats): 0-4 bins, 5 shortest, 6 total, 7 generation.
+EXPORT(touch) unsigned touch(unsigned k) {
+  const auto &t = link.touches;
+  if (k < StationLink::TouchStats::BINS) return t.bins[k];
+  switch (k) {
+    case 5: return t.shortestMs; case 6: return t.total(); case 7: return link.touchGeneration;
+    default: return 0xDEAD;
+  }
+}
+// As loaded from NVS at boot (Link::setTouchStats): bins[0] = n, the other bins 1 each.
+EXPORT(touchRestore) void touchRestore(unsigned n, unsigned shortest, unsigned magic) {
+  StationLink::TouchStats t;
+  t.magic = magic; t.bins[0] = n; t.shortestMs = uint16_t(shortest);
+  for (unsigned i = 1; i < StationLink::TouchStats::BINS; ++i) t.bins[i] = 1;
+  link.setTouchStats(t);
+}
+
 // Indices mirrored in verify_station_link.py (STAT).
 unsigned stat(unsigned k) {
   const auto &s = link.stats;
@@ -197,7 +214,8 @@ unsigned stat(unsigned k) {
     case 4: return s.acks; case 5: return s.sleeps; case 6: return s.offers; case 7: return s.otaData;
     case 8: return s.aborts; case 9: return s.closures; case 10: return s.losses; case 11: return s.txTimeouts;
     case 12: return s.lateTrips; case 13: return s.updatesOk; case 14: return s.updatesFailed;
-    case 15: return s.serviceHolds; case 16: return s.lateErrors;
+    case 15: return s.serviceHolds; case 16: return s.lateErrors; case 17: return s.firstLost;
+    case 53: return link.lastTripBurst;
     case 20: return link.paired; case 21: return link.pairedId; case 22: return link.pairGeneration;
     case 23: return link.waking(); case 24: return link.sleepMode; case 25: return link.hold;
     case 26: return link.suspended; case 27: return link.armed; case 28: return link.otaState;

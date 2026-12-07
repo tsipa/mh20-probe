@@ -549,7 +549,7 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | Command | Effect |
   |---|---|
   | `probe help` | Lists the probe commands. |
-  | `probe status` | Link, probe, frame and radio counters, update and fixed-latency state, the late-trip error (limit in force, hold, seconds left, count, last latency), `service_flag` and `service_holds`. |
+  | `probe status` | Link, probe, frame and radio counters (`first_lost`: closures tripped by a later frame of the TRIGGERED burst because the first one was lost), update and fixed-latency state (`burst`: burst index of the TRIGGERED that tripped the last closure), the late-trip error (limit in force, hold, seconds left, count, last latency), `service_flag` and `service_holds`, the touch lengths (see below). |
   | `probe sleep` | READY drops at once; SLEEP is sent in the next reply window; no WAKE until `probe wake` or `probe hold`. |
   | `probe wake` | Normal operation: wake the probe, outputs follow it. Also ends `probe hold`. |
   | `probe hold` | Keep the probe awake but leave READY low and the loop open. Also ends `probe sleep` (the station wakes the probe again). |
@@ -558,8 +558,22 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | `probe update off` | Cancel the update; also stops waiting for the verdict of a finished transfer. |
   | `probe latency <1000-60000>` | Fixed-latency trip with this budget in µs (saved in NVS). |
   | `probe latency off` | Trip as soon as a frame arrives (default). |
+  | `probe stats save` | Write the touch lengths to NVS now (READY is held low during the write). |
+  | `probe stats reset` | Clear the touch lengths and write them to NVS. |
 
   The service page shows the same status and accepts probe update bundles.
+- **Touch lengths** (`StationLink::TouchStats`, for spotting electrical noise on the machine:
+  noise shows up as many closures under a few milliseconds). Every closure is counted once by
+  the `closed_ms` of the first RELEASED heard (closing edge to the release that stayed open) in
+  one of five bins, under 1 ms, 1-4 ms, 5-19 ms, 20-99 ms and 100 ms or more, plus the shortest
+  closure seen. A closure whose three RELEASED frames were all lost has no length (the
+  `closures` counter has it). The counters survive restarts: one fixed 28-byte NVS blob
+  (namespace `probe-stats`, key `touch`), rewritten in place, so it never grows. An NVS write
+  holds READY low and stalls the radio task, so the station writes the blob on its own only
+  while READY is low anyway (no link, `probe sleep` or `probe hold`, an update, a late trip),
+  only when the counters changed and at most every 10 minutes; `nvs=pending` in `probe status`
+  marks counts not written yet. Counts of a session with READY high all the time are lost at
+  power-off unless `probe stats save` is given first.
 
 ### Service mode (Wi-Fi)
 

@@ -2,7 +2,8 @@
 update), contact rules, replies and their deadlines, the service flag in the ACK (2- and 3-byte
 bodies, only to frames with RFLAGS: never to protocol 1 probes), tolerant decoding of longer bodies, the service gesture (contact held
 60 s), commands, OTA server (also started from service mode), fixed-latency trips (also with
-contact bounce), the late-trip error (READY low until 2 minutes after the release), timer wrap, the
+contact bounce), the late-trip error (READY low until 2 minutes after the release), touch-length
+statistics, timer wrap, the
 pairing save order (StationLink.h), probe bundle storage and the web upload's request state
 (ProbeBundleStore.h).
 Frames and bundles are built here independently from the C headers."""
@@ -29,7 +30,8 @@ BROADCAST = 0xFFFFFFFF
 US_PER_BYTE = 160
 def airtime(L): return (4 + 4 + 1 + L) * US_PER_BYTE
 WAKE_GAP, READY_TIMEOUT, REWAKE, TX_TIMEOUT = 3500, 350000, 1000000, 15000
-CMD = dict(none=0, help=1, status=2, sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, invalid=11)
+CMD = dict(none=0, help=1, status=2, sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, invalid=11,
+           stats_save=12, stats_reset=13)
 RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID = 0, 1, 2, 3
 OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED = range(6)
 ST_RESTARTED, ST_OLD_VERSION = 0xFE, 0xFD
@@ -37,12 +39,12 @@ ST = dict(no_link=0, ready=1, touch=2, hold=3, sleep=4, paused=5, update=6, late
 LATE, LATE_HOLD = 20000, 120_000_000  # LINK_STATION_LATE_US, LINK_STATION_LATE_HOLD_US
 STAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offers=6, otaData=7, aborts=8,
             closures=9, losses=10, txTimeouts=11, lateTrips=12, updatesOk=13, updatesFailed=14, serviceHolds=15,
-            lateErrors=16,
+            lateErrors=16, firstLost=17,
             paired=20, pairedId=21, pairGeneration=22, waking=23, sleepMode=24, hold=25, suspended=26,
             armed=27, otaState=28, otaStatus=29, otaOffset=30, otaSize=31, otaSlot=32, lastLatency=33,
             quiet=34, txBusy=35, hasBundle=36, bundleVersion=37, fixedLatency=38, budget=39,
             versionKnown=40, fw=41, flags=42, trig=43, battery=44, rssi=45, probeRssi=46, proto=47, reset=48,
-            service=49, serviceHeld=50, lateError=51, lateTrip=52)
+            service=49, serviceHeld=50, lateError=51, lateTrip=52, tripBurst=53)
 def stat(name):
     v = call('stat', STAT[name])
     return v - 2**32 if name in ('rssi', 'probeRssi') and v >= 2**31 else v
@@ -313,6 +315,65 @@ def commands(base):
     for pid in (0, BROADCAST):
         call('init'); call('pair', 1, pid); assert not stat('paired') and stat('pairedId') == 0
     call('init'); call('pair', 1, PID); assert stat('paired') and stat('pairedId') == PID
+
+TOUCH_MAGIC = 0x31484354  # TouchStats::MAGIC
+def touches(): return [call('touch', i) & 0xFFFFFFFF for i in range(5)]  # < 1, 1-4, 5-19, 20-99, >= 100 ms
+
+def touch_stats(base):
+    s = Station(base, PID)
+    s.feed(hello(PID, 1, ACKWIN, 0), 1000); s.done(3000)
+    assert touches() == [0] * 5 and call('touch', 6) == 0 and call('touch', 7) == 0
+    t = 100000
+    def closure(trig, ms, reps=(0, 1, 2), trig_frame=True):
+        nonlocal t
+        if trig_frame: s.feed(triggered(PID, 0, CONTACT, trig, age=900), t)
+        for rep in reps: s.feed(released(PID, 0, 0, trig, closed_ms=ms, repeat=rep, age=1000 + 3600 * rep), t + 5000 + 3600 * rep)
+        s.feed(heartbeat(PID, 0, 0, trig), t + 100000)
+        assert s.out(t + 100000) == 3
+        t += 200000
+    # Each closure counts once, by its first RELEASED heard; bin edges 1, 5, 20 and 100 ms.
+    for trig, ms in ((1, 0), (2, 1), (3, 4), (4, 5), (5, 19), (6, 20), (7, 99), (8, 100), (9, 65535)):
+        closure(trig, ms)
+    assert touches() == [1, 2, 2, 2, 2] and call('touch', 5) == 0 and call('touch', 6) == 9 and call('touch', 7) == 9
+    closure(10, 3, reps=(1, 2))                       # the first RELEASED lost
+    closure(11, 2, reps=(2,), trig_frame=False)        # the whole closure missed but its last RELEASED
+    closure(12, 30, reps=())                           # every RELEASED lost: a closure, but no length
+    assert touches() == [1, 4, 2, 2, 2] and stat('closures') == 12 and call('touch', 7) == 11
+    # A restarted probe (HELLO) counts from 0 again: its closure 11 is new.
+    s.feed(hello(PID, 2, ACKWIN, 0), t); s.done(t + 2000); t += 100000
+    closure(11, 7)
+    assert touches() == [1, 4, 3, 2, 2] and call('touch', 7) == 12
+    # So does a newly paired probe.
+    assert call('command', CMD['pair'], 0) == RES_OK
+    s.feed(hello(PID, 3, ACKWIN, 10), t); s.done(t + 2000); t += 100000
+    closure(11, 60)
+    assert touches() == [1, 4, 3, 3, 2] and call('touch', 7) == 13
+    # Reset clears it (the sketch then writes NVS); save changes nothing here.
+    assert call('command', CMD['stats_save'], 0) == RES_OK and call('touch', 7) == 13
+    assert call('command', CMD['stats_reset'], 0) == RES_OK and touches() == [0] * 5 and call('touch', 7) == 14
+    closure(12, 1)
+    assert touches() == [0, 1, 0, 0, 0] and call('touch', 5) == 1
+    # Restored at boot from NVS: kept with the right layout, dropped otherwise; counts saturate.
+    call('init'); assert touches() == [0] * 5 and call('touch', 7) == 0
+    call('touchRestore', 5, 3, TOUCH_MAGIC)
+    assert touches() == [5, 1, 1, 1, 1] and call('touch', 5) == 3 and call('touch', 7) == 0
+    call('touchRestore', 5, 3, TOUCH_MAGIC + 1); assert touches() == [0] * 5 and call('touch', 5) == 0xFFFF
+    call('touchRestore', 2**32 - 1, 3, TOUCH_MAGIC); call('pair', 1, PID)
+    s.feed(hello(PID, 4, ACKWIN, 0), t); s.done(t + 2000); t += 100000
+    closure(1, 0)
+    assert touches() == [2**32 - 1, 1, 1, 1, 1] and call('touch', 5) == 0 and call('touch', 7) == 1
+    assert stat('firstLost') == 0 and stat('tripBurst') == 0
+    # A closure first heard in a later frame of the TRIGGERED burst: its first frame was lost.
+    s.feed(triggered(PID, 0, CONTACT, 2, age=4500, burst=1), t)
+    assert stat('firstLost') == 1 and stat('tripBurst') == 1 and stat('closures') == 2
+    s.feed(triggered(PID, 0, CONTACT, 2, age=8100, burst=2), t + 3600)   # same closure
+    assert stat('firstLost') == 1 and stat('tripBurst') == 1
+    # UART parser.
+    def parsed(text):
+        mem.write(store, text.encode() + b'\0', call('line'))
+        return call('parse')
+    assert parsed('probe stats save') == CMD['stats_save'] and parsed('probe stats reset') == CMD['stats_reset']
+    for text in ('probe stats', 'probe stats  reset', 'probe stats resets'): assert parsed(text) == CMD['invalid'], text
 
 def ota_server(base):
     s = Station(base, PID)
@@ -965,6 +1026,11 @@ print('PASS: contact rules (TRIGGERED, RELEASED, CONTACT flag, trig_count change
 for base in BASES:
     commands(base)
 print('PASS: sleep (READY low at once)/wake/hold, waking suspended (maintenance), pair, UART command parser, NVS pairing guard.')
+for base in BASES:
+    touch_stats(base)
+print('PASS: touch-length statistics: each closure once by its first RELEASED heard (repeats, lost first RELEASED, '
+      'missed closure; none without a RELEASED), bin edges, probe restart and new pairing, reset, NVS restore '
+      '(layout check), saturation, parser; closures tripped by a later burst frame (first TRIGGERED lost).')
 for base in BASES:
     service_flag(base)
     service_gesture(base)

@@ -142,6 +142,9 @@ bool watchdogWanted = false, watchdogArmed = false;
 bool radioOk = false;
 // Loop only.
 uint32_t savedPairGeneration = 0, seenFrames = 0, rateAt = 0, rateFrames = 0, lastTouchMs = 0, seenClosures = 0;
+// Touch statistics in NVS (Link::touches): generation last written, millis() of the last try.
+uint32_t savedTouchGeneration = 0, touchSavedAtMs = 0;
+constexpr uint32_t TOUCH_SAVE_MS = 600000;  // automatic writes at most every 10 minutes
 bool serviceShown = false;  // service mode reported to the probe (LINK_R_SERVICE)
 uint16_t framesPerSecond = 0;
 
@@ -295,6 +298,35 @@ void loadLinkSettings() {
   probeLink.setPairing(paired, id);
   if (latency) probeLink.setLatency(true, latency);
   savedPairGeneration = probeLink.pairGeneration;
+  StationLink::TouchStats touches;
+  if (prefs.begin("probe-stats", true)) {
+    if (prefs.getBytesLength("touch") == sizeof(touches)) prefs.getBytes("touch", &touches, sizeof(touches));
+    prefs.end();
+  }
+  probeLink.setTouchStats(touches);  // a blob of another layout: counting starts from zero
+  savedTouchGeneration = probeLink.touchGeneration;
+}
+
+// Writes the touch statistics (one fixed-size blob, rewritten in place) with the outputs held
+// LOW (beginFlashWrite). Callers: `probe stats save|reset`, and loop() only while READY is low
+// anyway, at most every TOUCH_SAVE_MS.
+bool storeTouchStats() {
+  StationLink::TouchStats t;
+  uint32_t generation;
+  portENTER_CRITICAL(&linkLock);
+  t = probeLink.touches; generation = probeLink.touchGeneration;
+  portEXIT_CRITICAL(&linkLock);
+  touchSavedAtMs = millis();
+  beginFlashWrite();
+  Preferences prefs;
+  bool ok = prefs.begin("probe-stats", false);
+  if (ok) {
+    ok = prefs.putBytes("touch", &t, sizeof(t)) == sizeof(t);
+    prefs.end();
+  }
+  endFlashWrite();
+  if (ok) savedTouchGeneration = generation;
+  return ok;
 }
 
 // ---- Radio task --------------------------------------------------------------------------
@@ -456,7 +488,10 @@ String statusJson() {
     ",\"bundle\":" + jsonHex(st.bundleVersion(), st.hasBundle()) + ",\"armed\":" + (st.armed ? "true" : "false") +
     ",\"ota\":\"" + otaStateName(st.otaState) + "\",\"otaOffset\":" + String(st.otaOffset) + ",\"otaSize\":" + String(st.otaSize) +
     ",\"otaResult\":" + (result ? String("\"") + otaStatusName(st.otaStatus) + "\"" : String("null")) +
-    ",\"lateError\":" + (st.lateError ? "true" : "false") + ",\"lateLeft\":" + String((st.lateLeftUs(now) + 999999u) / 1000000u) + "}";
+    ",\"lateError\":" + (st.lateError ? "true" : "false") + ",\"lateLeft\":" + String((st.lateLeftUs(now) + 999999u) / 1000000u) +
+    ",\"touches\":[" + String(st.touches.bins[0]) + "," + String(st.touches.bins[1]) + "," + String(st.touches.bins[2]) + "," +
+    String(st.touches.bins[3]) + "," + String(st.touches.bins[4]) + "],\"shortest\":" +
+    jsonNumber(st.touches.shortestMs, st.touches.total() != 0) + "}";
 }
 
 void printProbeStatus() {
@@ -476,10 +511,10 @@ void printProbeStatus() {
                 int(st.probe.rssi), int(st.probe.probeRssi), unsigned(st.probe.resetReason));
   const StationLink::Stats &c = st.stats;
   Serial.printf("Frames ok=%lu bad=%lu foreign=%lu lost=%lu closures=%lu wakes=%lu acks=%lu sleeps=%lu "
-                "tx_timeouts=%lu\n",
+                "tx_timeouts=%lu first_lost=%lu\n",
                 (unsigned long)c.framesOk, (unsigned long)c.framesBad, (unsigned long)c.foreign, (unsigned long)c.losses,
                 (unsigned long)c.closures, (unsigned long)c.wakes, (unsigned long)c.acks, (unsigned long)c.sleeps,
-                (unsigned long)c.txTimeouts);
+                (unsigned long)c.txTimeouts, (unsigned long)c.firstLost);
   Serial.printf("Radio task=%s errors=%lu rx_errors=%lu overruns=%lu reconfigs=%lu late_replies=%lu calibrations=%lu\n",
                 radioOk && radioAlive ? "running" : "stopped", (unsigned long)radio.radioErrors, (unsigned long)radio.rxErrors, (unsigned long)radio.overruns,
                 (unsigned long)radio.reconfigs, (unsigned long)radio.lateReplies, (unsigned long)radio.calibrations);
@@ -489,8 +524,9 @@ void printProbeStatus() {
                 st.armed, otaStateName(st.otaState), (unsigned long)st.otaOffset, (unsigned long)st.otaSize,
                 otaStatusName(st.otaStatus), (unsigned long)c.offers, (unsigned long)c.otaData, (unsigned long)c.aborts,
                 (unsigned long)c.updatesOk, (unsigned long)c.updatesFailed);
-  Serial.printf("Fixed latency %s budget=%lu us last=%lu us late=%lu\n", st.cfg.fixedLatency ? "on" : "off",
-                (unsigned long)st.cfg.latencyBudgetUs, (unsigned long)st.lastLatencyUs, (unsigned long)c.lateTrips);
+  Serial.printf("Fixed latency %s budget=%lu us last=%lu us late=%lu burst=%u\n", st.cfg.fixedLatency ? "on" : "off",
+                (unsigned long)st.cfg.latencyBudgetUs, (unsigned long)st.lastLatencyUs, (unsigned long)c.lateTrips,
+                unsigned(st.lastTripBurst));
   // Late-trip error (StationLink::Link::lateError): READY low until the probe has been released for the hold time.
   Serial.printf("Late trip error=%d limit=%lu us hold=%lu s left=%lu s errors=%lu", st.lateError, (unsigned long)st.lateLimitUs(),
                 (unsigned long)(st.cfg.lateHoldUs / 1000000u), (unsigned long)((st.lateLeftUs(now) + 999999u) / 1000000u),
@@ -498,6 +534,14 @@ void printProbeStatus() {
   if (!c.lateErrors) Serial.println();
   else if (st.lateTripUs) Serial.printf(" last=%lu us\n", (unsigned long)st.lateTripUs);
   else Serial.println(" last=edge unknown");
+  // Contact closure lengths from the RELEASED frames (StationLink::TouchStats), kept in NVS.
+  const StationLink::TouchStats &t = st.touches;
+  Serial.printf("Touch lengths <1ms=%lu 1-4ms=%lu 5-19ms=%lu 20-99ms=%lu >=100ms=%lu", (unsigned long)t.bins[0],
+                (unsigned long)t.bins[1], (unsigned long)t.bins[2], (unsigned long)t.bins[3], (unsigned long)t.bins[4]);
+  if (!t.total()) Serial.print(" shortest=none");
+  else if (!t.shortestMs) Serial.print(" shortest=<1ms");
+  else Serial.printf(" shortest=%ums", unsigned(t.shortestMs));
+  Serial.printf(" nvs=%s\n", st.touchGeneration == savedTouchGeneration ? "saved" : "pending");
 }
 
 // UART "probe ..." lines (ServiceWeb hook). Returns false for other lines.
@@ -508,6 +552,7 @@ bool probeCommand(const char *line) {
   if (c == StationLink::CMD_HELP) {
     Serial.println("probe status | probe sleep | probe wake | probe hold | probe pair");
     Serial.println("probe update | probe update off | probe latency <1000-60000 us> | probe latency off");
+    Serial.println("probe stats save | probe stats reset");
     return true;
   }
   if (c == StationLink::CMD_STATUS) { printProbeStatus(); return true; }
@@ -537,6 +582,11 @@ bool probeCommand(const char *line) {
       if (budget) Serial.printf("Fixed-latency trip on: %lu us from contact edge to output.\n", static_cast<unsigned long>(budget));
       else Serial.println("Fixed-latency trip off: the output trips as soon as a frame arrives.");
       if (!saveLinkSetting("latency", budget, false)) Serial.println("Could not save the latency setting.");
+      break;
+    case StationLink::CMD_STATS_SAVE: case StationLink::CMD_STATS_RESET:
+      if (c == StationLink::CMD_STATS_RESET) Serial.println("Touch statistics cleared.");
+      Serial.println(storeTouchStats() ? "Touch statistics saved (READY is held low during the write)."
+                                       : "Could not save the touch statistics.");
       break;
     default: break;
   }
@@ -628,6 +678,12 @@ void loop() {
     // Two NVS writes in an order that survives an interruption (StationLink::savePairing).
     if (!StationLink::savePairing(saveLinkSetting, st.paired, st.pairedId)) Serial.println("Could not save the pairing.");
   }
+  // Touch statistics: an NVS write holds READY low and stalls the radio task, so on its own the
+  // station writes them only while READY is low anyway (no link, probe sleep or hold, update, late
+  // trip), only when changed and at most every TOUCH_SAVE_MS; `probe stats save` writes at once.
+  if (st.touchGeneration != savedTouchGeneration && !st.ready(now) && millis() - touchSavedAtMs >= TOUCH_SAVE_MS &&
+      !storeTouchStats())
+    Serial.println("Could not save the touch statistics.");
   if (st.stats.framesOk != seenFrames) {
     rateFrames += st.stats.framesOk - seenFrames;
     seenFrames = st.stats.framesOk;

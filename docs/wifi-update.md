@@ -102,8 +102,8 @@ UART commands `probe hold` and `probe sleep` (until `probe wake`; `probe hold` a
 `probe sleep`), during a station firmware update or after a restart is requested (page
 Restart button or UART `wifi reboot`, until the restart), after Wi-Fi or web settings are
 saved (until the restart), while the station writes flash (briefly for the NVS write of a
-pairing change or of `probe latency` / `probe latency off`, and while a probe bundle is
-written), during a probe update, after a late trip (until the probe has been released for
+pairing change, of `probe latency` / `probe latency off` and of `probe stats save` /
+`probe stats reset`, and while a probe bundle is written), during a probe update, after a late trip (until the probe has been released for
 2 minutes), when the probe link is lost, when the station's radio task has not run for 100 ms,
 or when the output guard timer is not running (see
 [Link and outputs](probe-link.md#link-and-outputs)).

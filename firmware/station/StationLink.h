@@ -113,7 +113,39 @@ struct Stats {
   uint32_t txTimeouts = 0, lateTrips = 0, updatesOk = 0, updatesFailed = 0;
   uint32_t serviceHolds = 0; // completed service gestures (one per hold)
   uint32_t lateErrors = 0;   // late-trip errors latched (Link::lateError)
+  // Closures tripped by a later frame of the TRIGGERED burst (burst index > 0): the first one
+  // was lost (e.g. sent while the station transmitted), which adds at least one frame time.
+  uint32_t firstLost = 0;
 };
+
+// How long the contact stayed closed (closed_ms of the RELEASED frames: from the closing
+// edge to the release that stayed open), to spot electrical noise on the machine: noise shows
+// up as many closures under a few milliseconds. Fixed size, no log or history; the sketch
+// keeps one copy in NVS (one blob, rewritten in place). Each closure counts once, by its first
+// RELEASED heard (the repeats carry the same trig_count); a closure whose RELEASED frames
+// were all lost is not in it (Stats::closures counts every closure).
+struct TouchStats {
+  static constexpr uint32_t MAGIC = 0x31484354u;  // "TCH1": layout version of the NVS blob
+  static constexpr unsigned BINS = 5;
+  uint32_t magic = MAGIC;
+  uint32_t bins[BINS] = {};      // < 1 ms, 1-4 ms, 5-19 ms, 20-99 ms, 100 ms and more
+  uint16_t shortestMs = 0xFFFF;  // shortest closure seen (meaningless while total() is 0)
+  uint16_t reserved = 0;
+
+  static unsigned bin(uint16_t ms) { return ms < 1 ? 0 : ms < 5 ? 1 : ms < 20 ? 2 : ms < 100 ? 3 : 4; }
+  void add(uint16_t ms) {
+    uint32_t &b = bins[bin(ms)];
+    if (b != 0xFFFFFFFFu) ++b;
+    if (ms < shortestMs) shortestMs = ms;
+  }
+  uint32_t total() const {  // saturating, like the bins
+    uint32_t n = 0;
+    for (unsigned i = 0; i < BINS; ++i) n = bins[i] > 0xFFFFFFFFu - n ? 0xFFFFFFFFu : n + bins[i];
+    return n;
+  }
+  bool valid() const { return magic == MAGIC && reserved == 0; }
+};
+static_assert(sizeof(TouchStats) == 28, "TouchStats is stored as an NVS blob: change MAGIC with the layout");
 
 // What the station knows about the paired probe.
 struct ProbeInfo {
@@ -130,7 +162,9 @@ struct ProbeInfo {
 enum Command : uint8_t {
   CMD_NONE,  // not a probe command
   CMD_HELP, CMD_STATUS, CMD_SLEEP, CMD_WAKE, CMD_HOLD, CMD_PAIR, CMD_UPDATE, CMD_UPDATE_OFF,
-  CMD_LATENCY, CMD_LATENCY_OFF, CMD_INVALID
+  CMD_LATENCY, CMD_LATENCY_OFF, CMD_INVALID,
+  CMD_STATS_SAVE,   // the sketch writes the touch statistics to NVS now
+  CMD_STATS_RESET   // clears the touch statistics (the sketch writes them at once)
 };
 enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID };
 
@@ -153,6 +187,8 @@ inline Command parseCommand(const char *line, uint32_t &arg) {
   if (sameText(line, "update")) return CMD_UPDATE;
   if (sameText(line, "update off")) return CMD_UPDATE_OFF;
   if (sameText(line, "latency off")) return CMD_LATENCY_OFF;
+  if (sameText(line, "stats save")) return CMD_STATS_SAVE;
+  if (sameText(line, "stats reset")) return CMD_STATS_RESET;
   const char *p = "latency ";
   while (*p && *line == *p) { ++p; ++line; }
   if (*p || !*line) return CMD_INVALID;
@@ -188,6 +224,8 @@ class Link {
   // Read-only outside the class (the sketch copies the whole object for its status).
   Config cfg;
   Stats stats;
+  TouchStats touches;
+  uint32_t touchGeneration = 0;  // increments on every change of touches (sketch saves to NVS)
   ProbeInfo probe;
   bool paired = false;
   uint32_t pairedId = 0;
@@ -200,6 +238,7 @@ class Link {
   uint8_t otaState = OTA_IDLE, otaSlot = 0, otaStatus = OTA_ST_NONE;
   uint32_t otaOffset = 0, otaSize = 0;  // progress: end of the last chunk sent, image size
   uint32_t lastLatencyUs = 0;   // last timed closure: estimated contact edge -> output
+  uint8_t lastTripBurst = 0;    // burst index of the TRIGGERED that tripped the last closure seen in one
   // Late-trip error, latched by closeContact(): READY stays low until the contact has been seen
   // open for cfg.lateHoldUs (each new closure restarts that wait from its release). Only begin()
   // (a station restart) clears it otherwise; unpairing or commands do not.
@@ -220,6 +259,9 @@ class Link {
     pairedId = paired ? id : 0;
   }
   static bool validId(uint32_t id) { return id != LINK_BROADCAST_ID && id != 0; }
+  // Touch statistics restored from NVS at boot (does not change touchGeneration). A blob of
+  // another layout or size (checked by the caller) is dropped: counting starts from zero.
+  void setTouchStats(const TouchStats &t) { touches = t.valid() ? t : TouchStats(); }
   void setSuspended(bool s) { suspended = s; }
   void setService(bool on) { service = on; }
   void setLatency(bool on, uint32_t budgetUs) {
@@ -316,6 +358,7 @@ class Link {
         else if (otaState == OTA_OFFERED) otaState = OTA_IDLE;
         verify(flags, true);
         statusContact(endUs, flags, h.trig_count, true);  // the probe (re)started: resync
+        touchKnown = false;  // a restarted probe counts from 0 again: its next RELEASED is new
         break;
       }
       case LINK_T_HEARTBEAT:
@@ -327,6 +370,7 @@ class Link {
         const auto &t = m.u.triggered;
         probe.trigCount = t.trig_count; probe.trigKnown = true;
         verify(flags, fresh);
+        if (!contactState) { lastTripBurst = t.burst; if (t.burst) ++stats.firstLost; }
         closeContact(endUs, t.age_us != 0xFFFFu, endUs - link_airtime_us(f[0]) - t.age_us);
         break;
       }
@@ -341,6 +385,10 @@ class Link {
         verify(flags, fresh);
         if (missed) closeContact(endUs, r.age_us != 0xFFFFu, endUs - link_airtime_us(f[0]) - r.age_us);
         else openContact(endUs);
+        if (!touchKnown || r.trig_count != touchTrig) {  // first RELEASED of this closure
+          touches.add(r.closed_ms); ++touchGeneration;
+          touchKnown = true; touchTrig = r.trig_count;
+        }
         break;
       }
       case LINK_T_OTA_REQ:
@@ -432,6 +480,8 @@ class Link {
       case CMD_UPDATE_OFF: disarm(); return RES_OK;
       case CMD_LATENCY: setLatency(true, arg); return RES_OK;
       case CMD_LATENCY_OFF: setLatency(false, 0); return RES_OK;
+      case CMD_STATS_SAVE: return RES_OK;  // the sketch's NVS write
+      case CMD_STATS_RESET: touches = TouchStats(); ++touchGeneration; return RES_OK;
       case CMD_HELP: case CMD_STATUS: return RES_INFO;
       default: return RES_INVALID;
     }
@@ -467,10 +517,13 @@ class Link {
   uint32_t holdSinceUs = 0, holdLastUs = 0;
   bool lateTimer = false;                  // lateError: the contact has been seen open, it clears at lateClearAt
   uint32_t lateClearAt = 0;
+  bool touchKnown = false;                 // touchTrig: trig_count of the last closure in touches
+  uint8_t touchTrig = 0;
 
   void forget() {
     probe = ProbeInfo();
     hasRx = false;
+    touchKnown = false;
     contactState = tripPending = holding = tripRecent = holdRun = false;
     lateTimer = false;  // a late-trip error stays; its wait restarts at the next frame showing the contact open
     if (otaState != OTA_DONE && otaState != OTA_FAILED) otaState = OTA_IDLE;
