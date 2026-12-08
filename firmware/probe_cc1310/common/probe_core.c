@@ -33,6 +33,9 @@ typedef char probe_boot_hello_jitter_check[PROBE_BOOT_HELLO_JITTER_US < PROBE_BO
    "unsettled"; a release still not debounced this long after that first opening edge does
    not hold up the closed-contact schedule any more. */
 #define RELEASE_CHATTER_US 20000u
+/* RX quality: a running gap is kept at most this old (like EDGE_HOLD_US), so since() stays valid
+   and gaps saturate at 2000 s (an unlinked AWAKE lasts at most 1800 s). */
+#define RXQ_GAP_HOLD_US 2000000000u
 
 static int32_t since(uint32_t now, uint32_t t) { return (int32_t)(now - t); }
 static bool reached(uint32_t now, uint32_t t) { return since(now, t) >= 0; }
@@ -89,6 +92,8 @@ void probe_init(probe_core_t *c, const probe_config_t *cfg, const probe_platform
   c->last_rssi = LINK_RSSI_NONE;
   c->tx_lead_us[0] = TX_LEAD_HOT_US; c->tx_lead_us[1] = TX_LEAD_COLD_US;
   c->act.kind = PROBE_ACT_SLEEP;
+  c->rxq.p_rssi_min = c->rxq.p_rssi_max = c->rxq.p_bad_rssi = LINK_RSSI_NONE;
+  c->rxq.i_rssi_min = c->rxq.i_rssi_max = c->rxq.i_bad_rssi = LINK_RSSI_NONE;
 }
 
 probe_mode_t probe_mode(const probe_core_t *c) {
@@ -110,6 +115,96 @@ bool probe_awake(const probe_core_t *c, uint32_t *end_us) {
 }
 uint8_t probe_reboot_cause(const probe_core_t *c) { return c->reboot_cause; }
 bool probe_boot_hello(const probe_core_t *c) { return c->hello_slow; }
+const probe_rxq_t *probe_rxq(const probe_core_t *c) { return &c->rxq; }
+int8_t probe_last_rssi(const probe_core_t *c) { return c->last_rssi; }
+
+/* ---- RX quality (protocol 5) --------------------------------------------------------------
+   Every reply window that ends (HELLO, heartbeat with ACKWIN, OTA_REQ; not one a contact edge
+   aborted) is classified: ok (a valid station reply), else bad (rejected entries, rx_bad), else
+   silent (no sync word), else "other" (not stored: win - ok - bad - silent). The time without a
+   valid reply runs from each reply (and from boot / WAKE) while active. Only counters: no clock
+   read, no wait, no change of any frame until a protocol 5 station asks (LINK_R_RXQ). */
+static void rxq_rssi(int8_t *mn, int8_t *mx, int32_t *sum, uint16_t *n, int8_t r) {
+  if (!*n || r < *mn) *mn = r;
+  if (!*n || r > *mx) *mx = r;
+  if (*n != 0xFFFFu) { *sum += r; ++*n; }  /* saturates: the average of the first 65535 */
+}
+static uint32_t rxq_gap_now(const probe_core_t *c, uint32_t now) {
+  if (!c->rxq.gap_run) return 0u;
+  const int32_t g = since(now, c->rxq.last_ok_us);
+  return g > 0 ? (uint32_t)g : 0u;
+}
+static void rxq_gap(probe_rxq_t *q, uint32_t g) {
+  if (g > q->p_gap_us) q->p_gap_us = g;
+  if (g > q->i_gap_us) q->i_gap_us = g;
+  if (g > q->gap_boot_us) q->gap_boot_us = g;
+}
+static void rxq_period_reset(probe_rxq_t *q) {
+  q->p_rssi_min = q->p_rssi_max = q->p_bad_rssi = LINK_RSSI_NONE;
+  q->p_rssi_sum = 0; q->p_rssi_n = 0; q->p_gap_us = 0;
+}
+static void rxq_window(probe_core_t *c, const probe_event_t *ev, uint32_t now, bool reply) {
+  probe_rxq_t *q = &c->rxq;
+  q->win++;
+  if (reply) {
+    q->ok++;
+    if (ev->rssi != LINK_RSSI_NONE) {
+      rxq_rssi(&q->p_rssi_min, &q->p_rssi_max, &q->p_rssi_sum, &q->p_rssi_n, ev->rssi);
+      rxq_rssi(&q->i_rssi_min, &q->i_rssi_max, &q->i_rssi_sum, &q->i_rssi_n, ev->rssi);
+    }
+    const int32_t g = since(now, q->last_ok_us);
+    const uint32_t gap = g > 0 ? (uint32_t)g : 0u;
+    rxq_gap(q, gap);
+    q->last_gap_us = gap; q->last_ok_us = now;
+  } else if (ev->rx_bad) {
+    q->bad++;
+    if (ev->rx_bad_rssi > q->p_bad_rssi) q->p_bad_rssi = ev->rx_bad_rssi;
+    if (ev->rx_bad_rssi > q->i_bad_rssi) q->i_bad_rssi = ev->rx_bad_rssi;
+  } else if (!ev->rx_sync) {
+    q->silent++;
+  }
+}
+static void rxq_sniff(probe_rxq_t *q, const probe_event_t *ev) {
+  if (q->snf_cur != 0xFFu) q->snf_cur++;
+  if (ev->rx_bad && q->snf_bad_cur != 0xFFu) q->snf_bad_cur++;
+}
+static uint16_t rxq_gap16(uint32_t us) {
+  const uint32_t v = us / LINK_RXQ_GAP_UNIT_US;
+  return v > 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)v;
+}
+/* The block as of now (built at TX time). */
+static void rxq_block(const probe_core_t *c, uint32_t now, link_rxq_t *b) {
+  const probe_rxq_t *q = &c->rxq;
+  const uint32_t g = rxq_gap_now(c, now);
+  b->layout = (uint8_t)LINK_RXQ_LAYOUT; b->rseq = q->rseq;
+  b->win = q->win; b->ok = q->ok; b->bad = q->bad; b->silent = q->silent;
+  if (q->p_rssi_n) {
+    b->rssi_min = q->p_rssi_min; b->rssi_max = q->p_rssi_max;
+    b->rssi_avg = (int8_t)(q->p_rssi_sum / (int32_t)q->p_rssi_n);
+  } else {
+    b->rssi_min = b->rssi_avg = b->rssi_max = LINK_RSSI_NONE;
+  }
+  b->bad_rssi = q->p_bad_rssi;
+  b->gap = rxq_gap16(q->p_gap_us > g ? q->p_gap_us : g);
+  b->gap_boot = rxq_gap16(q->gap_boot_us > g ? q->gap_boot_us : g);
+  b->losses = q->losses; b->checkins = q->checkins; b->links = q->links;
+  b->snf = q->snf_last; b->snf_bad = q->snf_bad_last;
+}
+void probe_rxq_interval(probe_core_t *c, uint32_t now, probe_rxq_ivl_t *out) {
+  probe_rxq_t *q = &c->rxq;
+  const uint32_t g = rxq_gap_now(c, now);
+  if (q->i_rssi_n) {
+    out->rssi_min = q->i_rssi_min; out->rssi_max = q->i_rssi_max;
+    out->rssi_avg = (int8_t)(q->i_rssi_sum / (int32_t)q->i_rssi_n);
+  } else {
+    out->rssi_min = out->rssi_avg = out->rssi_max = LINK_RSSI_NONE;
+  }
+  out->bad_rssi = q->i_bad_rssi;
+  out->gap_us = q->i_gap_us > g ? q->i_gap_us : g;
+  out->gap_boot_us = q->gap_boot_us > g ? q->gap_boot_us : g;
+  q->i_rssi_min = q->i_rssi_max = q->i_bad_rssi = LINK_RSSI_NONE;
+  q->i_rssi_sum = 0; q->i_rssi_n = 0; q->i_gap_us = 0;
+}
 
 /* ---- Helpers ----------------------------------------------------------------------- */
 static uint8_t flags(const probe_core_t *c) {
@@ -186,6 +281,11 @@ static void apply_config(probe_core_t *c, const uint8_t *a, uint32_t now) {
 /* Every sniff entry restores the compiled set, so a sleeping probe always runs the compiled
    sniff timing and wakes with defaults. sleep_cmd: the station sent SLEEP (no failure). */
 static void enter_sniff(probe_core_t *c, uint32_t now, bool sleep_cmd) {
+  /* RX quality: the running gap ends here (frozen in sniff); a sniff the probe starts itself is
+     an unanswered check-in (both callers with sleep_cmd false are check-in expiries). rxq.req
+     survives, so the HELLO after the next WAKE carries the block. */
+  if (c->rxq.gap_run) { rxq_gap(&c->rxq, rxq_gap_now(c, now)); c->rxq.gap_run = false; }
+  if (!sleep_cmd) c->rxq.losses++;
   if (c->cfg_src != LINK_SRC_DEFAULTS)
     revert(c, sleep_cmd ? LINK_RV_SLEEP : c->cfg_src == LINK_SRC_PROBATION ? LINK_RV_LINK_LOST : LINK_RV_LINK_TIMEOUT);
   c->awake = c->checkin = c->force_win = false;
@@ -203,6 +303,10 @@ static void activate(probe_core_t *c, uint32_t now) {
   restart_heartbeats(c, now);
   c->led_next_us = now + c->cfg.heartbeat_period_us;  /* first heartbeat after HELLO flashes */
   read_battery(c, now);
+  /* RX quality: a gap runs from here until the first reply; the sniff windows that led here. */
+  c->rxq.last_ok_us = now; c->rxq.gap_run = true;
+  c->rxq.snf_last = c->rxq.snf_cur; c->rxq.snf_bad_last = c->rxq.snf_bad_cur;
+  c->rxq.snf_cur = c->rxq.snf_bad_cur = 0;
 }
 
 static void result(probe_core_t *c, uint8_t st) { c->result_status = st; c->result_left = RESULT_REPEATS; }
@@ -383,7 +487,8 @@ static bool trial_may_confirm(const probe_core_t *c, uint32_t now) {
   return !c->trial_expired && up >= (int32_t)d && up < (int32_t)c->cfg.trial_confirm_us;
 }
 
-static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
+/* Returns true for a station reply (see probe_config_t): the RX quality count's "ok". */
+static bool on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
   link_msg_t m = {0};  /* zeroed only to silence a false -Wmaybe-uninitialized */
   const bool ok = ev->rx && link_decode(ev->rx, ev->rx_len, &m) && !link_from_probe(m.type);
   if (c->sniff) {  /* only a WAKE for us (or broadcast) wakes the probe */
@@ -391,21 +496,24 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
       c->last_rssi = ev->rssi;
       activate(c, now);
     }
-    return;
+    return false;
   }
   /* While active only replies count: every other station frame (ACK, SLEEP, OTA_*) is sent
      in a reply window after a probe frame, so it proves that the station hears us. WAKE is
      sent blind (the station repeats it while it hears nothing) and may land in a reply
      window: it must neither keep a one-way link alive nor confirm a trial image whose
      transmitter does not work. */
-  if (!ok || m.id != c->id.probe_id || m.type == LINK_T_WAKE) { if (c->ota_active) ota_miss(c); return; }
+  if (!ok || m.id != c->id.probe_id || m.type == LINK_T_WAKE) { if (c->ota_active) ota_miss(c); return false; }
   /* The station replies only to frames it decoded: a reply after a frame that carried the
-     status tail delivers the pending report. Any reply also answers a check-in. */
+     status tail delivers the pending report. Any reply also answers a check-in. The same holds
+     for the RX quality block: delivered, it closes the report period. */
   if (c->tail_out) c->report = false;
-  c->tail_out = c->checkin = c->booted = false;
+  if (c->rxq.out) { c->rxq.req = false; c->rxq.rseq++; rxq_period_reset(&c->rxq); }
+  c->tail_out = c->checkin = c->booted = c->rxq.out = false;
   /* A station set is proven when the station still answers once the probation time is up. */
   if (c->cfg_src == LINK_SRC_PROBATION && c->cfg_ripe) { c->cfg_src = LINK_SRC_CONFIRMED; c->report = true; }
   /* Any other valid station frame addressed to us refreshes the link. */
+  if (!c->linked) c->rxq.links++;
   c->linked = true; c->last_rssi = ev->rssi;
   c->link_deadline_us = now + link_timeout(c);
   if (c->trial && c->confirm_tries < CONFIRM_TRIES && trial_may_confirm(c, now)) {
@@ -420,6 +528,9 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
     }
     c->service = service;
     if (m.u.ack.rflags & LINK_R_QUERY) c->report = true;  /* a station that restarted asks for the tail */
+    /* A protocol 5 station asks for the RX quality block: it rides with the tail of the next HELLO
+       or tailed heartbeat (and of every check-in from now on) until a reply follows it. */
+    if (m.u.ack.rflags & LINK_R_RXQ) c->rxq.req = c->rxq.peer = true;
   }
   switch (m.type) {
     case LINK_T_SLEEP: enter_sniff(c, now, true); break;
@@ -436,6 +547,7 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
       break;
     default: if (c->ota_active) ota_miss(c); break;  /* ACK: link refresh only */
   }
+  return true;
 }
 
 /* ---- Actions ------------------------------------------------------------------------ */
@@ -459,7 +571,7 @@ static const probe_action_t *act_tx(probe_core_t *c, uint32_t now, bool cold, si
   probe_action_t *a = act(c, PROBE_ACT_TX);
   a->tx_len = (uint8_t)n; a->rx_window_us = window; a->abort_on_contact = abort; a->led_on = led;
   c->seq++; c->issue_us = now; c->tx_cold = cold; c->tx_slow = c->slow_step; c->tx_sched = false;
-  c->tail_out = false;  /* tx_heartbeat() sets it for a frame with the status tail */
+  c->tail_out = c->rxq.out = false;  /* tx_heartbeat() sets them for a frame with the tail / the block */
   return a;
 }
 
@@ -567,15 +679,23 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
   }
   c->force_win = false;
   /* Status tail: always in HELLO; in a heartbeat only with a reply window, the contact open and
-     a check-in or a pending report, so the steady state and the trip path cost nothing. */
-  const bool tail = hello || (ackwin && !c->contact && (c->checkin || c->report));
+     a check-in, a pending report or a requested RX quality block, so the steady state and the
+     trip path cost nothing. The block (protocol 5) rides only with the tail and never with the
+     contact closed: it is never on TRIGGERED, RELEASED, OTA or CONTACT frames. */
+  const bool tail = hello || (ackwin && !c->contact && (c->checkin || c->report || c->rxq.req));
+  const bool block = tail && c->rxq.req && !c->contact;
   if (tail) {
     const link_tail_t t = {
       (uint8_t)LINK_CFG_LAYOUT, c->cfg_id, probe_cfg_state(c),
       (uint8_t)((c->checkin ? LINK_P_CHECKIN : 0u) | (c->booted ? LINK_P_BOOT : 0u) | (c->awake ? LINK_P_AWAKE : 0u) |
-                (c->plat.sim ? LINK_P_SIM : 0u)),
+                (c->plat.sim ? LINK_P_SIM : 0u) | LINK_P_RXQ),
       c->dir_id, c->dir_res, c->dir_det};
     n = link_append_tail(c->act.tx, &t);
+  }
+  if (block) {
+    link_rxq_t q;
+    rxq_block(c, now, &q);
+    n = link_append_rxq(c->act.tx, &q);
   }
   /* A contact edge aborts a heartbeat so that a new closure is reported at once. While a
      closure is unsettled (it has opened since without 20 ms of quiet: bounce, chatter) an
@@ -583,6 +703,7 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
      and its reply windows. */
   const probe_action_t *a = act_tx(c, now, cold, n, ackwin ? k->ack_window_us : 0u, !(c->contact && c->unsettled), led);
   c->tail_out = tail;
+  c->rxq.out = block;
   return a;
 }
 
@@ -661,7 +782,13 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
        its end is the check-in. */
     if (c->awake) { c->linked = false; c->link_deadline_us = c->awake_end_us; }
     else if (c->hello_on) { c->hello_slow = true; c->link_deadline_us = c->boot_us + c->cfg.boot_hello_us; }
-    else c->checkin = true;
+    else {
+      /* The check-in frame carries the probe's view of the replies once a protocol 5 station
+         has asked since boot: an unanswered one is exactly what the station must learn about. */
+      c->checkin = true;
+      c->rxq.checkins++;
+      if (c->rxq.peer) c->rxq.req = true;
+    }
   }
   return tx_heartbeat(c, now, cold);
 }
@@ -699,6 +826,10 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
      boot, where the platform arms it first). In sniff the pin is pulled down. */
   const bool armed = boot || c->act.contact_irq;
   if (c->rebooted) return &c->act;
+  /* RX quality: a reply window or a sniff RX that ended (decided before the action changes). */
+  const bool rx_end = ev->kind == PROBE_EV_RX_FRAME || ev->kind == PROBE_EV_RX_TIMEOUT;
+  const bool win = rx_end && c->act.kind == PROBE_ACT_TX && c->act.rx_window_us;
+  if (rx_end && c->act.kind == PROBE_ACT_RX) rxq_sniff(&c->rxq, ev);
   c->slow_step = false;
   if (boot) {
     c->boot_us = now;
@@ -718,8 +849,12 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
       c->cfg_ripe = true;
     if (c->awake && reached(now, c->awake_end_us)) { c->awake = false; c->report = true; }
   }
-  if (ev->kind == PROBE_EV_RX_FRAME) on_frame(c, ev, now);
+  /* A running gap may outlast the 2^31 us reach of since(): keep its start just old enough. */
+  if (c->rxq.gap_run && since(now, c->rxq.last_ok_us) > (int32_t)RXQ_GAP_HOLD_US) c->rxq.last_ok_us = now - RXQ_GAP_HOLD_US;
+  bool reply = false;
+  if (ev->kind == PROBE_EV_RX_FRAME) reply = on_frame(c, ev, now);
   else if (ev->kind == PROBE_EV_RX_TIMEOUT && c->ota_active) ota_miss(c);
+  if (win) rxq_window(c, ev, now, reply);
   /* The boot HELLO phase ends for good at the first station reply (the next heartbeat then
      follows within one heartbeat period, so the station sees the link at once) or at its end
      (latched before the 2^31 us reach of since(): a WAKE much later never starts it again). */

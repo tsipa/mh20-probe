@@ -415,6 +415,14 @@ struct GdoEdges {
 // time, as with a random frame loss. tests/link_sim_wasm.cpp uses these constants.
 constexpr uint32_t CAL_DEFER_US = 10000;
 constexpr uint64_t CAL_UNLINKED_US = 30000000ull, CAL_LINKED_US = 300000000ull;
+// Noise floor (RadioWindow noise*): one RSSI read at most every NOISE_PERIOD_US at the end of a
+// service() pass, only while nothing is on the air (no TX, GDO0 low, NOISE_QUIET_US since the last
+// packet end and our last TX end, no calibration pending), never in the reply path (drain() sends
+// its reply first, and a TX blocks sampling). A sample is kept only if no sync word followed it
+// within NOISE_CONFIRM_US (it caught a preamble or sync word otherwise) and no TX started meanwhile.
+constexpr uint32_t NOISE_PERIOD_US = 100000, NOISE_QUIET_US = 1000, NOISE_CONFIRM_US = 1500;
+// Bad frames (StationLink::FEED_BAD) copied for the log per window (StationRadio::takeBad()).
+constexpr uint32_t BAD_DUMPS = 3;
 
 template <class H> class StationRadio {
  public:
@@ -430,17 +438,27 @@ template <class H> class StationRadio {
   uint32_t radioErrors = 0, rxErrors = 0, overruns = 0, reconfigs = 0, lateReplies = 0, calibrations = 0;
   // Frequency offset of received frames (FREQEST, 2's complement, F_XTAL / 2^14 = 1.59 kHz per
   // step at 26 MHz), read at the end of the first frame of a drain (drain()). The RX path
-  // compensates up to about +-34 kHz (FOCCFG), the probe's 98 kHz receive filter far less, so a
-  // growing offset shows a link that is about to work one way only. Window min/max since
-  // takeFreq(); under hal.lock().
-  int8_t freqLast = 0, freqMin = 127, freqMax = -128;
+  // compensates up to about +-34 kHz (FOCCFG), the probe's receive filter far less, so a growing
+  // offset shows a link that is about to work one way only. The last value (freqKnown: any yet);
+  // min/max per window in the RadioWindow. Under hal.lock().
+  int8_t freqLast = 0;
+  bool freqKnown = false;
   uint32_t freqFrames = 0;
-  // Reads and restarts the min/max window (call under hal.lock()); false if no frame since.
-  bool takeFreq(int8_t &last, int8_t &mn, int8_t &mx) {
-    last = freqLast; mn = freqMin; mx = freqMax;
-    const bool any = freqMin <= freqMax;
-    freqMin = 127; freqMax = -128;
-    return any;
+  // Link metrics of the radio task for the running window (StationLink::RadioWindow), written under
+  // hal.lock(). closeWindow() hands it over and starts the next one (call under the link lock).
+  void closeWindow(StationLink::RadioWindow &out) {
+    out = rw;
+    rw = StationLink::RadioWindow();
+    badLeft = BAD_DUMPS;
+  }
+  // The bad frames captured since seq (BAD_DUMPS per window, the newest BAD_DUMPS kept): copies the
+  // next one into out and advances seq; false when there is none. Call under the link lock.
+  bool takeBad(uint32_t &seq, StationLink::BadFrame &out) const {
+    if (seq == badSeq) return false;
+    if (badSeq - seq > BAD_DUMPS) seq = badSeq - BAD_DUMPS;
+    out = bad[seq % BAD_DUMPS];
+    ++seq;
+    return true;
   }
   // Seconds since the last synthesizer calibration (any path: periodic, WAKE, restart).
   uint32_t secondsSinceCal() const { return uint32_t((clock - lastCal) / 1000000u); }
@@ -461,6 +479,10 @@ template <class H> class StationRadio {
     stamps = 0;
     irqOn = true;
     radioErrors = rxErrors = overruns = reconfigs = lateReplies = calibrations = 0;
+    seenSyncs = e.syncs; syncsPending = 0;
+    noisePending = noiseTx = false;
+    noiseNextAt = lastPktEndUs = lastTxEndUs = last32;
+    badLeft = BAD_DUMPS;
   }
 
   // service() ran within ALIVE_US. Link state and output timers advance only in this task,
@@ -489,8 +511,12 @@ template <class H> class StationRadio {
       return 1000;
     }
     takeEnds(e);
+    syncsPending += e.syncs - seenSyncs;  // into the window under the lock (serviceLink())
+    seenSyncs = e.syncs;
     if (!txActive) drain();
-    return serviceLink();
+    const uint32_t next = serviceLink();
+    noise();
+    return next;
   }
 
  protected:  // the host test sets the pass counter (its wrap is out of reach of service())
@@ -514,6 +540,15 @@ template <class H> class StationRadio {
   uint32_t stamp[GdoEdges::RING] = {}, stamps = 0;  // ends of received packets, oldest first
   bool calDue = false, flushDue = false, wasLinked = false, irqOn = false;
   uint32_t calAt = 0, calSyncs = 0;
+  // Link metrics: the running window, the sync words not yet in it, the bad frames kept for the
+  // log, the noise floor sample waiting for its confirmation.
+  StationLink::RadioWindow rw;
+  uint32_t seenSyncs = 0, syncsPending = 0;
+  StationLink::BadFrame bad[BAD_DUMPS];
+  uint32_t badSeq = 0, badLeft = BAD_DUMPS;
+  bool noisePending = false, noiseTx = false;  // noiseTx: a TX started since the sample
+  int8_t noiseDbm = 0;
+  uint32_t noiseAtUs = 0, noiseSyncs = 0, noiseNextAt = 0, lastPktEndUs = 0, lastTxEndUs = 0;
 
   static uint32_t until(uint32_t t, uint32_t now) {
     const int32_t d = StationLink::since(t, now);
@@ -537,13 +572,16 @@ template <class H> class StationRadio {
         --stamps;
       }
       stamp[stamps++] = at;
+      lastPktEndUs = at;
     }
   }
 
   void txEnded(uint32_t at, const GdoEdges &e) {
     txActive = false;  // TXOFF_MODE has already switched back to RX
+    lastTxEndUs = at;
     hal.lock();
     link.txDone(at);
+    ++rw.txFrames;
     const bool quiet = txReply && link.lastReplyQuiet;
     hal.unlock();
     // A sync word after our end (a frame already arriving) rules it out at once.
@@ -585,9 +623,14 @@ template <class H> class StationRadio {
       if (n > 0) gotFrame = true;
       if (n == RX_ERROR) ++rxErrors;
       hal.lock();
-      const StationLink::Action &a = link.feed(n > 0 ? f : nullptr, n > 0 ? size_t(n) : 0, at, st.rssi);
+      if (n > 0) ++rw.pkts;
+      else if (n == RX_SKIP) ++rw.skips;
+      else ++rw.rxErrors;
+      const StationLink::Action &a = link.feed(n > 0 ? f : nullptr, n > 0 ? size_t(n) : 0, at, st.rssi,
+                                               n > 0 ? st.lqi : StationLink::LQI_NONE);
+      if (link.lastFeed == StationLink::FEED_BAD) captureBad(f, uint8_t(n), at, st);  // at most 61 bytes
       if (a.kind == StationLink::TRANSMIT) {  // replaces an earlier one (still txPending)
-        if (replyLen) ++lateReplies;
+        if (replyLen) { ++lateReplies; link.replyDropped(); }
         for (uint8_t i = 0; i < a.len; ++i) reply[i] = a.frame[i];
         replyLen = a.len;
         replyBy = a.replyBy;
@@ -611,6 +654,7 @@ template <class H> class StationRadio {
         ++lateReplies;
         hal.lock();
         link.txDone(hal.now());
+        link.replyDropped();
         hal.unlock();
       }
     }
@@ -618,14 +662,69 @@ template <class H> class StationRadio {
       feValid = false;
       hal.lock();
       freqLast = feFrame;
-      if (freqLast < freqMin) freqMin = freqLast;
-      if (freqLast > freqMax) freqMax = freqLast;
+      freqKnown = true;
+      if (!rw.freqAny || freqLast < rw.freqMin) rw.freqMin = freqLast;
+      if (!rw.freqAny || freqLast > rw.freqMax) rw.freqMax = freqLast;
+      rw.freqLast = freqLast;
+      rw.freqAny = true;
       ++freqFrames;
       hal.unlock();
     }
   }
   int8_t feFrame = 0;     // FREQEST read at the end of the first frame of this drain
   bool feValid = false;
+
+  // A frame link.feed() found bad (caller holds the lock): counted when it carries the paired id,
+  // copied while the window's quota lasts (at most 61 bytes; a bad frame gets no reply).
+  void captureBad(const uint8_t *f, uint8_t n, uint32_t at, const RxStatus &st) {
+    const bool idMatch = link.paired && n >= 6 && link_get32(f + 2) == link.pairedId;
+    if (idMatch) ++rw.badId;
+    if (!badLeft) return;
+    --badLeft;
+    StationLink::BadFrame &b = bad[badSeq % BAD_DUMPS];
+    b.atUs = at; b.rssi = st.rssi; b.lqi = st.lqi; b.idMatch = idMatch;
+    b.n = n <= LINK_FRAME_MAX ? n : uint8_t(LINK_FRAME_MAX);
+    for (uint8_t i = 0; i < b.n; ++i) b.f[i] = f[i];
+    ++badSeq;
+  }
+
+  // Noise floor (NOISE_PERIOD_US): at the end of a service() pass, after the reply and the WAKE are
+  // on their way (see the constants). A pending sample is decided first: kept, or dropped if a sync
+  // word followed within NOISE_CONFIRM_US or a TX started.
+  void noise() {
+    const uint32_t now = hal.now();
+    GdoEdges e;
+    hal.edges(e);
+    if (noisePending) {
+      bool decided = false, keep = false;
+      if (noiseTx) decided = true;
+      else if (e.syncs != noiseSyncs) { decided = true; keep = StationLink::since(e.syncAt, noiseAtUs) > int32_t(NOISE_CONFIRM_US); }
+      else if (StationLink::since(now, noiseAtUs) >= int32_t(NOISE_CONFIRM_US)) decided = keep = true;
+      if (!decided) return;
+      noisePending = false;
+      if (keep) {
+        hal.lock();
+        if (!rw.noiseN || noiseDbm < rw.noiseMin) rw.noiseMin = noiseDbm;
+        if (!rw.noiseN || noiseDbm > rw.noiseMax) rw.noiseMax = noiseDbm;
+        rw.noiseSum += noiseDbm; ++rw.noiseN;
+        hal.unlock();
+      }
+      return;
+    }
+    if (StationLink::since(noiseNextAt, now) > int32_t(NOISE_PERIOD_US)) noiseNextAt = now;  // out of reach
+    if (txActive || !irqOn || calDue || hal.gdo0() || !StationLink::reached(now, noiseNextAt) ||
+        uint32_t(now - lastPktEndUs) < NOISE_QUIET_US || uint32_t(now - lastTxEndUs) < NOISE_QUIET_US)
+      return;
+    uint8_t raw = 0;
+    if (!read(hal.port, RSSI, raw)) return;
+    const int d = rssiDbm(raw);
+    noiseDbm = int8_t(d < -128 ? -128 : d > 127 ? 127 : d);
+    noiseAtUs = hal.now();
+    noiseSyncs = e.syncs;
+    noisePending = true;
+    noiseTx = false;
+    noiseNextAt = now + NOISE_PERIOD_US;
+  }
 
   uint32_t serviceLink() {
     // A packet in progress (GDO0 high outside our own TX) holds off the next WAKE.
@@ -634,6 +733,8 @@ template <class H> class StationRadio {
     uint8_t len = 0;
     hal.lock();
     const uint32_t now = hal.now();
+    rw.syncs += syncsPending;
+    syncsPending = 0;
     if (rxBusy) link.sync(now);
     const uint32_t timeouts = link.stats.txTimeouts;
     const StationLink::Action &a = link.poll(now);
@@ -692,6 +793,7 @@ template <class H> class StationRadio {
       hal.edges(e);
       txActive = true;
       txReply = reply;
+      noiseTx = true;
       txStartEnds = e.ends;
       txMinEnd = start + link_airtime_us(f[0]) - TX_END_SLACK_US;
       if (cal) {
@@ -704,6 +806,7 @@ template <class H> class StationRadio {
     restart();
     hal.lock();
     link.txDone(hal.now());
+    if (reply) link.replyDropped();
     hal.unlock();
   }
 
@@ -740,6 +843,9 @@ template <class H> class StationRadio {
     GdoEdges e;
     hal.edges(e);
     seenEnds = e.ends;
+    seenSyncs = e.syncs;  // the storm's edges are no sync words
+    syncsPending = 0;
+    noisePending = false;
     hal.edgeIrq(true);
     irqOn = true;
   }

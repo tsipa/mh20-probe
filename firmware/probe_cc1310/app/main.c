@@ -172,6 +172,9 @@ typedef struct {
      counts (rfc_propRxOutput_t): every packet whose sync word it found, and those it dropped for
      their length or a full buffer; the RX-only windows (sniff) and the frames they delivered. */
   uint32_t rx_win, rx_frm, rx_bad, rx_fgn, rx_sync, rx_stop, snf_win, snf_frm;
+  /* Appended (never in ST_COUNTS: no stats line changes): packets the radio core counted as not
+     OK (nRxNok), part of the core's rejected-entry count (probe_event_t.rx_bad). */
+  uint32_t rx_nok;
 } stats_t;
 static stats_t st;
 /* The counts of stats_t the stats lines print per interval (X-macro: one X(field) each). */
@@ -404,7 +407,8 @@ static const char *mode_name(probe_mode_t m) {
    and counted. The stats lines (LOG_K_STATS, aux = line) print a snapshot taken at the
    minute (log_stats_line()). */
 enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
-       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF, LOG_K_RXDUMP };
+       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF, LOG_K_RXDUMP,
+       LOG_K_LINK };
 /* LOG_K_HELLO values: the boot HELLO phase started, or how it ended. */
 enum { HELLO_LOG_START, HELLO_LOG_LINKED, HELLO_LOG_SLEEP, HELLO_LOG_OVER };
 typedef struct {
@@ -417,6 +421,7 @@ typedef struct {
 static log_rec_t log_ring[LOG_RING];
 #if BOARD_RX_DIAG
 static void log_rx_dump(const log_rec_t *r);  /* LOG_K_RXDUMP, with the radio code */
+static void log_link(const log_rec_t *r);     /* LOG_K_LINK, with the bring-up event log */
 #endif
 static volatile uint8_t log_head, log_count;
 static volatile uint16_t log_dropped;
@@ -489,16 +494,21 @@ static void log_rec(const log_rec_t *r) {
       break;
     case LOG_K_STATS: log_stats_line(r->aux); break;
 #if BOARD_RX_DIAG
-    case LOG_K_SNIFF:  /* see do_radio(): value = frame | bad << 8 | sync << 16, value2 = rssi min | max << 8 | n << 16 */
+    case LOG_K_SNIFF:  /* see do_radio(): value = frame | bad << 8 | sync << 16, value2 = rssi min | max << 8 | n << 16,
+                          aux = readings dropped (0 dBm or more) */
       log_str(r->value & 1u ? "sniff: frame" : "sniff: nothing");
       log_kd(", sync ", r->value >> 16); log_kd(" bad ", (r->value >> 8) & 0xFFu);
       if (r->value2 >> 16) {
         log_str(", rssi "); log_sd((int8_t)(uint8_t)r->value2); log_str(".."); log_sd((int8_t)(uint8_t)(r->value2 >> 8));
-        log_kd(" dBm (", r->value2 >> 16); log_str(")");
+        log_kd(" dBm (", r->value2 >> 16);
+        if (r->aux) { log_kd(", ", r->aux); log_str(" dropped"); }
+        log_str(")");
       } else {
         log_str(", rssi none");
+        if (r->aux) { log_kd(" (", r->aux); log_str(" dropped)"); }
       }
       break;
+    case LOG_K_LINK: log_link(r); break;
     case LOG_K_RXDUMP: log_rx_dump(r); break;
 #endif
     case LOG_K_DROP:
@@ -598,17 +608,32 @@ static rfc_propRxOutput_t rx_out __attribute__((aligned(4)));
 static void rx_out_take(void) {
   st.rx_sync += (uint32_t)rx_out.nRxOk + rx_out.nRxNok + rx_out.nRxIgnored + rx_out.nRxStopped + rx_out.nRxBufFull;
   st.rx_stop += (uint32_t)rx_out.nRxStopped + rx_out.nRxBufFull;
+  st.rx_nok += rx_out.nRxNok;
   __builtin_memset(&rx_out, 0, sizeof rx_out);
 }
+/* Receiver counts of the last RX action for the core's event (probe_event_t rx_bad, rx_sync,
+   rx_bad_rssi; make_event()): every build, plain arithmetic on counts the radio code keeps
+   anyway, no clock read. rx_bad_rssi_max: the highest appended RSSI of the entries rejected for
+   their software CRC (legal length) in the current action (do_radio() resets it). */
+static int8_t rx_bad_rssi_max = (int8_t)LINK_RSSI_NONE;
+static uint8_t ev_rx_bad, ev_rx_sync;
+static int8_t ev_rx_bad_rssi = (int8_t)LINK_RSSI_NONE;
+static uint8_t sat8(uint32_t v) { return v > 0xFFu ? (uint8_t)0xFFu : (uint8_t)v; }
 #if BOARD_RX_DIAG
 /* RSSI sampled while an RX-only window (sniff) runs (rssi_poll()): the station repeats its WAKE
    with short gaps, so a window with high readings but no frame means a signal that arrives and
    is not decoded, low readings throughout mean nothing arrives, and a high minimum means a busy
    channel. Per window (logged with its outcome) and per stats interval. RSSI_NONE: no sample. */
 #define RSSI_NONE INT8_MIN
+/* The first readings of each RX command come while the receiver starts and the AGC settles
+   (version 13-15 logged a bogus 0 dBm maximum there): RSSI_SETTLE_POLLS valid readings (500 us) are
+   skipped, and a reading of 0 dBm or more (impossible for a real signal here) is dropped and
+   counted (win_rssi_drop, shown in the "sniff:" line). */
+#define RSSI_SETTLE_POLLS 2u
 static bool rssi_sampling;
 static int8_t win_rssi_min, win_rssi_max;
 static uint16_t win_rssi_n;
+static uint8_t win_rssi_drop;
 static int8_t st_rssi_min = RSSI_NONE, st_rssi_max = RSSI_NONE;
 /* Raw copies of a few received entries per stats interval for the log (LOG_K_RXDUMP): the bytes
    of rejected ones, set against the frame the station sent, show where the errors are (scattered
@@ -634,15 +659,25 @@ static void rx_dump(const uint8_t *d, bool ok, bool crc_known, uint16_t crc_calc
             (uint32_t)crc_calc << 16 | crc_rx, 0u);
   rx_dump_next = (uint8_t)((rx_dump_next + 1u) % RX_DUMP_SLOTS);
 }
-/* "rx bad: crc <computed>/<received> rssi <dBm>: <bytes from the length byte on>" ("rx ok:" for a
-   valid frame; no crc for an entry with an illegal length). */
+/* "rx bad: crc <computed>/<received> rssi <dBm>: <bytes from the length byte on> fix=<byte>.<bit>"
+   ("rx ok:" for a valid frame, without fix; no crc for an entry with an illegal length). fix: the
+   single flipped bit the CRC syndrome names (LinkProtocol.h, link_crc_fix: a hint, not proof),
+   "none" or "ok"; found at print time, from the dump when the whole frame is in it, else from the
+   syndrome kept at capture; for an illegal length only the flipped length byte is tried. */
 static void log_rx_dump(const log_rec_t *r) {
   const uint8_t *b = rx_dump_buf[(r->value & 0x7Fu) % RX_DUMP_SLOTS];
+  const bool crc_known = ((r->value >> 16) & 1u) != 0;
   log_str(r->value & 0x80u ? "rx ok:" : "rx bad:");
-  if ((r->value >> 16) & 1u) { log_kv(" crc ", r->value2 >> 16, 4); log_kv("/", r->value2 & 0xFFFFu, 4); }
+  if (crc_known) { log_kv(" crc ", r->value2 >> 16, 4); log_kv("/", r->value2 & 0xFFFFu, 4); }
   log_str(" rssi "); log_sd((int8_t)b[RX_DUMP_BYTES - 1u]); log_str(":");
   const unsigned n = (r->value >> 8) & 0xFFu;
   for (unsigned i = 0; i < n && i < RX_DUMP_BYTES - 1u; ++i) log_kv(" ", b[i], 2);
+  if (r->value & 0x80u) return;
+  const int fx = crc_known && b[0] + 1u > n ? link_crc_locate(b[0], (uint16_t)((r->value2 >> 16) ^ (r->value2 & 0xFFFFu)))
+                                             : link_crc_fix(b, n < RX_DUMP_BYTES - 1u ? n : RX_DUMP_BYTES - 1u);
+  if (fx == LINK_FIX_OK) log_str(" fix=ok");
+  else if (fx == LINK_FIX_NONE) log_str(" fix=none");
+  else { log_kd(" fix=", (uint32_t)fx >> 3); log_kd(".", (uint32_t)fx & 7u); }
 }
 #endif
 
@@ -691,6 +726,7 @@ static bool rx_entry_take(void) {
   const uint16_t crc = len_ok ? link_crc16(d, len - 1u) : 0u;
   if (!len_ok || crc != (uint16_t)((d[len - 1u] << 8) | d[len])) {
     st.rx_bad++;
+    if (len_ok && (int8_t)d[len + 1u] > rx_bad_rssi_max) rx_bad_rssi_max = (int8_t)d[len + 1u];
 #if BOARD_RX_DIAG
     rx_dump(d, false, len_ok, crc);
 #endif
@@ -713,12 +749,19 @@ static bool rx_entry_take(void) {
    runs out or (if abortable) a contact edge comes. Only for the sniff RX (not abortable, about
    once a minute, 12 ms): the CPU stays awake for the window instead of sleeping in WFI. */
 static void rssi_poll(bool abortable) {
+  unsigned settle = RSSI_SETTLE_POLLS;  /* per RX command: a re-opened window restarts the receiver */
   while (!rf_done && !contact_abort_pending(abortable) && !clk_fired) {
     const int8_t r = RF_getRssi(rf);
     if (r != (int8_t)RF_GET_RSSI_ERROR_VAL) {
-      if (!win_rssi_n || r < win_rssi_min) win_rssi_min = r;
-      if (!win_rssi_n || r > win_rssi_max) win_rssi_max = r;
-      win_rssi_n++;
+      if (settle) {
+        settle--;
+      } else if (r >= 0) {
+        if (win_rssi_drop != 0xFFu) win_rssi_drop++;
+      } else {
+        if (!win_rssi_n || r < win_rssi_min) win_rssi_min = r;
+        if (!win_rssi_n || r > win_rssi_max) win_rssi_max = r;
+        win_rssi_n++;
+      }
     }
     CPUdelay(BOARD_DELAY_US(250u));
   }
@@ -904,16 +947,22 @@ static probe_ev_kind_t radio_action(const probe_action_t *a, bool *got_frame) {
 static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
   const bool rx_only = a->kind != PROBE_ACT_TX;
   const bool rx = rx_only || a->rx_window_us > 0;
-  const uint32_t sync0 = st.rx_sync, bad0 = st.rx_bad;
+  const uint32_t sync0 = st.rx_sync, bad0 = st.rx_bad, nok0 = st.rx_nok;
   __builtin_memset(&rx_out, 0, sizeof rx_out);
+  rx_bad_rssi_max = (int8_t)LINK_RSSI_NONE;
 #if BOARD_RX_DIAG
   rssi_sampling = rx_only;
   win_rssi_n = 0;
+  win_rssi_drop = 0;
 #endif
   const probe_ev_kind_t k = radio_action(a, got_frame);
 #if BOARD_RX_DIAG
   rssi_sampling = false;
 #endif
+  /* For the core's RX quality counts (make_event() copies them into RX_FRAME / RX_TIMEOUT). */
+  ev_rx_bad = sat8((st.rx_bad - bad0) + (st.rx_nok - nok0));
+  ev_rx_sync = sat8(st.rx_sync - sync0);
+  ev_rx_bad_rssi = rx_bad_rssi_max;
   if (!rx || k == PROBE_EV_CONTACT) return k;
   const bool frm = k == PROBE_EV_RX_FRAME;
   st.rx_win++;
@@ -928,12 +977,10 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     }
     const uint32_t ds = st.rx_sync - sync0, db = st.rx_bad - bad0;
     log_push2(LOG_K_SNIFF, NULL, (frm ? 1u : 0u) | (db > 0xFFu ? 0xFFu : db) << 8 | (ds > 0xFFFFu ? 0xFFFFu : ds) << 16,
-              (uint32_t)(uint8_t)win_rssi_min | (uint32_t)(uint8_t)win_rssi_max << 8 | (uint32_t)win_rssi_n << 16, 0u);
+              (uint32_t)(uint8_t)win_rssi_min | (uint32_t)(uint8_t)win_rssi_max << 8 | (uint32_t)win_rssi_n << 16,
+              win_rssi_drop);
 #endif
   }
-#if !BOARD_RX_DIAG
-  (void)sync0; (void)bad0;
-#endif
   return k;
 }
 
@@ -1779,6 +1826,11 @@ static void make_event(probe_event_t *ev, probe_ev_kind_t kind, bool frame) {
   ev->rx = frame ? rx_frame : NULL;
   ev->rx_len = frame ? (uint8_t)(rx_frame[0] + 1u) : 0u;
   ev->rssi = frame ? rx_rssi : (int8_t)LINK_RSSI_NONE;
+  /* The receiver counts of the RX action that ended (do_radio()), for the RX quality counts. */
+  const bool rx_end = kind == PROBE_EV_RX_FRAME || kind == PROBE_EV_RX_TIMEOUT;
+  ev->rx_bad = rx_end ? ev_rx_bad : 0u;
+  ev->rx_sync = rx_end ? ev_rx_sync : 0u;
+  ev->rx_bad_rssi = rx_end ? ev_rx_bad_rssi : (int8_t)LINK_RSSI_NONE;
 }
 
 static void execute(const probe_action_t *a, probe_event_t *ev) {
@@ -1936,7 +1988,82 @@ static bool noted_trial;  /* a deferred trial still unconfirmed (set at the star
 #if BOARD_BOOT_HELLO_S
 static bool noted_hello;  /* the boot HELLO phase runs */
 #endif
-static void log_note_mode(void) {
+#if BOARD_RX_DIAG
+/* Link event lines (LOG_K_LINK, aux 0 lost, 1 up; value = the link_ev slot), from the core's RX
+   quality counts after every step: "lost" when the probe sniffed on its own (an unanswered
+   check-in, probe_rxq()->losses), "up" when it linked. Two slots: printed within a sleep. The
+   counts are those since the last stats snapshot (rq_last, also the base of the stats lines).
+   "down" is measured on the 64-bit RTC between the records, so it has no reach limit. */
+typedef struct {
+  uint32_t ms;                /* lost: age of the last reply; up: time to the first reply (last_gap_us) */
+  uint32_t down_s;            /* up: since the previous loss record (down_known) */
+  uint16_t down_ms;
+  bool down_known;
+  int8_t rssi;                /* the last station frame for this probe */
+  uint16_t win, ok, bad, sil;
+} link_ev_t;
+static link_ev_t link_ev[2];
+static uint8_t link_ev_next;
+static uint64_t link_lost_rtc;
+static bool link_lost_seen;
+static uint8_t noted_losses;
+static bool noted_up;
+static struct { uint16_t win, ok, bad, silent; uint8_t losses, checkins, links; } rq_last;  /* totals at the last snapshot */
+static void link_note(uint32_t now, bool up) {
+  const probe_rxq_t *q = probe_rxq(&core);
+  const uint64_t rtc = AONRTCCurrent64BitValueGet();
+  const uint8_t slot = link_ev_next;
+  link_ev_t *e = &link_ev[slot];
+  link_ev_next ^= 1u;
+  e->rssi = probe_last_rssi(&core);
+  e->win = (uint16_t)(q->win - rq_last.win); e->ok = (uint16_t)(q->ok - rq_last.ok);
+  e->bad = (uint16_t)(q->bad - rq_last.bad); e->sil = (uint16_t)(q->silent - rq_last.silent);
+  if (up) {
+    e->ms = q->last_gap_us / 1000u;
+    e->down_known = link_lost_seen;
+    if (link_lost_seen) {
+      const uint64_t d = rtc - link_lost_rtc;
+      e->down_s = (uint32_t)(d >> 32);
+      e->down_ms = (uint16_t)((((uint64_t)(uint32_t)d) * 1000u) >> 32);
+    }
+  } else {
+    const int32_t age = (int32_t)(now - q->last_ok_us);
+    e->ms = age > 0 ? (uint32_t)age / 1000u : 0u;
+    link_lost_rtc = rtc;
+    link_lost_seen = true;
+  }
+  log_push_at(rtc, LOG_K_LINK, NULL, slot, 0u, up ? 1u : 0u);
+}
+static void log_link_rssi(int8_t v) { if (v == RSSI_NONE) log_str("none"); else log_sd(v); }
+/* "link lost: no reply <s.mmm> s, rssi <dBm|none>, win <n> ok <n> bad <n> sil <n>"
+   "link up: down <s.mmm|-> s, first reply <s.mmm> s, rssi <dBm>, win <n> ok <n> bad <n> sil <n>" */
+static void log_link(const log_rec_t *r) {
+  const link_ev_t *e = &link_ev[r->value & 1u];
+  if (r->aux) {
+    log_str("link up: down ");
+    if (e->down_known) log_sms(e->down_s, e->down_ms);
+    else log_str("-");
+    log_str(" s, first reply ");
+  } else {
+    log_str("link lost: no reply ");
+  }
+  log_sms(e->ms / 1000u, e->ms % 1000u);
+  log_str(" s, rssi "); log_link_rssi(e->rssi);
+  log_kd(", win ", e->win); log_kd(" ok ", e->ok); log_kd(" bad ", e->bad); log_kd(" sil ", e->sil);
+}
+#endif
+static void log_note_mode(uint32_t now) {
+#if BOARD_RX_DIAG
+  if (probe_rxq(&core)->losses != noted_losses) {
+    noted_losses = probe_rxq(&core)->losses;
+    link_note(now, false);
+  }
+  const bool up = probe_linked(&core);
+  if (up && !noted_up) link_note(now, true);
+  noted_up = up;
+#else
+  (void)now;
+#endif
 #if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
   if (noted_trial && !probe_trial(&core)) {  /* the deferred confirmation was written */
     noted_trial = false;
@@ -2156,8 +2283,12 @@ static void log_boot_diag(void) {
    for the fields; every line fits with a boot count below 10^6, per-interval counts below 10^5
    (wfi 10^6; guard, due and sw_guard 10^3, one per guard period), rescue below 10^5, skip below
    10^4 and a radio start below 1 s (tests/verify_mkimage.py checks it with large totals). */
-/* With BOARD_RX_DIAG four more lines: receiver counts, sniff windows and RSSI, temperature. */
-#define LOG_STATS_LINES (BOARD_RX_DIAG ? 13u : 9u)
+/* With BOARD_RX_DIAG eight more lines: receiver counts, sniff windows and RSSI, temperature, and
+   the core's RX quality counts of the station's replies (rq_*: reply windows ended, with a valid
+   reply, with rejected entries, silent; unanswered check-ins and check-ins; the RSSI of the valid
+   replies and the highest of the rejected entries; the longest gap without a valid reply in the
+   interval and since boot, links), all per interval except gap_ms's second value. */
+#define LOG_STATS_LINES (BOARD_RX_DIAG ? 17u : 9u)
 static struct {
   stats_t s;  /* per interval */
   uint32_t up, skip, rescues, due, guard, pwrctl, stack;
@@ -2166,6 +2297,9 @@ static struct {
 #if BOARD_RX_DIAG
   int32_t temp;                /* chip temperature at the snapshot, degrees C (BATMON) */
   int8_t rssi_min, rssi_max;   /* RSSI extremes of the RX-only windows of the interval */
+  probe_rxq_ivl_t rq;          /* the core's RX quality extremes of the interval */
+  uint16_t rq_win, rq_ok, rq_bad, rq_sil;
+  uint8_t rq_loss, rq_chk, rq_link;
 #endif
 } snap;
 static stats_t st_last;               /* the totals at the last snapshot */
@@ -2208,6 +2342,16 @@ static void stats_snapshot(uint32_t up) {
   st_rssi_min = st_rssi_max = RSSI_NONE;
   rx_dump_bad_left = RX_DUMP_BAD;
   rx_dump_ok_left = RX_DUMP_OK;
+  /* RX quality: the extremes from the core (restarted there), the counts as wrap-safe
+     differences of its totals against those of the last snapshot. */
+  probe_rxq_interval(&core, rtc_to_us(rtc), &snap.rq);
+  const probe_rxq_t *q = probe_rxq(&core);
+  snap.rq_win = (uint16_t)(q->win - rq_last.win); snap.rq_ok = (uint16_t)(q->ok - rq_last.ok);
+  snap.rq_bad = (uint16_t)(q->bad - rq_last.bad); snap.rq_sil = (uint16_t)(q->silent - rq_last.silent);
+  snap.rq_loss = (uint8_t)(q->losses - rq_last.losses); snap.rq_chk = (uint8_t)(q->checkins - rq_last.checkins);
+  snap.rq_link = (uint8_t)(q->links - rq_last.links);
+  rq_last.win = q->win; rq_last.ok = q->ok; rq_last.bad = q->bad; rq_last.silent = q->silent;
+  rq_last.losses = q->losses; rq_last.checkins = q->checkins; rq_last.links = q->links;
 #endif
   stats_pending = LOG_STATS_LINES;
   for (uint8_t i = 0; i < LOG_STATS_LINES; ++i) log_push_at(rtc, LOG_K_STATS, NULL, 0u, 0u, i);
@@ -2239,10 +2383,21 @@ static void log_stats_line(uint8_t line) {
     case 9: log_kd("rx_win=", s->rx_win); log_kd(" rx_frm=", s->rx_frm); log_kd(" rx_bad=", s->rx_bad); break;
     case 10: log_kd("rx_fgn=", s->rx_fgn); log_kd(" rx_sync=", s->rx_sync); log_kd(" rx_stop=", s->rx_stop); break;
     case 11: log_kd("snf_win=", s->snf_win); log_kd(" snf_frm=", s->snf_frm); log_str(" temp="); log_sd(snap.temp); break;
-    default:  /* "none": no RSSI reading in an RX-only window this interval */
+    case 12:  /* "none": no RSSI reading in an RX-only window this interval */
       log_str("snf_rssi=");
       if (snap.rssi_min == RSSI_NONE) log_str("none");
       else { log_sd(snap.rssi_min); log_str("/"); log_sd(snap.rssi_max); }
+      break;
+    case 13: log_kd("rq_win=", snap.rq_win); log_kd(" rq_ok=", snap.rq_ok); log_kd(" rq_bad=", snap.rq_bad); break;
+    case 14: log_kd("rq_sil=", snap.rq_sil); log_kd(" loss=", snap.rq_loss); log_kd(" chk=", snap.rq_chk); break;
+    case 15:  /* "none": no valid reply / no rejected entry this interval */
+      log_str("rq_rssi=");
+      if (snap.rq.rssi_min == RSSI_NONE) log_str("none");
+      else { log_sd(snap.rq.rssi_min); log_str("/"); log_sd(snap.rq.rssi_avg); log_str("/"); log_sd(snap.rq.rssi_max); }
+      log_str(" bad_rssi="); log_link_rssi(snap.rq.bad_rssi);
+      break;
+    default:  /* the longest time without a valid reply: this interval / since boot (an ongoing gap included) */
+      log_kd("gap_ms=", snap.rq.gap_us / 1000u); log_kd("/", snap.rq.gap_boot_us / 1000u); log_kd(" link=", snap.rq_link);
       break;
 #endif
   }
@@ -2284,11 +2439,11 @@ static void test_reset_poll(void) {
 #endif
 #define LOG_BOOT(r) log_boot(r)
 #define LOG_BOOT_DIAG() log_boot_diag()
-#define LOG_NOTE_MODE() log_note_mode()
+#define LOG_NOTE_MODE(now) log_note_mode(now)
 #else
 #define LOG_BOOT(r) ((void)0)
 #define LOG_BOOT_DIAG() ((void)0)
-#define LOG_NOTE_MODE() ((void)0)
+#define LOG_NOTE_MODE(now) ((void)0)
 #endif
 
 /* Once a minute, at the start of a sleep the core has scheduled with room to spare (app_step):
@@ -2381,7 +2536,7 @@ static void app_step(probe_event_t *ev) {
   boot_awake_poll();
   const probe_action_t *a = probe_step(&core, ev);
   LOG_STEP(ev, a, &core);
-  LOG_NOTE_MODE();
+  LOG_NOTE_MODE(ev->now_us);
   /* The minute's journal and stats work (minute_poll()) and the recorded event lines run only
      at the start of a sleep the core has already scheduled, with room to spare and no contact
      edge waiting: the wake time is absolute, so the sleep absorbs them. Anywhere else a line

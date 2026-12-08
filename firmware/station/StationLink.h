@@ -4,9 +4,11 @@
 // tests/station_link_wasm.cpp.
 //
 // Event interface. The platform executes the returned action at once:
-//   feed(frame, n, endUs, rssi)  a packet ended at endUs (n = 0: discarded or unreadable).
+//   feed(frame, n, endUs, rssi[, lqi])  a packet ended at endUs (n = 0: discarded or unreadable).
 //                                Returns the reply to transmit at once (it must start by
-//                                Action::replyBy, else drop it and call txDone()), or RECEIVE.
+//                                Action::replyBy, else drop it, call txDone() and
+//                                replyDropped()), or RECEIVE. lastFeed tells OK / foreign / bad /
+//                                discarded (the radio task keeps a few bad frames for the log).
 //   sync(now)                    a sync word arrived: a packet is being received.
 //   txDone(now)                  the transmission started by the last TRANSMIT ended.
 //   poll(now)                    timers. Returns a WAKE to transmit now, or RECEIVE.
@@ -78,6 +80,10 @@ struct Config {
   // Protocol 4 features: DIRECTIVE, LINK_R_QUERY and the parameter hold of READY. false =
   // behave like a protocol 3 station (the tests model an older station with it).
   bool directives = true;
+  // Protocol 5: how often the station asks a probe that advertises LINK_P_RXQ for its RX quality
+  // block (LINK_R_RXQ in an ACK, repeated until a block arrives; at once after a relink). 0 =
+  // never: behave like a protocol 4 station.
+  uint32_t rxqPeriodUs = 10000000u;
 };
 
 constexpr uint32_t LATENCY_MIN_US = 1000, LATENCY_MAX_US = 60000;
@@ -138,6 +144,105 @@ struct Stats {
   uint32_t checkins = 0;     // status tails with LINK_P_CHECKIN (the probe asked before sniff)
   uint32_t oneWay = 0;       // ... while we were hearing it: our replies had not reached it for a link timeout
   uint32_t queries = 0;      // ACKs with LINK_R_QUERY
+  // Link metrics (totals since start; per-minute values in Link::cur / Link::last).
+  uint32_t discarded = 0;    // packet ends without a readable packet (part of framesBad)
+  uint32_t seqLost = 0;      // frames of the paired probe missing from its sequence numbers (gaps <= SEQ_GAP_MAX)
+  uint32_t seqJumps = 0;     // ... larger jumps (not counted as lost)
+  uint32_t relinks = 0;      // links after a loss (the first link since start is none)
+  uint32_t windowsHeard = 0; // accepted frames with a reply window (ACKWIN) or OTA_REQ
+  uint32_t replies = 0;      // replies built
+  uint32_t repliesDropped = 0;  // ... not sent: decided too late, replaced in the same drain, or a failed TX
+  uint32_t rxqPolls = 0;     // ACKs with LINK_R_RXQ
+  uint32_t rxqReports = 0;   // RX quality blocks received
+  uint32_t gapMaxUs = 0;     // longest gap between two frames of the paired probe while linked
+  // The probe's reports decomposed (sums of the differences between reports, see Link::report()):
+  // its reply windows, the windows we heard and answered, its valid replies and the rest.
+  uint32_t probeWin = 0, probeHeard = 0, probeSent = 0, probeOk = 0, probeBad = 0, probeSilent = 0;
+  uint32_t upLost = 0, notSent = 0, downLost = 0;
+};
+
+// ---- Link metrics -----------------------------------------------------------------------------
+constexpr uint8_t LQI_NONE = 0xFF;           // CC1101 LQI is 7 bits, lower is better
+enum FeedResult : uint8_t { FEED_OK = 0, FEED_FOREIGN = 1, FEED_BAD = 2, FEED_DISCARDED = 3 };
+constexpr uint8_t SEQ_GAP_MAX = 64;          // a larger sequence gap is a jump, not a loss
+enum LossCause : uint8_t { LOSS_SILENT = 0, LOSS_CHECKIN = 1, LOSS_SLEEP = 2, LOSS_RESTART = 3 };
+// Ages of the last report, loss and relink saturate here: poll() keeps their times within the
+// 2^31 us reach of a difference.
+constexpr uint32_t AGE_MAX_US = 1800000000u;
+
+// One station window (the sketch closes one a minute, Link::closeWindow()): what the station
+// heard of the paired probe, and the probe's RX quality reports that arrived in it.
+struct LinkWindow {
+  uint32_t startUs = 0, durUs = 0;
+  uint32_t frames = 0;       // accepted frames of the paired probe
+  uint32_t foreign = 0, bad = 0, discarded = 0;
+  uint32_t seqLost = 0;      // frames missing from the paired probe's sequence
+  int8_t rssiMin = LINK_RSSI_NONE, rssiMax = LINK_RSSI_NONE;
+  int32_t rssiSum = 0;
+  uint32_t rssiN = 0;
+  uint8_t lqiBest = LQI_NONE, lqiWorst = LQI_NONE;  // CC1101 LQI: lower is better
+  uint32_t lqiSum = 0, lqiN = 0;
+  int8_t badRssiMax = LINK_RSSI_NONE;  // highest RSSI of the bad frames
+  uint32_t gapMaxUs = 0;     // longest gap between frames of the paired probe while linked
+  uint32_t losses = 0, relinks = 0, polls = 0, reports = 0;
+  // The probe's reports (sums of the differences between consecutive reports, see Link::report()).
+  uint32_t pWin = 0, pHeard = 0, pSent = 0, pOk = 0, pBad = 0, pSilent = 0, pUpLost = 0, pNotSent = 0, pDownLost = 0;
+  int8_t pRssiMin = LINK_RSSI_NONE, pRssiMax = LINK_RSSI_NONE;
+  int32_t pRssiSumW = 0;     // average RSSI of the probe's valid replies, weighted by their count
+  uint32_t pRssiW = 0;
+  int8_t pBadRssi = LINK_RSSI_NONE;
+  uint16_t pGapMax = 0;      // LINK_RXQ_GAP_UNIT_US units
+  uint32_t pLosses = 0, pCheckins = 0, pLinks = 0;
+};
+// The radio task's window (Cc1101::StationRadio::closeWindow()), plain so the text code needs no
+// template.
+struct RadioWindow {
+  uint32_t syncs = 0;        // GDO0 rising edges (our own frames included)
+  uint32_t txFrames = 0;     // our frames that went out (received syncs = syncs - txFrames)
+  uint32_t pkts = 0, skips = 0, rxErrors = 0;  // readPacket(): packets, RX_SKIP, RX_ERROR
+  uint32_t badId = 0;        // bad frames whose bytes 2..5 are the paired id: corrupted probe frames
+  int8_t freqMin = 127, freqMax = -128, freqLast = 0;  // FREQEST of the first frame of each drain
+  bool freqAny = false;
+  int8_t noiseMin = 127, noiseMax = -128;  // noise floor samples (dBm)
+  int32_t noiseSum = 0;
+  uint32_t noiseN = 0;
+};
+// A bad frame as received (Cc1101::StationRadio keeps a few per window for the log).
+struct BadFrame {
+  uint32_t atUs = 0;
+  int8_t rssi = LINK_RSSI_NONE;
+  uint8_t lqi = LQI_NONE;
+  uint8_t n = 0;             // bytes in f (f[0] = length byte)
+  bool idMatch = false;      // bytes 2..5 are the paired id
+  uint8_t f[LINK_FRAME_MAX] = {};
+};
+// The probe's last RX quality block and our own counts when it arrived.
+struct ProbeRx {
+  bool known = false;        // a block arrived since the probe last restarted (or since start)
+  bool baseline = false;     // the next block can be compared with this one
+  link_rxq_t last = {};
+  uint32_t atUs = 0;         // end of the frame that carried it
+  uint32_t heard = 0, sent = 0;  // Stats::windowsHeard and replies sent, before that frame
+};
+// The last READY loss (poll()) and the last relink (feed()).
+struct LossRecord {
+  bool known = false;
+  uint32_t atUs = 0, lastRxUs = 0;
+  int8_t rssi = LINK_RSSI_NONE;
+  uint8_t lqi = LQI_NONE, lastType = 0, flags = 0, seq = 0, cause = LOSS_SILENT;
+  uint32_t frames = 0, seqLost = 0, bad = 0;   // the station window up to the loss
+  uint32_t pOk = 0, pWin = 0, pBad = 0, pSilent = 0;  // the probe's reports in that window
+  uint32_t wakes = 0;        // Stats::wakes at the loss
+};
+struct RelinkRecord {
+  bool known = false;
+  uint32_t atUs = 0;
+  uint8_t type = 0;          // the first frame after the loss
+  bool restarted = false;    // a HELLO without a tail or with LINK_P_BOOT
+  uint8_t resetReason = 0;
+  int8_t rssi = LINK_RSSI_NONE;
+  uint8_t lqi = LQI_NONE;
+  uint32_t wakes = 0;        // WAKE frames sent since the loss
 };
 
 // The operator's desired parameter set, one fixed-size versioned NVS blob (namespace
@@ -255,6 +360,7 @@ struct ProbeInfo {
   uint8_t proto = 0;          // protocol from the last HELLO (0: no HELLO since start)
   uint16_t batteryMv = 0;
   int8_t rssi = LINK_RSSI_NONE;       // last probe frame, measured by the station
+  uint8_t lqi = LQI_NONE;             // ... its CC1101 LQI (7 bits, lower is better)
   int8_t probeRssi = LINK_RSSI_NONE;  // last station frame, as reported by the probe
   // Protocol 4: the last status tail (tailKnown), or the probe is known to have none
   // (oldKnown: a HELLO without it, a frame without RFLAGS, or QUERY_MAX unanswered queries).
@@ -445,6 +551,16 @@ class Link {
   Inflight inflight;
   uint8_t nextId = 1;            // next dir_id; seeded from the probe's report, never 0 or its last id
   bool idSeeded = false;
+  // Link metrics (docs/probe-link.md, "Link metrics"): per-frame counts in feed() (O(1), no I/O),
+  // the probe's RX quality reports (protocol 5), the last loss and relink. The sketch closes a
+  // window a minute (closeWindow()) and prints the text of LinkStatsText.h.
+  LinkWindow cur, last;          // the window running / the last one closed
+  uint32_t windowStartUs = 0;
+  uint8_t lastFeed = FEED_OK;    // verdict of the last feed() (FeedResult)
+  ProbeRx prx;
+  LossRecord lastLoss;
+  RelinkRecord lastRelink;
+  bool rxqWant = false;          // ask in every ACK until a block arrives (set at a relink)
 
   void begin(const Config &c = Config()) {
     *this = Link();
@@ -619,25 +735,36 @@ class Link {
   }
 
   // ---- Radio events -------------------------------------------------------------------
-  const Action &feed(const uint8_t *f, size_t n, uint32_t endUs, int8_t rssi) {
+  // lqi: the CC1101 LQI of the packet (LQI_NONE where unknown). Sets lastFeed.
+  const Action &feed(const uint8_t *f, size_t n, uint32_t endUs, int8_t rssi, uint8_t lqi = LQI_NONE) {
     act.kind = RECEIVE; act.len = 0;
     rxHold = false;
     link_msg_t m;
-    if (!f || !n || !link_decode(f, n, &m)) { ++stats.framesBad; return act; }
-    if (!link_from_probe(m.type)) { otherStation(m, endUs); ++stats.foreign; return act; }
-    if (!accept(m)) { ++stats.foreign; return act; }
+    if (!f || !n) { ++stats.framesBad; ++stats.discarded; ++cur.discarded; lastFeed = FEED_DISCARDED; return act; }
+    if (!link_decode(f, n, &m)) {
+      ++stats.framesBad; ++cur.bad; lastFeed = FEED_BAD;
+      if (rssi > cur.badRssiMax) cur.badRssiMax = rssi;
+      return act;
+    }
+    lastFeed = FEED_FOREIGN;
+    if (!link_from_probe(m.type)) { otherStation(m, endUs); ++stats.foreign; ++cur.foreign; return act; }
+    if (!accept(m)) { ++stats.foreign; ++cur.foreign; return act; }
+    lastFeed = FEED_OK;
     ++stats.framesOk;
     // After READY dropped (no frame for readyTimeoutUs) trig_count is not compared with
     // the old value: the probe may have restarted from 0 with its HELLO lost in a WAKE
     // collision, and a closure missed while unlinked is stale anyway (READY was low).
     const bool fresh = !linked(endUs);
+    // A HELLO without the status tail (protocol 1-3) or with BOOT: the probe restarted.
+    const bool rebooted = m.type == LINK_T_HELLO && (!m.has_tail || (m.tail.pflags & LINK_P_BOOT));
+    frameMetrics(m, fresh, rebooted, endUs, rssi, lqi);
     otaAtFrame = otaState;  // before this frame's OTA bookkeeping (restart strikes ignore the update's reboot)
     hasRx = wasLinked = true;
     lastRxUs = endUs;
     wakingNow = false;  // any valid frame from the paired probe stops the WAKE cycle
     lastReplyQuiet = false;
     const uint8_t flags = f[1 + LINK_HEADER_LEN];  // every probe body starts with flags
-    probe.flags = flags; probe.rssi = rssi; probe.lastType = m.type;
+    probe.flags = flags; probe.rssi = rssi; probe.lqi = lqi; probe.lastType = m.type;
     switch (m.type) {
       case LINK_T_HELLO: {
         const auto &h = m.u.hello;
@@ -696,6 +823,7 @@ class Link {
         if (flags & LINK_F_CONTACT) closeContact(endUs, false, 0);
         serviceHold(endUs, fresh);
         lateRelease(endUs);
+        ++stats.windowsHeard;
         otaRequest(m, endUs);
         return act;  // answered whether or not ACKWIN is set
       case LINK_T_OTA_RESULT:
@@ -709,7 +837,12 @@ class Link {
     // The probe left OTA mode without a result we heard (timeout, contact closure).
     if (otaState == OTA_TRANSFER && m.type != LINK_T_OTA_RESULT && !(flags & LINK_F_OTA)) otaState = OTA_IDLE;
     const bool boot = params(m, flags, endUs, fresh);
-    if (flags & LINK_F_ACKWIN) reply(m.type, m.seq, rssi, endUs, boot);
+    if (rebooted) prx = ProbeRx();  // its counters start again: the next block is a new baseline
+    if (m.has_rxq && (flags & LINK_F_RFLAGS)) report(m.rxq, endUs);
+    if (flags & LINK_F_ACKWIN) {
+      ++stats.windowsHeard;  // after the report (the probe counts only windows that ended before this frame)
+      reply(m.type, m.seq, rssi, endUs, boot);
+    }
     return act;
   }
 
@@ -735,8 +868,9 @@ class Link {
     if (lateTimer && reached(now, lateClearAt)) lateError = lateTimer = false;
     if (rxHold && reached(now, rxHoldUntil)) rxHold = false;
     directiveTimers(now);
+    metricTimers(now);
     const bool isLinked = linked(now);
-    if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; }
+    if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; noteLoss(now); }
     wasLinked = isLinked;
     if (hasRx && reached(now, lastRxUs + cfg.rewakeUs)) hasRx = false;
     if (txPending) {
@@ -841,6 +975,34 @@ class Link {
     forget();
   }
 
+  // ---- Link metrics ---------------------------------------------------------------------------
+  // Ends the running window at now: last = cur (with its start and length), cur starts again.
+  void closeWindow(uint32_t now) {
+    last = cur;
+    last.startUs = windowStartUs;
+    last.durUs = now - windowStartUs;
+    cur = LinkWindow();
+    windowStartUs = now;
+  }
+  // A reply feed() returned was not sent (decided too late, replaced in the same drain, or its
+  // transmission failed): the radio task tells, so the decomposition of the probe's reports
+  // (sent = replies - repliesDropped) stays right.
+  void replyDropped() { ++stats.repliesDropped; }
+  // The next ACK to the paired probe asks for its RX quality block: a protocol 5 probe (its tail
+  // carries LINK_P_RXQ), and no block yet, one asked for after a relink, or the last one at least
+  // rxqPeriodUs old. Repeated in every ACK until a block arrives: a lossy downlink is exactly when
+  // the report matters.
+  bool rxqWanted(uint32_t now) const {
+    return cfg.rxqPeriodUs && probe.tailKnown && (probe.tail.pflags & LINK_P_RXQ) &&
+           (rxqWant || !prx.known || since(now, prx.atUs) >= int32_t(cfg.rxqPeriodUs));
+  }
+  // Microseconds since the last RX quality block (saturating at AGE_MAX_US; 0 if none).
+  uint32_t reportAgeUs(uint32_t now) const { return prx.known ? ageOf(now, prx.atUs) : 0u; }
+  static uint32_t ageOf(uint32_t now, uint32_t t) {
+    const int32_t d = since(now, t);
+    return d <= 0 ? 0u : uint32_t(d) > AGE_MAX_US ? AGE_MAX_US : uint32_t(d);
+  }
+
  private:
   Action act;
   const uint8_t *bundle = nullptr;
@@ -861,11 +1023,116 @@ class Link {
   uint8_t otaAtFrame = OTA_IDLE;           // otaState when the frame being fed arrived
   bool bootRun = false;                    // HELLOs with BOOT since the probe last showed it heard us
   uint8_t bootSeq = 0;                     // ... seq of the last one
+  bool seqKnown = false;                   // seqLast: sequence number of the last frame of the paired probe
+  uint8_t seqLast = 0;
+  bool everLinked = false;                 // a frame of the paired probe since start (or pairing)
+  bool lastCheckin = false;                // the last frame carried a tail with LINK_P_CHECKIN
+  bool lastReplySleep = false;             // the last reply built was SLEEP
+
+  // ---- Link metrics -------------------------------------------------------------------------
+  // Every accepted frame of the paired probe, before lastRxUs moves: the window's frame, RSSI
+  // and LQI, the gap since the previous frame while linked, the sequence (a frame after a loss or
+  // a restart's HELLO starts it again), and a relink after a loss.
+  void frameMetrics(const link_msg_t &m, bool fresh, bool rebooted, uint32_t endUs, int8_t rssi, uint8_t lqi) {
+    ++cur.frames;
+    if (rssi != LINK_RSSI_NONE) {
+      if (!cur.rssiN || rssi < cur.rssiMin) cur.rssiMin = rssi;
+      if (!cur.rssiN || rssi > cur.rssiMax) cur.rssiMax = rssi;
+      cur.rssiSum += rssi; ++cur.rssiN;
+    }
+    if (lqi != LQI_NONE) {
+      if (!cur.lqiN || lqi < cur.lqiBest) cur.lqiBest = lqi;
+      if (!cur.lqiN || lqi > cur.lqiWorst) cur.lqiWorst = lqi;
+      cur.lqiSum += lqi; ++cur.lqiN;
+    }
+    if (!fresh) {
+      const uint32_t gap = endUs - lastRxUs;
+      if (gap > cur.gapMaxUs) cur.gapMaxUs = gap;
+      if (gap > stats.gapMaxUs) stats.gapMaxUs = gap;
+      if (seqKnown && !rebooted) {
+        const uint8_t d = uint8_t(m.seq - seqLast - 1u);
+        if (d <= SEQ_GAP_MAX) { stats.seqLost += d; cur.seqLost += d; }
+        else ++stats.seqJumps;
+      }
+    }
+    seqLast = m.seq; seqKnown = true;
+    lastCheckin = m.has_tail && (m.tail.pflags & LINK_P_CHECKIN);
+    if (fresh && everLinked) {  // the first link since start (or pairing) is not a relink
+      ++stats.relinks; ++cur.relinks;
+      lastRelink = RelinkRecord();
+      lastRelink.known = true; lastRelink.atUs = endUs; lastRelink.type = m.type; lastRelink.restarted = rebooted;
+      lastRelink.resetReason = m.type == LINK_T_HELLO ? m.u.hello.reset_reason : probe.resetReason;
+      lastRelink.rssi = rssi; lastRelink.lqi = lqi;
+      lastRelink.wakes = lastLoss.known ? stats.wakes - lastLoss.wakes : 0u;
+      rxqWant = true;  // what the probe saw of our replies before the loss
+    }
+    everLinked = true;
+  }
+  // poll() saw READY (the link) drop.
+  void noteLoss(uint32_t now) {
+    LossRecord &l = lastLoss;
+    l = LossRecord();
+    l.known = true; l.atUs = now; l.lastRxUs = lastRxUs;
+    l.rssi = probe.rssi; l.lqi = probe.lqi; l.lastType = probe.lastType; l.flags = probe.flags; l.seq = seqLast;
+    if (lastReplySleep || sleepMode) l.cause = LOSS_SLEEP;
+    else if (updating() || resetPending()) l.cause = LOSS_RESTART;
+    else if (lastCheckin) l.cause = LOSS_CHECKIN;  // the probe asked before sniffing: our answer did not reach it
+    else l.cause = LOSS_SILENT;
+    l.frames = cur.frames; l.seqLost = cur.seqLost; l.bad = cur.bad;
+    l.pOk = cur.pOk; l.pWin = cur.pWin; l.pBad = cur.pBad; l.pSilent = cur.pSilent;
+    l.wakes = stats.wakes;
+    ++cur.losses;
+  }
+  // Old times stay within reach of a difference (see the file comment).
+  void metricTimers(uint32_t now) {
+    if (prx.known && since(now, prx.atUs) > int32_t(AGE_MAX_US)) prx.atUs = now - AGE_MAX_US;
+    if (lastLoss.known && since(now, lastLoss.atUs) > int32_t(AGE_MAX_US)) lastLoss.atUs = now - AGE_MAX_US;
+    if (lastRelink.known && since(now, lastRelink.atUs) > int32_t(AGE_MAX_US)) lastRelink.atUs = now - AGE_MAX_US;
+  }
+  // An RX quality block of the paired probe (protocol 5), after params(). Its totals are compared
+  // with the previous block's, and with what we counted meanwhile: windows we heard (heard), replies
+  // that went out (sent). The probe counts only windows that ended before the frame that carries
+  // the block, and so do heardNow / sentNow here (this frame's window and reply come later). Per
+  // report: upLost = its windows we did not hear, notSent = heard but not answered in time,
+  // downLost = answered but not received as valid (bad + silent + other on its side). A block after
+  // a restart, with a counter that went back, or inconsistent, only sets the baseline.
+  void report(const link_rxq_t &q, uint32_t endUs) {
+    const uint32_t heardNow = stats.windowsHeard, sentNow = stats.replies - stats.repliesDropped;
+    const uint16_t dw = uint16_t(q.win - prx.last.win), dok = uint16_t(q.ok - prx.last.ok);
+    const uint16_t dbad = uint16_t(q.bad - prx.last.bad), dsil = uint16_t(q.silent - prx.last.silent);
+    const bool deltas = prx.baseline && dw <= 0x7FFFu && dok <= 0x7FFFu && dbad <= 0x7FFFu && dsil <= 0x7FFFu &&
+                        uint32_t(dok) + dbad + dsil <= dw;
+    if (deltas) {
+      const uint32_t dh = heardNow - prx.heard, ds = sentNow - prx.sent;
+      const uint32_t up = dw > dh ? dw - dh : 0u, ns = dh > ds ? dh - ds : 0u, down = ds > dok ? ds - dok : 0u;
+      cur.pWin += dw; cur.pHeard += dh; cur.pSent += ds; cur.pOk += dok; cur.pBad += dbad; cur.pSilent += dsil;
+      cur.pUpLost += up; cur.pNotSent += ns; cur.pDownLost += down;
+      stats.probeWin += dw; stats.probeHeard += dh; stats.probeSent += ds; stats.probeOk += dok;
+      stats.probeBad += dbad; stats.probeSilent += dsil; stats.upLost += up; stats.notSent += ns; stats.downLost += down;
+      cur.pLosses += uint8_t(q.losses - prx.last.losses);
+      cur.pCheckins += uint8_t(q.checkins - prx.last.checkins);
+      cur.pLinks += uint8_t(q.links - prx.last.links);
+      if (dok && q.rssi_avg != LINK_RSSI_NONE) { cur.pRssiSumW += int32_t(q.rssi_avg) * dok; cur.pRssiW += dok; }
+    }
+    // Extremes of the window over its blocks (a repeated block changes nothing).
+    if (q.rssi_min != LINK_RSSI_NONE) {
+      if (cur.pRssiMin == LINK_RSSI_NONE || q.rssi_min < cur.pRssiMin) cur.pRssiMin = q.rssi_min;
+      if (cur.pRssiMax == LINK_RSSI_NONE || q.rssi_max > cur.pRssiMax) cur.pRssiMax = q.rssi_max;
+    }
+    if (q.bad_rssi > cur.pBadRssi) cur.pBadRssi = q.bad_rssi;
+    if (q.gap > cur.pGapMax) cur.pGapMax = q.gap;
+    prx.known = prx.baseline = true;
+    prx.last = q; prx.atUs = endUs; prx.heard = heardNow; prx.sent = sentNow;
+    rxqWant = false;
+    ++stats.rxqReports; ++cur.reports;
+  }
 
   void forget() {
     probe = ProbeInfo();
     hasRx = false;
     touchKnown = false;
+    prx = ProbeRx();
+    seqKnown = everLinked = rxqWant = lastCheckin = lastReplySleep = false;
     contactState = tripPending = holding = tripRecent = holdRun = false;
     lateTimer = false;  // a late-trip error stays; its wait restarts at the next frame showing the contact open
     if (otaState != OTA_DONE && otaState != OTA_FAILED) otaState = OTA_IDLE;
@@ -1207,6 +1474,7 @@ class Link {
     act.kind = TRANSMIT;
     txPending = true; txWake = wake; txStartUs = now;
     act.replyBy = wake ? now : replyDeadline(now, probeType);
+    if (!wake) ++stats.replies;
   }
 
   // ---- Contact --------------------------------------------------------------------------
@@ -1306,11 +1574,13 @@ class Link {
     const bool resetWaits = eligible && boot && slot[SLOT_RESET].state == SL_PENDING;
     int pending = -1;
     for (uint8_t i = 0; eligible && !resetWaits && pending < 0 && i < SLOTS; ++i) if (slot[i].state == SL_PENDING) pending = i;
+    lastReplySleep = false;
     if (pending >= 0) {
       sendSlot(uint8_t(pending));
     } else if (sleepMode && !resetWaits && !awakeOverride()) {
       act.len = uint8_t(link_encode_sleep(act.frame, pairedId, seq++, LINK_SLEEP_COMMAND));
       ++stats.sleeps;
+      lastReplySleep = true;
     } else if (!resetWaits && offerWanted()) {
       offer();
     } else if (eligible && !resetWaits && pushWanted()) {
@@ -1325,6 +1595,7 @@ class Link {
           rflags |= LINK_R_QUERY;
           ++probe.queries; ++stats.queries;
         }
+        if (rxqWanted(now)) { rflags |= LINK_R_RXQ; ++stats.rxqPolls; ++cur.polls; }  // protocol 5
       }
       act.len = uint8_t(link_encode_ack_flags(act.frame, pairedId, seq++, rssi, ackSeq, rflags));
       ++stats.acks;
@@ -1355,6 +1626,7 @@ class Link {
   // restart as long as the bundle is armed again.
   void otaRequest(const link_msg_t &m, uint32_t now) {
     const auto &r = m.u.ota_req;
+    lastReplySleep = false;
     if (!bundle) sendAbort(LINK_ABORT_NO_IMAGE);
     else if (!armed) sendAbort(LINK_ABORT_CANCELLED);
     else if (r.slot != inactiveSlot(r.flags) || r.fw_version != info.fw_version || r.offset >= info.size[r.slot])

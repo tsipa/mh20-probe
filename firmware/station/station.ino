@@ -37,6 +37,7 @@
 #include "DisplayPanel.h"
 #include "ServiceWeb.h"
 #include "ProbeParamText.h"
+#include "LinkStatsText.h"
 
 constexpr int PIN_SCK = 18, PIN_MISO = 19, PIN_MOSI = 23, PIN_CS = 5;
 constexpr int PIN_GDO0 = 26; // IOCFG0 = 0x06: high from sync word to end of packet
@@ -152,6 +153,10 @@ uint32_t savedCfgGeneration = 0, cfgSavedAtMs = 0, seenEventGeneration = 0;
 constexpr uint32_t CFG_RETRY_MS = 10000;
 bool serviceShown = false;  // service mode reported to the probe (LINK_R_SERVICE)
 uint16_t framesPerSecond = 0;
+// Link metrics (LinkStatsText.h): loop() closes a window every LINK_WINDOW_MS (the link's and the
+// radio task's) and prints two lines; lastRadio is the radio task's last closed window.
+constexpr uint32_t LINK_WINDOW_MS = 60000;
+StationLink::RadioWindow lastRadio;
 
 // Reset note (unchanged from firmware/probe_rx). Power-on leaves the GPIOs high
 // impedance. A panic or software restart is only a CPU reset: the GPIO output registers
@@ -523,6 +528,10 @@ String statusJson() {
   static char params[2048];
   ProbeParamText::Out p(params, sizeof(params));
   ProbeParamText::json(p, st, now);
+  // Link metrics of the last minute, totals, the probe's last RX quality report, the last loss.
+  static char metrics[1536];
+  ProbeParamText::Out m(metrics, sizeof(metrics));
+  LinkStatsText::json(m, st, lastRadio, now);
   return String("{\"state\":\"") + stateLabel(stationState(st, now, radioAlive)) + "\",\"paired\":" + (st.paired ? "true" : "false") +
     ",\"wifi\":\"" + StationService::phaseName(ServiceWeb::policy.phase) + "\",\"serviceLeft\":" +
     String((ServiceWeb::policy.idleLeftMs(millis()) + 999) / 1000) +
@@ -539,7 +548,7 @@ String statusJson() {
     ",\"lateError\":" + (st.lateError ? "true" : "false") + ",\"lateLeft\":" + String((st.lateLeftUs(now) + 999999u) / 1000000u) +
     ",\"touches\":[" + String(st.touches.bins[0]) + "," + String(st.touches.bins[1]) + "," + String(st.touches.bins[2]) + "," +
     String(st.touches.bins[3]) + "," + String(st.touches.bins[4]) + "],\"shortest\":" +
-    jsonNumber(st.touches.shortestMs, st.touches.total() != 0) + params + "}";
+    jsonNumber(st.touches.shortestMs, st.touches.total() != 0) + params + metrics + "}";
 }
 
 void printProbeStatus() {
@@ -566,20 +575,25 @@ void printProbeStatus() {
   Serial.printf("Radio task=%s errors=%lu rx_errors=%lu overruns=%lu reconfigs=%lu late_replies=%lu calibrations=%lu",
                 radioOk && radioAlive ? "running" : "stopped", (unsigned long)radio.radioErrors, (unsigned long)radio.rxErrors, (unsigned long)radio.overruns,
                 (unsigned long)radio.reconfigs, (unsigned long)radio.lateReplies, (unsigned long)radio.calibrations);
-  // Probe frequency offset seen by the receiver since the last status (FREQEST, 1.587 kHz per
-  // step at 26 MHz; the probe's narrower filter loses the station first when it grows).
-  int8_t fl, fmin, fmax;
+  // Probe frequency offset seen by the receiver (FREQEST, 1.587 kHz per step at 26 MHz; the
+  // probe's narrower filter loses the station first when it grows): the last value, and the
+  // min/max of the last station minute (lastRadio, closed by loop()).
+  int8_t fl;
+  bool fknown;
   portENTER_CRITICAL(&linkLock);
-  const bool fany = radio.takeFreq(fl, fmin, fmax);
+  fl = radio.freqLast;
+  fknown = radio.freqKnown;
   const uint32_t calAge = radio.secondsSinceCal();
   portEXIT_CRITICAL(&linkLock);
-  auto khz = [](int8_t v) { return (int(v) * 1587 + (v >= 0 ? 500 : -500)) / 1000; };
   Serial.printf(" last_cal=%lus", (unsigned long)calAge);
   if (STATION_PREAMBLE_BYTES != LINK_PREAMBLE_BYTES) Serial.printf(" preamble=%u", unsigned(STATION_PREAMBLE_BYTES));
   if (STATION_PA != Cc1101::PA_10DBM) Serial.printf(" pa=0x%02X", unsigned(STATION_PA));
   Serial.printf(" fsctrl0=%d", int(STATION_FREQOFF));
-  if (fany) Serial.printf(" freq_off=%d kHz (min %d max %d)\n", khz(fl), khz(fmin), khz(fmax));
-  else Serial.println(" freq_off=none");
+  if (!fknown) Serial.println(" freq_off=none");
+  else if (lastRadio.freqAny)
+    Serial.printf(" freq_off=%d kHz (last minute min %d max %d)\n", LinkStatsText::khz(fl), LinkStatsText::khz(lastRadio.freqMin),
+                  LinkStatsText::khz(lastRadio.freqMax));
+  else Serial.printf(" freq_off=%d kHz\n", LinkStatsText::khz(fl));
   if (st.hasBundle()) Serial.printf("Update bundle %08lX", static_cast<unsigned long>(st.bundleVersion()));
   else Serial.print("No update bundle");
   Serial.printf(" armed=%d state=%s progress=%lu/%lu last=%s offers=%lu data=%lu aborts=%lu ok=%lu failed=%lu\n",
@@ -609,6 +623,11 @@ void printProbeStatus() {
   ProbeParamText::Out o(line, sizeof(line));
   ProbeParamText::statusLine(o, st, now);
   Serial.println(line);
+  // Link metrics (LinkStatsText.h): the last minute, totals, the probe's last report, loss, relink.
+  static char metrics[1280];
+  ProbeParamText::Out m(metrics, sizeof(metrics));
+  LinkStatsText::statusLines(m, st, lastRadio, now);
+  Serial.println(metrics);
 }
 
 // Probe parameter and directive commands (`probe config ...`, `probe reset`, `probe awake ...`,
@@ -717,6 +736,65 @@ bool probeCommand(const char *line) {
     default: break;
   }
   return true;
+}
+
+// Link metrics on Serial (LinkStatsText.h), from loop() with its snapshot st taken at now: the loss
+// and relink lines when they happen, the bad frames the radio task kept (at most BAD_DUMPS a
+// window), and every LINK_WINDOW_MS the window closes (link and radio task, under the lock) and two
+// lines follow (LINKSTATS, and PROBERX once the probe has sent a report). The 1 s state line stays
+// as it is: bench tools parse it.
+void printLinkMetrics(const StationLink::Link &st, uint32_t now) {
+  static uint32_t windowAtMs = 0, badSeen = 0, seenLosses = 0, seenRelinks = 0, lossAtMs = 0;
+  static bool lossSeen = false;
+  static char text[640];
+  const uint32_t tS = millis() / 1000u;
+  if (st.stats.losses != seenLosses) {
+    seenLosses = st.stats.losses;
+    lossAtMs = millis() - st.cfg.readyTimeoutUs / 1000u;  // the last frame: READY dropped readyTimeoutUs later
+    lossSeen = true;
+    int8_t freq;
+    bool freqKnown;
+    portENTER_CRITICAL(&linkLock);
+    freq = radio.freqLast;
+    freqKnown = radio.freqKnown;
+    portEXIT_CRITICAL(&linkLock);
+    ProbeParamText::Out o(text, sizeof(text));
+    LinkStatsText::lossLine(o, st, now, tS, freqKnown, freq);
+    Serial.println(text);
+  }
+  if (st.stats.relinks != seenRelinks) {
+    seenRelinks = st.stats.relinks;
+    ProbeParamText::Out o(text, sizeof(text));
+    LinkStatsText::relinkLine(o, st, tS, lossSeen ? int32_t(millis() - lossAtMs) : -1);
+    Serial.println(text);
+  }
+  for (uint32_t i = 0; i < Cc1101::BAD_DUMPS; ++i) {
+    StationLink::BadFrame b;
+    portENTER_CRITICAL(&linkLock);
+    const bool got = radio.takeBad(badSeen, b);
+    portEXIT_CRITICAL(&linkLock);
+    if (!got) break;
+    ProbeParamText::Out o(text, sizeof(text));
+    LinkStatsText::badFrameLine(o, b, tS);
+    Serial.println(text);
+  }
+  if (millis() - windowAtMs < LINK_WINDOW_MS) return;
+  windowAtMs = millis();
+  static StationLink::Link w;  // a snapshot after the close (static: the loop task's stack stays small)
+  uint32_t t;
+  portENTER_CRITICAL(&linkLock);
+  t = micros();
+  probeLink.closeWindow(t);
+  radio.closeWindow(lastRadio);
+  w = probeLink;
+  portEXIT_CRITICAL(&linkLock);
+  if (!w.paired) return;
+  ProbeParamText::Out o(text, sizeof(text));
+  LinkStatsText::minuteLine(o, w, lastRadio, tS);
+  Serial.println(text);
+  ProbeParamText::Out p(text, sizeof(text));
+  LinkStatsText::probeRxLine(p, w, lastRadio, t, tS);
+  if (p.len) Serial.println(text);
 }
 
 void publishPanel(const StationLink::Link &st, int state, uint32_t now) {
@@ -871,6 +949,7 @@ void loop() {
     reported = state;
     reportAt = now;
   }
+  printLinkMetrics(st, now);
   ServiceWeb::poll();
   if (ServiceWeb::policy.maintenance) driveMachine(); // outputs LOW from here on
   delay(1);

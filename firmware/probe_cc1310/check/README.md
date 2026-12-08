@@ -193,7 +193,7 @@ No ARM toolchain and no TI sources are needed.
 | `host/host_sdk.h` | The driverlib, RF, Power and DPL names the firmware uses (CC13x0 names, model values) |
 | `host/include/` | Redirects `DeviceFamily_constructPath(...)` and `ti/drivers/...` includes to `host_sdk.h` |
 | `host/host_model.c` | Behaviour: time, interrupt mask, watchdog, AON RTC with channel 1 capture and channel 2 (guard model), BATMON, flash (the low 128 KiB of the wasm memory), pins, UART, ClockP, power notifications, HwiP interrupts, radio |
-| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test (`host_app.c` also the journal's address and size, the firmware's statistics, preloaded stats totals, a burst of recorded log lines and the core's reboot with a given reason) |
+| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test (`host_app.c` also the journal's address and size, the firmware's statistics, preloaded stats totals and RX quality values, the core's RX quality counts and the event's receiver counts, a burst of recorded log lines and the core's reboot with a given reason) |
 | `host/host_ccfg.c` | Includes `bootloader/ccfg.c` (TI's `ccfg.c` resolves to the model header) and exports the `SET_CCFG_` settings, the board options and pin masks of `board/board.h`, and the power driver configuration of `board/board.c` |
 | `host/host_fault.c` | Includes `linker/startup_gcc.c` (application variant) so the test can run the fault handler |
 
@@ -220,10 +220,13 @@ Further model features:
   is closed are counted.
 - **LF clock error.** `set_lf_ppm` makes the RTC, its capture and ClockP run fast or slow
   by that many ppm. The radio timer (RX windows) and air times stay exact.
-- **Radio log.** Every TX (type, start, `age_us` of TRIGGERED) and RX window (start,
-  length) is logged, and the status tail of the last HELLO / HEARTBEAT that carried one is kept.
-  `queue_frame` puts any station frame (`frame_buf`) into the next RX window, `queue_wake` a WAKE.
-  A radio start from power-down takes 1 ms plus the CMD_FS (`set_rf_powerup` changes it).
+- **Radio log.** Every TX (type, length byte, start, `age_us` of TRIGGERED) and RX window (start,
+  length) is logged, and the status tail and the RX quality block (protocol 5) of the last HELLO /
+  HEARTBEAT that carried one are kept. `queue_frame` puts any station frame (`frame_buf`) into the
+  next RX window, `queue_wake` a WAKE. A radio start from power-down takes 1 ms plus the CMD_FS
+  (`set_rf_powerup` changes it). `set_rssi_air` sets the channel level the RSSI reads give,
+  `set_rssi_first` the first reading of each RX command (the receiver start; test instruments, no
+  model time).
 - **ClockP.** Several instances (the RTC guard timer, the contact simulator's player), told apart
   by their `ClockP_Struct`. ClockP programs the compare of its earliest timeout (CH0CMP) and
   keeps a mirror of it: a compare the firmware moves (`BOARD_TEST_CLOCKP_DROP`) or a match the
@@ -286,6 +289,9 @@ The tests prove the platform logic against this model:
   `BOARD_CONTACT_SIM=1` (stop, select, resume, unknown scenario);
 - the bring-up event log (boot banner, debug window, mode and link changes, sleeps and
   wake-ups, one timestamped line per event, recorded and printed only at scheduled sleeps);
+- the link metrics of version 16: the receiver counts in the core's events, the RX quality stats
+  lines and their widths, the `link lost` / `link up` lines, the single-bit locator on the `rx bad:`
+  dumps, the sniff RSSI without the receiver start, and the RX quality block in the field build;
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog
   fed);
 - the bootloader's trial boot and shutdown calls;

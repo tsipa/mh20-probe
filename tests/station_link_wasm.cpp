@@ -7,6 +7,7 @@
 #include "MachineOutputs.h"
 #include "ProbeBundleStore.h"
 #include "ProbeParamText.h"
+#include "LinkStatsText.h"
 
 // Exports added after the list in scripts/test.py are named here.
 #ifdef __wasm__
@@ -396,6 +397,76 @@ EXPORT(paramText) unsigned paramText(unsigned kind, unsigned now, unsigned a, un
     case 6: ProbeParamText::configError(o, parsed2); break;
     case 7: return unsigned(snprintf(textBuf, size ? size : sizeof textBuf, "[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2,
                                      "xyz", -7l, 'q'));
+    default: return 0xDEADBEEFu;
+  }
+  return unsigned(o.len);
+}
+
+// ---- Link metrics (protocol 5, LinkStatsText.h) ---------------------------------------------------
+EXPORT(feedq) unsigned feedq(unsigned n, unsigned endUs, int rssi, unsigned lqi) {
+  return copyAction(link.feed(n ? rxBuf : nullptr, n, endUs, int8_t(rssi), uint8_t(lqi)));
+}
+EXPORT(closeWindow) void closeWindow(unsigned now) { link.closeWindow(now); }
+EXPORT(replyDropped) void replyDropped() { link.replyDropped(); }
+EXPORT(rxqPeriod) void rxqPeriod(unsigned us) { link.cfg.rxqPeriodUs = us; }
+// Indices mirrored in verify_station_link.py (MET).
+EXPORT(metric) int metric(unsigned k) {
+  const auto &s = link.stats;
+  const auto &x = link.lastLoss;
+  const auto &y = link.lastRelink;
+  const auto &p = link.prx;
+  const int v[] = {link.lastFeed, int(s.discarded), int(s.seqLost), int(s.seqJumps), int(s.relinks), int(s.windowsHeard),
+                   int(s.replies), int(s.repliesDropped), int(s.rxqPolls), int(s.rxqReports), int(s.gapMaxUs),
+                   int(s.probeWin), int(s.probeHeard), int(s.probeSent), int(s.probeOk), int(s.probeBad), int(s.probeSilent),
+                   int(s.upLost), int(s.notSent), int(s.downLost), link.rxqWant, p.known, p.baseline, int(p.atUs), int(p.heard),
+                   int(p.sent), p.last.rseq, link.probe.lqi, x.known, x.cause, int(x.atUs), x.lastType, x.seq, int(x.frames),
+                   int(x.seqLost), int(x.bad), int(x.wakes), y.known, y.type, y.restarted, y.resetReason, int(y.wakes), y.rssi,
+                   y.lqi, int(y.atUs), int(link.windowStartUs), x.lqi, x.rssi, int(x.pOk), int(x.pWin)};
+  return k < sizeof v / sizeof v[0] ? v[k] : int(0xDEADBEEF);
+}
+// A window's field: which 0 cur, 1 last. Indices mirrored in verify_station_link.py (WIN).
+EXPORT(win) int win(unsigned which, unsigned k) {
+  const auto &w = which ? link.last : link.cur;
+  const int v[] = {int(w.startUs), int(w.durUs), int(w.frames), int(w.foreign), int(w.bad), int(w.discarded), int(w.seqLost),
+                   w.rssiMin, w.rssiMax, int(w.rssiSum), int(w.rssiN), w.lqiBest, w.lqiWorst, int(w.lqiSum), int(w.lqiN),
+                   w.badRssiMax, int(w.gapMaxUs), int(w.losses), int(w.relinks), int(w.polls), int(w.reports), int(w.pWin),
+                   int(w.pHeard), int(w.pSent), int(w.pOk), int(w.pBad), int(w.pSilent), int(w.pUpLost), int(w.pNotSent),
+                   int(w.pDownLost), w.pRssiMin, w.pRssiMax, int(w.pRssiSumW), int(w.pRssiW), w.pBadRssi, w.pGapMax,
+                   int(w.pLosses), int(w.pCheckins), int(w.pLinks)};
+  return k < sizeof v / sizeof v[0] ? v[k] : int(0xDEADBEEF);
+}
+// The radio window the text is formatted with (k 99: a fresh one).
+static StationLink::RadioWindow rwin;
+EXPORT(radioSet) void radioSet(unsigned k, int v) {
+  switch (k) {
+    case 0: rwin.syncs = uint32_t(v); break; case 1: rwin.txFrames = uint32_t(v); break; case 2: rwin.pkts = uint32_t(v); break;
+    case 3: rwin.skips = uint32_t(v); break; case 4: rwin.rxErrors = uint32_t(v); break; case 5: rwin.badId = uint32_t(v); break;
+    case 6: rwin.freqMin = int8_t(v); break; case 7: rwin.freqMax = int8_t(v); break; case 8: rwin.freqLast = int8_t(v); break;
+    case 9: rwin.freqAny = v != 0; break; case 10: rwin.noiseMin = int8_t(v); break; case 11: rwin.noiseMax = int8_t(v); break;
+    case 12: rwin.noiseSum = v; break; case 13: rwin.noiseN = uint32_t(v); break;
+    default: rwin = StationLink::RadioWindow(); break;
+  }
+}
+// A bad frame for badFrameLine: rxBuf[0..n), its time, RSSI, LQI and whether it carries the paired id.
+static StationLink::BadFrame badf;
+EXPORT(badSet) void badSet(unsigned n, unsigned at, int rssi, unsigned lqi, unsigned idMatch) {
+  badf = StationLink::BadFrame();
+  badf.n = uint8_t(n); badf.atUs = at; badf.rssi = int8_t(rssi); badf.lqi = uint8_t(lqi); badf.idMatch = idMatch != 0;
+  for (unsigned i = 0; i < n && i < LINK_FRAME_MAX; ++i) badf.f[i] = rxBuf[i];
+}
+// LinkStatsText into textBuf (size 0: all of it), returns the length. kind: 0 minuteLine, 1 probeRxLine,
+// 2 lossLine (a = the radio's last FREQEST, 1000 = none), 3 relinkLine (a = down ms, < 0 none),
+// 4 badFrameLine, 5 statusLines, 6 json.
+EXPORT(linkText) unsigned linkText(unsigned kind, unsigned now, unsigned tS, int a, unsigned size) {
+  ProbeParamText::Out o(textBuf, size && size <= sizeof textBuf ? size : sizeof textBuf);
+  switch (kind) {
+    case 0: LinkStatsText::minuteLine(o, link, rwin, tS); break;
+    case 1: LinkStatsText::probeRxLine(o, link, rwin, now, tS); break;
+    case 2: LinkStatsText::lossLine(o, link, now, tS, a != 1000, int8_t(a)); break;
+    case 3: LinkStatsText::relinkLine(o, link, tS, int32_t(a)); break;
+    case 4: LinkStatsText::badFrameLine(o, badf, tS); break;
+    case 5: LinkStatsText::statusLines(o, link, rwin, now); break;
+    case 6: LinkStatsText::json(o, link, rwin, now); break;
     default: return 0xDEADBEEFu;
   }
   return unsigned(o.len);

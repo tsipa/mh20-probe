@@ -20,6 +20,12 @@ one packet (and back to the defaults in one), one push per wake and its cost, a 
 link or resets the probe, a battery pull, a station restart, two stations, 10 % / 30 % loss, the
 check-in rescue, stay-awake with the station gone, RESET during a closure, closures swept across the
 CONFIG and SIM replies, an update with a desired set, protocol 1 / 3 probes and an older station.
+Protocol 5: the station polls the probe's RX quality block every 10 s (the default); the link metrics
+against the channel's ground truth (a clean channel, the version 14 fault as P_DOWN_BAD, muted replies,
+missed probe frames), older images and an older station never polled, the trip path with the poll on.
+Scenarios that aim closures at frame boundaries computed for plain heartbeats, or check exact ACK
+lengths, run with a protocol 4 station (ST_RXQ_S 0); test_link_metrics sweeps closures across
+block-carrying frames with the poll on.
 Writes build/tests/link-sim-validation.json."""
 from collections import namedtuple
 from pathlib import Path
@@ -45,10 +51,11 @@ P = {n: i for i, n in enumerate(
     'PREAMBLE_MIN REOPEN_MIN REOPEN_MAX REOPEN_US ST_FEED ST_REPLY ST_WAKE ST_CAL ST_TURN ST_JITTER ERASE_US '
     'BOOT_US PROBE_ID RSSI_PROBE RSSI_STATION INTF_PERIOD INTF_ID ST_CAL_LINKED ST_CAL_DEFER ST_LOOP '
     'PROBE_PROTO1 PROBE_PROTO3 PROBE_DEAF_WITH_CFG PROBE_RESET_WITH_CFG ST_MUTE_T0 ST_MUTE_T1 ST1_LOSS ST2 ST2_LOSS '
-    'ST2_REPLY ST_OLD ST_DEAF_T0 ST_DEAF_T1'.split())}
+    'ST2_REPLY ST_OLD ST_DEAF_T0 ST_DEAF_T1 DOWN_BAD PROBE_PROTO4 ST_RXQ_S'.split())}
 PSTAT = {n: i for i, n in enumerate(
     'powered alive mode linked trial trig slot fw ota_offset boots reboots nor bad_ops erases programs radio dead '
-    'service led proto1_rejects cfg_id cfg_state awake dir reset_reason crashes dropped_dirs'.split())}
+    'service led proto1_rejects cfg_id cfg_state awake dir reset_reason crashes dropped_dirs '
+    'q_win q_ok q_bad q_silent q_losses q_checkins q_links q_rseq q_req q_peer ev_bad ev_sync ev_bad_rssi down_bad'.split())}
 SSTAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offers=6, otaData=7, aborts=8,
              closures=9, losses=10, txTimeouts=11, lateTrips=12, updatesOk=13, updatesFailed=14, paired=20,
              pairedId=21, waking=22, otaState=23, otaStatus=24, otaOffset=25, armed=26, versionKnown=27, fw=28,
@@ -59,7 +66,14 @@ SSTAT = dict(framesOk=0, framesBad=1, foreign=2, wakes=3, acks=4, sleeps=5, offe
              paramState=52, mark=53, sends=54, setupReason=55, slotReset=56, slotAwake=57, slotSim=58, checkins=59,
              oneWay=60, directives=61, queries=62, desiredId=63, target=64, tailKnown=65, oldKnown=66, configs=67,
              probeCfgId=68, strikes=69, overrides=70, probeSource=71, resetReason=72, muted=73, state=74,
-             resetTries=75, awakeTries=76, simTries=77)
+             resetTries=75, awakeTries=76, simTries=77,
+             rxqPolls=78, rxqReports=79, seqLost=80, seqJumps=81, relinks=82, windowsHeard=83, replies=84,
+             repliesDropped=85, probeWin=86, probeHeard=87, probeSent=88, probeOk=89, probeBad=90, probeSilent=91,
+             upLost=92, notSent=93, downLost=94, lossKnown=95, lossCause=96, prxKnown=97, prxSnf=98, prxSnfBad=99,
+             prxRseq=100, discarded=101, relinkKnown=102, relinkRestarted=103)
+WINK = {n: i for i, n in enumerate(
+    '_ frames seqLost bad losses relinks polls reports pWin pHeard pSent pOk pBad pSilent pUpLost pNotSent pDownLost '
+    'pGapMax foreign'.split())}
 LATE_HOLD = 120 * S  # LINK_STATION_LATE_HOLD_US
 CMD = dict(sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, config_set=15,
            config_default=16, config_retry=17, reset=19, awake=20, sim=21)
@@ -326,7 +340,8 @@ def test_ready_under_loss():
             assert 350 * MS <= t - last <= 350 * MS + 100, t - last
             back = [b for b, v in outs if v == FREE and b > t][0]
             assert 0 < back - min(x for x in got if x > t) <= 200
-        assert len(drops) == (0 if loss < 0.1 else 1)  # seeded: matches the loss pattern
+        # Seeded: matches the loss pattern (with the station's RX quality polls of protocol 5 none at 10 % either).
+        assert len(drops) == 0, (loss, len(drops))
         report['ready_loss_%d_drops_per_120s' % round(loss * 100)] = len(drops)
         hb = s.rx(STATION, [pl.HEARTBEAT], since=t0)
         sent = s.tx(PROBE, [pl.HEARTBEAT], since=t0)
@@ -477,7 +492,7 @@ def test_recalibration_closure():
     for lead, aims in ((LEAD_HOT, (('hb_end', range(-40, 101, 5)), ('ack', range(400, 3441, 80)),
                                    ('cal', range(-2600, 1, 100)))),
                        (1000, (('ack', range(400, 3441, 80)),))):
-        s = linked_pair(seed=131, ST_CAL_LINKED=1, LEAD_HOT=lead)
+        s = linked_pair(seed=131, ST_CAL_LINKED=1, LEAD_HOT=lead, ST_RXQ_S=0)  # aims at plain heartbeats (see the docstring)
         assert s.c('get_param', P['ST_CAL_DEFER']) == ST_CAL_DEFER  # Cc1101::CAL_DEFER_US
         t0, sched0, cal0 = s.now(), s.ss('calScheduled'), s.ss('calibrations')
         s.runfor(3 * S)
@@ -1337,7 +1352,7 @@ def test_service_mode():
     rng = random.Random(4242)
     stats = dict(ack_sweep_max=0, fast=[], flash=0)
     for k, (bases, ppm) in enumerate(CLOCKS):
-        s = linked_pair(seed=141 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260)
+        s = linked_pair(seed=141 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260, ST_RXQ_S=0)  # exact ACK lengths
         boot = s.svc()
         assert boot[0][1] == PH_BOOT and boot[-1][1] == PH_OFF and s.ss('phase') == PH_OFF  # boot window
         t0 = s.now()
@@ -1503,7 +1518,7 @@ def test_rc_lf_clock():
     count = dict(random=0, aimed=0, fixed=0)
     for k, e in enumerate(RC_PPM):
         bases, ppm = CLOCKS[1][0], (e, -8.0)
-        s = linked_pair(seed=171 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260)
+        s = linked_pair(seed=171 + k, bases=bases, ppm=ppm, LEAD_COLD=1300, LEAD_HOT=260, ST_RXQ_S=0)  # aimed closures
         period = 100 * MS * s.pscale
         t0 = s.now()
         s.runfor(60 * S)
@@ -1941,7 +1956,8 @@ def test_checkin_rescue():
     s.runfor(35 * S)
     ci, sn = checkins(s, t), sniffs(s, t)
     win = [x for x in s.tx(PROBE, since=t) if x.flags & pl.F_ACKWIN and x.t > ci[0][0] - 1]
-    assert len(ci) == 1 and len(sn) == 1 and win[0].L == 21 and 0 < sn[0] - win[0].end <= 3 * MS + 200
+    # Protocol 5: the station asked for the RX quality block once, so the check-in carries it (L 44).
+    assert len(ci) == 1 and len(sn) == 1 and win[0].L == 44 and 0 < sn[0] - win[0].end <= 3 * MS + 200
     assert not s.tx(PROBE, since=sn[0] + 1)
     for what in ('awake', 'config', 'reset'):
         s = p4_pair(seed=292)
@@ -1963,7 +1979,7 @@ def test_checkin_rescue():
         ci = checkins(s, t0)
         assert len(ci) == 1 and ci[0][0] >= dl, (what, ci)
         got = s.rx(PROBE, [pl.DIRECTIVE], since=ci[0][0])
-        assert got and got[0].t - ci[0][0] < 15 * MS, (what, got)
+        assert got and got[0].t - ci[0][0] < 15 * MS + 4960, (what, got)  # the check-in carries the block (+4.96 ms)
         assert s.ss('muted') >= 1
         if what == 'reset':
             rb = s.of(R_REBOOT, ci[0][0])  # (the core reports SNIFF at the reboot step itself)
@@ -1975,7 +1991,7 @@ def test_checkin_rescue():
                 assert s.ss('slotAwake') in (SL4['running'], SL4['ended'])
             else:
                 assert s.ps('cfg_id') == s.ss('desiredId') != 0
-    print('PASS: check-in: with the station gone one check-in frame (4.8 ms, tail CHECKIN) and its window, then '
+    print('PASS: check-in: with the station gone one check-in frame (8.48 ms: tail CHECKIN and RX quality block) and its window, then '
           'sniff; with the station\'s replies lost up to the check-in slot, an AWAKE, a new desired set and '
           'a RESET are each delivered in the check-in window (no sniff; reboot).')
 
@@ -2086,7 +2102,7 @@ def test_reset_directive():
 def test_directive_sweep():
     """Closures swept across a CONFIG reply (6.24 ms; sent with READY low) trip within 20 ms (no late
     error); across the 3.20 ms SIM reply within the existing 3-byte ACK bound."""
-    s = p4_pair(seed=321, LEAD_COLD=1300, LEAD_HOT=260)
+    s = p4_pair(seed=321, LEAD_COLD=1300, LEAD_HOT=260, ST_RXQ_S=0)  # aims at plain heartbeats
     lat_cfg, lat_sim = [], []
     for k, off in enumerate(range(0, CONFIG_AIR + 800, 250)):
         end = next_ackwin_end(s)
@@ -2189,6 +2205,177 @@ def test_new_probe_old_station():
           'normal trips.')
 
 
+# ---- Protocol 5: the RX quality report and the station's link metrics -------------------------------
+LOSS_SILENT, LOSS_CHECKIN, LOSS_SLEEP, LOSS_RESTART = range(4)
+BLOCK_HB_L, BLOCK_HELLO_L = 44, 50
+
+
+def link_air(L):
+    return (9 + L) * 160  # preamble, sync word, length byte, L bytes
+
+
+def test_link_metrics():
+    """Protocol 5 end to end, against the channel's ground truth: the station asks for the probe's RX
+    quality block every 10 s; on a clean channel every report says windows = heard = sent = ok; the
+    bench fault of version 14 (P_DOWN_BAD: the station's frames reach the probe with a bad CRC)
+    shows as down_lost with bad = down_lost and no silent window, then as a check-in loss and corrupted
+    WAKEs in the sniff windows; muted station transmissions as silent windows; missed probe frames as
+    up_lost and sequence losses, exactly those the channel lost. Protocol 1, 3 and 4 probes are never
+    asked, a protocol 4 station never asks (no frame longer than the tail). The trip path keeps its
+    bounds: TRIGGERED and CONTACT heartbeats never longer, closures across a block-carrying heartbeat
+    and its ACK within the radio-on worst case."""
+    import random
+    def W(s, k):
+        return s.u('station_window', WINK[k])
+
+    def close(s):
+        s.c('station_window', 0)
+    hot_max = IRQ_LAT + LEAD_HOT + TRIG_AIR + LEAD_HOT + TRIG_AIR + ST_FEED + 10
+    # A closure that cuts a block-carrying heartbeat early leaves the station receiving it for its whole
+    # length (the CC1101 reads L bytes after the sync word): up to two TRIGGEREDs are lost, the third trips.
+    # About once in 2000 closures (4.9 ms of one frame every 10 s); still far below the 20 ms late limit.
+    hot2_max = hot_max + LEAD_HOT + TRIG_AIR
+    # (a) Clean channel.
+    s = linked_pair(seed=401)
+    s.runfor(1 * S)
+    close(s)
+    t0 = s.now()
+    s.runfor(60 * S)
+    close(s)
+    assert W(s, 'reports') >= 5 and W(s, 'polls') >= W(s, 'reports'), (W(s, 'reports'), W(s, 'polls'))
+    d = [W(s, k) for k in ('pWin', 'pHeard', 'pSent', 'pOk', 'pBad', 'pSilent', 'pUpLost', 'pNotSent', 'pDownLost')]
+    assert d[0] == d[1] == d[2] == d[3] >= 100 and d[4:] == [0] * 5, d
+    # Since boot: the HELLOs before the first reply (the WAKE cycle) are the only windows without one.
+    assert s.ps('q_win') - s.ps('q_ok') <= 3 and s.ps('q_bad') == 0 and s.ps('q_peer'), [s.ps(k) for k in ('q_win', 'q_ok', 'q_silent')]
+    blk = [x for x in s.tx(PROBE, since=t0) if x.L > 27]
+    assert len(blk) >= 5 and all(x.L == BLOCK_HB_L and x.type == pl.HEARTBEAT and x.flags & pl.F_ACKWIN and
+                                 not x.flags & pl.F_CONTACT for x in blk), blk[:3]
+    acks = s.tx(STATION, [pl.ACK], since=t0)
+    asking = [x for x in acks if x.L == ACK_SVC_L]
+    assert all(x.L == ACK_L or (x.L == ACK_SVC_L and x.body[2] == pl.R_RXQ) for x in acks) and len(asking) >= 5
+    assert s.ss('lateReplies') == 0 and s.ss('repliesDropped') == 0 and s.ss('seqLost') == 0
+    # The trip path with the poll on: random closures within their bounds (closure_cycle), TRIGGERED and
+    # CONTACT heartbeats never longer, no block while the contact is closed.
+    t1 = s.now()
+    rng = random.Random(402)
+    for i in range(24):
+        tc = s.now() + 150 * MS + rng.randrange(400 * MS)
+        s.contact(tc, tc + rng.choice((800, 5 * MS, 40 * MS, 300 * MS)))
+        s.run(tc + 2 * S)
+        trip = s.first_out(TRIP, tc) - tc
+        first = s.tx(PROBE, [pl.TRIGGERED], since=tc, whole=False)[0]
+        # The first TRIGGERED is missed only while the station transmits or has locked onto the probe frame
+        # the closure cut (a block-carrying heartbeat is on air 8.48 ms); the second one then trips.
+        busy = any(x.t < first.t + 320 and x.end > first.t for x in s.tx(STATION, since=tc - 20 * MS, whole=False))
+        cut = [x for x in s.tx(PROBE, since=tc - 20 * MS, until=tc + 1, whole=False) if x.id in s.cut and x.t + 1280 <= tc]
+        bound = 5000 if not (busy or cut) else hot_max if not cut or cut[0].L != BLOCK_HB_L else hot2_max
+        assert trip <= bound, (i, trip, busy, cut)
+        assert [b for _, b in s.outs(tc)][:2] == [TRIP, FREE], s.outs(tc)
+    assert s.ss('closures') >= 24 and s.ss('lateErrors') == 0
+    assert all(x.L == 13 for x in s.tx(PROBE, [pl.TRIGGERED], since=t1, whole=False))
+    assert all(x.L == 13 for x in s.tx(PROBE, [pl.HEARTBEAT], since=t1, whole=False) if x.flags & pl.F_CONTACT)
+    # Closures across a block-carrying heartbeat (on air: aborted, the station locked onto it misses the first
+    # TRIGGERED) and across the ACK after it.
+    aimed = []
+    for aim, off in (('hb', 1500), ('hb', 5000), ('hb', 8000), ('ack', 1500), ('ack', 2900)):
+        while True:
+            s.runfor(200 * MS)
+            if [x for x in s.tx(STATION, [pl.ACK], since=s.now() - 200 * MS) if x.L == ACK_SVC_L]:
+                break
+        win = [x for x in s.tx(PROBE, [pl.HEARTBEAT]) if x.flags & pl.F_ACKWIN][-1]
+        nxt = win.t + round(500 * MS * s.pscale)
+        end = nxt + link_air(BLOCK_HB_L)
+        tc = nxt + off if aim == 'hb' else end + off
+        s.contact(tc, tc + 50 * MS)
+        s.run(tc + 1 * S)
+        hb = s.tx(PROBE, [pl.HEARTBEAT], since=nxt - 1000, until=nxt + 1000, whole=False)
+        assert len(hb) == 1 and hb[0].L == BLOCK_HB_L, (aim, off, hb)
+        if aim == 'hb':
+            assert hb[0].id in s.cut
+        else:
+            assert s.tx(STATION, [pl.ACK], since=end, until=end + 1000)
+        trip = s.first_out(TRIP, tc) - tc
+        heard = [x.id for x in s.tx(PROBE, [pl.TRIGGERED], since=tc, whole=False)].index(s.rx(STATION, [pl.TRIGGERED], since=tc)[0].id)
+        # Cut while TRIGGERED #2 still meets the station's reception of the long frame: #3 trips.
+        two = aim == 'hb' and off + IRQ_LAT + LEAD_HOT + TRIG_AIR + LEAD_HOT + 1280 <= link_air(BLOCK_HB_L)
+        assert heard <= (2 if two else 1) and trip <= (hot2_max if two else hot_max), (aim, off, trip, heard)
+        assert not two or heard == 2  # the case the bound is for does occur
+        aimed.append((two, trip))
+    assert s.ss('losses') == 0 and s.ss('lateErrors') == 0
+    report['link_metrics_aimed_block_trips_us'] = aimed
+    # (b) P_DOWN_BAD 89 %: the station's frames fail the probe's CRC (sync found).
+    s = linked_pair(seed=411)
+    s.runfor(12 * S)  # a first report: the baseline
+    s.set('DOWN_BAD', round(0.89 * 65536))
+    s.runfor(1 * S)
+    close(s)
+    qb0, db0 = s.ps('q_bad'), s.ps('down_bad')
+    s.runfor(60 * S)
+    close(s)
+    sent, ok, bad, sil, down = (W(s, k) for k in ('pSent', 'pOk', 'pBad', 'pSilent', 'pDownLost'))
+    assert W(s, 'reports') >= 3 and sent >= 60 and abs(down / sent - 0.89) < 0.06 and abs(bad - down) <= 2 and sil <= 2, \
+        (sent, ok, bad, sil, down)
+    assert down >= 2 and down * 100 >= 5 * sent  # LinkStatsText: warn=downlink
+    assert abs((s.ps('q_bad') - qb0) - (s.ps('down_bad') - db0)) <= 2 and s.ps('ev_bad_rssi') in (0xC2, 0x80)  # -62 dBm or none
+    assert s.ss('losses') == 0 and s.ps('linked')  # 11 % of the replies still reach it
+    report['link_metrics_down_bad'] = dict(sent=sent, ok=ok, bad=bad, silent=sil, down_lost=down)
+    # ... all of them: the check-in is not answered: a loss with cause checkin; corrupted WAKEs in sniff.
+    s.set('DOWN_BAD', 65536)
+    s.runfor(40 * S)
+    assert s.ps('mode') == M_SNIFF and s.ps('q_losses') == 1 and s.ss('losses') == 1
+    assert s.ss('lossKnown') and s.ss('lossCause') == LOSS_CHECKIN
+    s.runfor(130 * S)  # two sniff windows, their WAKEs corrupted
+    s.set('DOWN_BAD', 0)
+    s.runfor(65 * S)
+    assert s.ps('linked') and s.ss('relinks') == 1 and s.ss('prxKnown'), (s.ps('linked'), s.ss('relinks'))
+    snf, snf_bad = s.ss('prxSnf'), s.ss('prxSnfBad')
+    assert snf >= 3 and snf_bad == snf - 1, (snf, snf_bad)
+    # (c) Muted station transmissions: silent windows, lost down.
+    s = linked_pair(seed=421)
+    s.runfor(12 * S)
+    close(s)
+    t = s.now()
+    s.set('ST_MUTE_T0', t); s.set('ST_MUTE_T1', t + 3 * S)
+    s.runfor(20 * S)
+    close(s)
+    muted = s.ss('muted')
+    assert muted >= 5 and W(s, 'pSilent') == muted == W(s, 'pDownLost') and W(s, 'pBad') == 0, (muted, W(s, 'pSilent'))
+    # (d) Missed probe frames (10 %): up_lost and the sequence losses are those the channel lost.
+    s = linked_pair(seed=431, ST1_LOSS=round(0.10 * 65536))
+    s.runfor(90 * S)
+    assert s.ss('relinks') == 0 and s.ss('losses') == 0
+    got = {x.id for x in s.rx(STATION)}
+    sent_d = [x for x in s.tx(PROBE) if x.t >= s.rx(STATION)[0].t]
+    last_rx = max(x.t for x in s.rx(STATION))
+    lost = [x for x in sent_d if x.t <= last_rx and x.id not in got]
+    assert s.ss('seqLost') == len(lost) and len(lost) >= 50, (s.ss('seqLost'), len(lost))
+    reports = [x for x in s.tx(PROBE) if x.L == BLOCK_HB_L and x.id in got]
+    up = 0
+    for a, b in zip(reports, reports[1:]):
+        wins = [x for x in s.tx(PROBE, since=a.t, until=b.t) if x.flags & pl.F_ACKWIN]
+        up += len([x for x in wins if x.id not in got])
+    assert s.ss('upLost') == up and up >= 5, (s.ss('upLost'), up)
+    # (e) Older images are never asked, an older station never asks: no frame longer than the tail.
+    for name, kw in (('proto4', dict(PROBE_PROTO4=1)), ('proto3', dict(PROBE_PROTO3=1)), ('proto1', dict(PROBE_PROTO1=1)),
+                     ('station4', dict(ST_RXQ_S=0))):
+        s = linked_pair(seed=441, **kw)
+        s.runfor(30 * S)
+        assert s.ss('rxqPolls') == (0 if name != 'proto4' else s.ss('rxqPolls')) and s.ss('rxqReports') == 0, name
+        assert all(x.L <= 27 for x in s.tx(PROBE)) and not s.ps('q_peer') and OFF not in [b for _, b in s.outs(s.now() - 29 * S)], name
+        if name == 'proto4':
+            assert s.ss('rxqPolls') == 0 and s.ss('proto') == 4
+        lat, rel, _ = closure_cycle(s, 4, random.Random(442))
+    print('PASS: link metrics end to end (protocol 5): clean channel %d windows = heard = sent = ok in a minute (reports '
+          'every 10 s); P_DOWN_BAD 89 %%: down_lost %d of %d sent, bad %d, silent %d; then a check-in loss (cause '
+          'checkin) and %d of %d sniff windows with a corrupted WAKE in the report after the wake; muted replies '
+          'silent and lost down; missed probe frames exactly up_lost %d and seq_lost %d; protocol 1/3/4 probes and a '
+          'protocol 4 station: no poll, no longer frame; the trip path: TRIGGERED and CONTACT heartbeats never longer, '
+          'closures across a block-carrying heartbeat and its ACK within %d us (bound %d), an early cut of it %d us '
+          '(two TRIGGEREDs lost, bound %d, below the 20 ms late limit).'
+          % (d[0], down, report['link_metrics_down_bad']['sent'], bad, sil, snf_bad, snf, up,
+             len(lost), max(t for two, t in aimed if not two), hot_max, max(t for two, t in aimed if two), hot2_max))
+
+
 def main():
     test_boot_pairing()
     test_wake_from_sniff()
@@ -2236,6 +2423,7 @@ def main():
     test_ota_with_desired()
     test_service_old_probe_p4()
     test_new_probe_old_station()
+    test_link_metrics()
     (ROOT / 'build/tests/link-sim-validation.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 
 

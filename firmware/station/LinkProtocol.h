@@ -36,6 +36,10 @@
 //     HEARTBEATs; older stations ignore it. A station sends DIRECTIVE and the LINK_R_QUERY
 //     flag only to a probe that has sent a tail: an older probe would drop the unknown frame
 //     type, and a dropped reply leaves its link unrefreshed.
+//   - Protocol 5 probes set LINK_P_RXQ in every status tail and, after an ACK with LINK_R_RXQ,
+//     append the RX quality block (link_rxq_t) after the tail of the next HELLO or tailed
+//     HEARTBEAT. A station sets LINK_R_RXQ only for a probe whose tail carries LINK_P_RXQ;
+//     older stations never ask and ignore a longer body.
 // HELLO carries the probe's protocol (LINK_PROTO_VERSION of its image).
 #ifndef LINK_PROTOCOL_H
 #define LINK_PROTOCOL_H
@@ -51,10 +55,11 @@ extern "C" {
 #endif
 
 /* ---- Physical layer (both radios must match) ------------------------------------ */
-#define LINK_PROTO_VERSION        4u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
+#define LINK_PROTO_VERSION        5u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
                                          5-frame TRIGGERED burst, age_us 0xFFFF for a closure found at arming;
                                          4: status tail on HELLO/HEARTBEAT, DIRECTIVE frame, LINK_R_QUERY,
-                                         check-in before sniff */
+                                         check-in before sniff;
+                                         5: RX quality block on request (LINK_R_RXQ, LINK_P_RXQ) */
 #define LINK_PROTO_MIN_VERSION    1u  /* oldest probe protocol a station pairs with and serves */
 #ifndef LINK_FREQ_HZ
 #define LINK_FREQ_HZ              433920000u  /* centre frequency */
@@ -117,6 +122,13 @@ enum {
 #define LINK_TAIL_LEN          8u  /* status tail (protocol 4), appended to the minimum body */
 #define LINK_BODY_HELLO_TAIL      (LINK_BODY_HELLO + LINK_TAIL_LEN)      /* 19 */
 #define LINK_BODY_HEARTBEAT_TAIL  (LINK_BODY_HEARTBEAT + LINK_TAIL_LEN)  /* 13 */
+/* RX quality block (protocol 5), appended after the status tail on request (link_rxq_t). */
+#define LINK_RXQ_LAYOUT        1u
+#define LINK_RXQ_LEN          23u
+#define LINK_RXQ_GAP_UNIT_US  10000u
+#define LINK_BODY_HELLO_RXQ       (LINK_BODY_HELLO_TAIL + LINK_RXQ_LEN)      /* 42: L 50, 9.44 ms on air */
+#define LINK_BODY_HEARTBEAT_RXQ   (LINK_BODY_HEARTBEAT_TAIL + LINK_RXQ_LEN)  /* 36: L 44, 8.48 ms on air */
+typedef char link_rxq_fits_check[LINK_HEADER_LEN + LINK_BODY_HELLO_RXQ + LINK_CRC_LEN <= LINK_MAX_LEN ? 1 : -1];
 
 /* Probe status flags (first body byte of every probe frame). */
 #define LINK_F_CONTACT  0x01u /* contact currently counts as triggered */
@@ -139,6 +151,8 @@ enum {
 #define LINK_R_SERVICE   0x01u /* the station's Wi-Fi service mode is on (probe: fast blink) */
 #define LINK_R_QUERY     0x02u /* protocol 4: "send your status tail" (a station that restarted and does
                                   not know the probe's parameters; older probes ignore the bit) */
+#define LINK_R_RXQ       0x04u /* protocol 5: "send your RX quality block" (sent only to a probe whose
+                                  tail carries LINK_P_RXQ; older probes ignore the bit) */
 
 /* ---- Status tail and directives (protocol 4) ----------------------------------------------
    Status tail, 8 bytes appended to a HELLO (always) or to a HEARTBEAT with ACKWIN and without
@@ -170,6 +184,7 @@ enum { LINK_RV_NONE = 0, LINK_RV_LINK_LOST = 1, LINK_RV_LINK_TIMEOUT = 2, LINK_R
 #define LINK_P_BOOT      0x02u /* no station reply since reset */
 #define LINK_P_AWAKE     0x04u /* an AWAKE directive runs */
 #define LINK_P_SIM       0x08u /* this image has the contact simulator */
+#define LINK_P_RXQ       0x10u /* protocol 5: this image sends the RX quality block on request */
 #define LINK_SIM_RESUME  0xFEu /* SIM argument: resume the scenario cycle; 0..253 select one */
 #define LINK_SIM_STOP    0xFFu /* SIM argument: stop, contact released */
 /* Config block (CONFIG argument, and the station's NVS content): layout, gen, then LINK_CFG_N
@@ -238,14 +253,67 @@ enum {
 
 /* ---- CRC ------------------------------------------------------------------------- */
 /* CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
-   Check value for "123456789" is 0x29B1. */
-static inline uint16_t link_crc16(const uint8_t *p, size_t n) {
-  uint16_t crc = 0xFFFFu;
+   Check value for "123456789" is 0x29B1. link_crc16_upd continues a CRC over n more bytes. */
+static inline uint16_t link_crc16_upd(uint16_t crc, const uint8_t *p, size_t n) {
   while (n--) {
     crc ^= (uint16_t)((uint16_t)(*p++) << 8);
     for (int i = 0; i < 8; ++i) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
   }
   return crc;
+}
+static inline uint16_t link_crc16(const uint8_t *p, size_t n) { return link_crc16_upd(0xFFFFu, p, n); }
+
+/* ---- Single-bit error locator (diagnostics, run at print time only) ------------------------
+   For one flipped bit the CRC syndrome (CRC computed over f[0..len-2] XOR the CRC received)
+   names its position: with equal lengths CRC(d ^ e) = CRC(d) ^ CRC_0(e), and a flipped data bit
+   k bits before the CRC field gives x^(k+16) mod G. G has order 32767, far more than the 488 bits
+   of the longest frame, so every position has its own syndrome, never a single bit (which is a
+   flipped bit of the CRC field itself). G has the factor x + 1, so every odd number of flipped bits
+   is detected: two flipped bits never look like one. Three or more give a random syndrome that
+   matches some position with a probability of about (8L + 16) / 65536 (0.15 % for an ACK): the
+   result is a hint, not proof; the same position in several dumps is the signature.
+   Results: byte << 3 | bit (bit 0 = LSB, byte 0 = the length byte), LINK_FIX_OK (the CRC
+   matches) or LINK_FIX_NONE. Text form: "fix=<byte>.<bit>", "fix=ok", "fix=none". */
+#define LINK_FIX_NONE (-1)
+#define LINK_FIX_OK   (-2)
+/* syn for a frame with length byte len (8..60). Byte 0 is never named here: a flipped length byte
+   changes the frame's extent (see link_crc_fix). At most 464 steps, no data needed. */
+static inline int link_crc_locate(uint8_t len, uint16_t syn) {
+  if (!syn) return LINK_FIX_OK;
+  if (!(syn & (syn - 1u))) {  /* one bit: in the CRC field (high byte first) */
+    int b = 0;
+    while (!((syn >> b) & 1u)) ++b;
+    return b >= 8 ? (int)(((unsigned)len - 1u) << 3 | (unsigned)(b - 8)) : (int)((unsigned)len << 3 | (unsigned)b);
+  }
+  if (len < 3u) return LINK_FIX_NONE;
+  uint16_t r = 0x1021u;  /* the last data byte (len - 2), bit 0 */
+  const unsigned bits = 8u * ((unsigned)len - 2u);
+  for (unsigned j = 0; j < bits; ++j) {
+    if (r == syn) return (int)(((unsigned)len - 2u - j / 8u) << 3 | (j % 8u));
+    r = (uint16_t)((r << 1) ^ ((r & 0x8000u) ? 0x1021u : 0u));
+  }
+  return LINK_FIX_NONE;
+}
+/* A received entry of n bytes from its length byte on: the position of a single flipped bit.
+   First with its own length byte (when that is legal and the entry complete), then the hypothesis
+   that the length byte itself took the flip: every one-bit change of it that gives a legal length
+   whose frame fits in n bytes and whose CRC then matches (a flip that cut the frame short cannot
+   be checked). */
+static inline int link_crc_fix(const uint8_t *f, size_t n) {
+  if (n < 1u) return LINK_FIX_NONE;
+  const uint8_t len = f[0];
+  if (len >= LINK_HEADER_LEN + LINK_CRC_LEN && len <= LINK_MAX_LEN && n >= (size_t)len + 1u) {
+    const uint16_t syn = (uint16_t)(link_crc16(f, len - 1u) ^ (uint16_t)((f[len - 1u] << 8) | f[len]));
+    const int r = link_crc_locate(len, syn);
+    if (r != LINK_FIX_NONE) return r;
+  }
+  for (unsigned b = 0; b < 8u; ++b) {
+    const uint8_t l2 = (uint8_t)(len ^ (1u << b));
+    if (l2 < LINK_HEADER_LEN + LINK_CRC_LEN || l2 > LINK_MAX_LEN || (size_t)l2 + 1u > n) continue;
+    const uint16_t c = link_crc16_upd(link_crc16_upd(0xFFFFu, &l2, 1u), f + 1, (size_t)l2 - 2u);
+    if (c == (uint16_t)((f[l2 - 1u] << 8) | f[l2])) return (int)b;
+  }
+  return LINK_FIX_NONE;
 }
 
 /* ---- Little-endian helpers --------------------------------------------------------- */
@@ -300,11 +368,43 @@ typedef struct {
   uint8_t cfg_state, pflags, dir_id, dir_res, dir_det;
 } link_tail_t;
 
+/* RX quality block (protocol 5): the probe's view of the station's replies, sent after an ACK
+   with LINK_R_RXQ, directly after the status tail of a HELLO or HEARTBEAT (never without it).
+   Totals since the probe's boot are cumulative and wrap, so a lost or repeated block changes
+   nothing: the station takes differences. 23 bytes, u16 little-endian:
+     q0      layout (LINK_RXQ_LAYOUT; a receiver decodes the first 23 bytes of any layout >= 1)
+     q1      rseq: report period number, +1 when a station reply followed a frame that carried it
+     q2-3    win: reply windows that ended (HELLO, heartbeat with ACKWIN, OTA_REQ; not sniff RX,
+             not a window aborted by a contact edge)
+     q4-5    ok: ... with a valid station reply
+     q6-7    bad: ... without one but with a rejected entry (length, software CRC) or a packet the
+             radio core rejected
+     q8-9    silent: ... with no sync word at all
+     q10-12  rssi_min, rssi_avg, rssi_max: dBm of the valid replies of the period (LINK_RSSI_NONE)
+     q13     bad_rssi: highest RSSI of the rejected entries of the period ("heard but corrupted")
+     q14-15  gap: longest time without a valid reply in the period, an ongoing gap included,
+             LINK_RXQ_GAP_UNIT_US units, saturating at 0xFFFF
+     q16-17  gap_boot: the same since boot
+     q18     losses: probe-initiated sniff entries (unanswered check-ins) since boot
+     q19     checkins: check-ins started since boot
+     q20     links: unlinked -> linked transitions since boot
+     q21     snf: sniff windows of the last sniff period until the WAKE (saturating; 0 after boot)
+     q22     snf_bad: ... of them with rejected entries (WAKE heard but corrupted) */
+typedef struct {
+  uint8_t layout, rseq;
+  uint16_t win, ok, bad, silent;
+  int8_t rssi_min, rssi_avg, rssi_max, bad_rssi;
+  uint16_t gap, gap_boot;
+  uint8_t losses, checkins, links, snf, snf_bad;
+} link_rxq_t;
+
 typedef struct {
   uint8_t type, seq;
   uint32_t id;
   bool has_tail;     /* HELLO / HEARTBEAT long enough to carry the status tail */
   link_tail_t tail;
+  bool has_rxq;      /* ... and the RX quality block after it (protocol 5, layout >= 1) */
+  link_rxq_t rxq;
   union {
     struct { uint8_t flags, trig_count; uint16_t battery_mv; uint32_t fw_version; uint8_t reset_reason; int8_t rssi; uint8_t proto; } hello;
     struct { uint8_t flags, trig_count; uint16_t battery_mv; int8_t rssi; } heartbeat;
@@ -326,6 +426,13 @@ static inline void link_get_tail(const uint8_t *t, link_tail_t *out) {
   out->layout = t[0]; out->cfg_id = link_get16(t + 1); out->cfg_state = t[3]; out->pflags = t[4];
   out->dir_id = t[5]; out->dir_res = t[6]; out->dir_det = t[7];
 }
+static inline void link_get_rxq(const uint8_t *q, link_rxq_t *out) {
+  out->layout = q[0]; out->rseq = q[1];
+  out->win = link_get16(q + 2); out->ok = link_get16(q + 4); out->bad = link_get16(q + 6); out->silent = link_get16(q + 8);
+  out->rssi_min = (int8_t)q[10]; out->rssi_avg = (int8_t)q[11]; out->rssi_max = (int8_t)q[12]; out->bad_rssi = (int8_t)q[13];
+  out->gap = link_get16(q + 14); out->gap_boot = link_get16(q + 16);
+  out->losses = q[18]; out->checkins = q[19]; out->links = q[20]; out->snf = q[21]; out->snf_bad = q[22];
+}
 
 /* Validates length, CRC, type and body size. n = bytes available in f (>= f[0] + 1).
    A body longer than the type's minimum is accepted and its extra bytes are ignored (see
@@ -345,17 +452,24 @@ static inline bool link_decode(const uint8_t *f, size_t n, link_msg_t *out) {
   const uint8_t *b = f + 1 + LINK_HEADER_LEN;
   out->type = type; out->id = link_get32(f + 2); out->seq = f[6];
   out->has_tail = false;
+  out->has_rxq = false;
   switch (type) {
     case LINK_T_HELLO:
       out->u.hello.flags = b[0]; out->u.hello.trig_count = b[1]; out->u.hello.battery_mv = link_get16(b + 2);
       out->u.hello.fw_version = link_get32(b + 4); out->u.hello.reset_reason = b[8];
       out->u.hello.rssi = (int8_t)b[9]; out->u.hello.proto = b[10];
       if (body >= LINK_BODY_HELLO_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HELLO, &out->tail); }
+      if (body >= LINK_BODY_HELLO_RXQ && b[LINK_BODY_HELLO_TAIL] >= 1u) {
+        out->has_rxq = true; link_get_rxq(b + LINK_BODY_HELLO_TAIL, &out->rxq);
+      }
       break;
     case LINK_T_HEARTBEAT:
       out->u.heartbeat.flags = b[0]; out->u.heartbeat.trig_count = b[1];
       out->u.heartbeat.battery_mv = link_get16(b + 2); out->u.heartbeat.rssi = (int8_t)b[4];
       if (body >= LINK_BODY_HEARTBEAT_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HEARTBEAT, &out->tail); }
+      if (body >= LINK_BODY_HEARTBEAT_RXQ && b[LINK_BODY_HEARTBEAT_TAIL] >= 1u) {
+        out->has_rxq = true; link_get_rxq(b + LINK_BODY_HEARTBEAT_TAIL, &out->rxq);
+      }
       break;
     case LINK_T_TRIGGERED:
       out->u.triggered.flags = b[0]; out->u.triggered.trig_count = b[1];
@@ -483,6 +597,18 @@ static inline size_t link_append_tail(uint8_t *f, const link_tail_t *t) {
   p[0] = t->layout; link_put16(p + 1, t->cfg_id); p[3] = t->cfg_state; p[4] = t->pflags;
   p[5] = t->dir_id; p[6] = t->dir_res; p[7] = t->dir_det;
   return link_finish(f, body + LINK_TAIL_LEN);
+}
+/* f holds a finished frame that ends with the status tail: appends the RX quality block (layout
+   written as LINK_RXQ_LAYOUT), rewrites the length byte and the CRC, returns the new size (L + 1). */
+static inline size_t link_append_rxq(uint8_t *f, const link_rxq_t *q) {
+  const size_t body = (size_t)f[0] - LINK_HEADER_LEN - LINK_CRC_LEN;
+  uint8_t *p = f + 1 + LINK_HEADER_LEN + body;
+  p[0] = (uint8_t)LINK_RXQ_LAYOUT; p[1] = q->rseq;
+  link_put16(p + 2, q->win); link_put16(p + 4, q->ok); link_put16(p + 6, q->bad); link_put16(p + 8, q->silent);
+  p[10] = (uint8_t)q->rssi_min; p[11] = (uint8_t)q->rssi_avg; p[12] = (uint8_t)q->rssi_max; p[13] = (uint8_t)q->bad_rssi;
+  link_put16(p + 14, q->gap); link_put16(p + 16, q->gap_boot);
+  p[18] = q->losses; p[19] = q->checkins; p[20] = q->links; p[21] = q->snf; p[22] = q->snf_bad;
+  return link_finish(f, body + LINK_RXQ_LEN);
 }
 
 /* ---- Remote parameters, layout 1 (protocol 4) -----------------------------------------------

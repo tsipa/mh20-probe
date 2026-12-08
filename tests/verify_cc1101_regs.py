@@ -475,8 +475,95 @@ def radio_task(B):
         'until its next pass, also when the 32-bit clock comes round 2^32 us later; the pass count skips the '
         'latched value when it comes round.')
 
+def rwin():
+    """Closes the radio task's window; returns its fields (StationLink::RadioWindow)."""
+    syncs = call('rWindow', 0)  # closes it (and returns syncs); the other fields of the copy follow
+    keys = ('txFrames', 'pkts', 'skips', 'rxErrors', 'badId', 'freqMin', 'freqMax', 'freqLast', 'freqAny', 'noiseMin',
+            'noiseMax', 'noiseSum', 'noiseN')
+    return dict(zip(keys, (call('rWindow', k) for k in range(1, len(keys) + 1))), syncs=syncs)
+def bad_frames():
+    out = []
+    while call('rBad', 0):
+        n = call('rBad', 1)
+        out.append(dict(n=n, rssi=call('rBad', 2), lqi=call('rBad', 3), id=call('rBad', 4), at=call('rBad', 5) & 0xFFFFFFFF,
+                        f=bytes(call('rBad', 6 + i) & 0xFF for i in range(n))))
+    return out
+RSSI_READ = 0x34 | 0xC0                          # RSSI status register read (header with read and burst bits)
+
+def radio_metrics(B):
+    say = print if B == 0 else (lambda *a: None)
+    T = B + 1000000
+    # The window's counts: a packet (its FREQEST and LQI), our ACK (a TX frame), a stray length byte (a skip);
+    # sync words counted on GDO0 (ours too).
+    setup(T); rwin(); bad_frames()
+    call('mockFreqest', 0xFB)                    # -5 steps
+    packet(hb(ACKWIN), T)
+    call('mockClearLog')
+    service(T + 300)
+    lg = log()
+    assert rs('acks') == 1 and call('rStat', 23) == 0x30 and call('rStat', 24) == 0   # LQI from the status byte, FEED_OK
+    # The reply path's SPI accesses are those of version 15: FREQEST, RXBYTES twice, the FIFO (length byte,
+    # rest), RXBYTES twice (empty), TXBYTES twice, the FIFO, STX; no RSSI read (the noise floor) before the STX.
+    assert lg[0] == 0x32 | 0xC0 and lg.index(STX) > 0 and RSSI_READ not in lg[:lg.index(STX)], lg
+    assert lg[:lg.index(STX) + 1] == [0xF2, 0xFB, 0xFB, 0xFF, 0xFF, 0xFB, 0xFB, 0xFA, 0xFA, 0x7F, STX], lg
+    our_end(T + 300, 10); service(T + 300 + air(10) + 100)
+    fifo([200]); edge(1, T + 14000); edge(0, T + 14160); service(T + 14300)
+    w = rwin()
+    assert (w['syncs'], w['txFrames'], w['pkts'], w['skips'], w['rxErrors'], w['badId'], w['noiseN']) == (3, 1, 1, 1, 0, 0, 0), w
+    assert (w['freqMin'], w['freqMax'], w['freqLast'], w['freqAny']) == (-5, -5, -5, 1) and call('rStat', 27) == 1, w
+    assert rwin()['freqAny'] == 0 and rwin()['syncs'] == 0  # the next window starts empty
+    # Bad frames: counted when they carry the paired id, three per window kept with their bytes, RSSI and LQI.
+    setup(T); rwin(); bad_frames()
+    for k in range(5):
+        f = bytearray(hb(seq=k)); f[8] ^= 0x01   # a body byte flipped: the CRC fails, the id stays
+        if k == 4: f[2] ^= 0xFF                   # ... and here the id as well: not the paired probe
+        packet(bytes(f), T + 4000 * (k + 1))
+        service(T + 4000 * (k + 1) + 300)
+        assert call('rStat', 24) == 2              # FEED_BAD
+    got = bad_frames()
+    assert len(got) == 3 and all(g['id'] == 1 and g['n'] == 14 and g['lqi'] == 0x30 for g in got), got
+    assert got[0]['at'] == W(T + 4000) and got[0]['f'][8] == hb(seq=0)[8] ^ 1 and got[0]['rssi'] == -66, got[0]
+    assert rwin()['badId'] == 4 and rs('framesBad') == 5
+    f = bytearray(hb(seq=9)); f[8] ^= 0x01
+    packet(bytes(f), T + 40000); service(T + 40300)
+    assert len(bad_frames()) == 1  # a new window, a new quota
+    # Noise floor: an RSSI read at most every 100 ms when nothing is on the air, kept 1.5 ms later.
+    setup(T); rwin()
+    call('mockRssi', 0x10)                       # 16 / 2 - 74 = -66 dBm
+    service(T + 2000)
+    assert log().count(RSSI_READ) == 1 and rwin()['noiseN'] == 0  # taken, not confirmed yet
+    service(T + 2000 + 1499); service(T + 2000 + 1500)
+    w = rwin()
+    assert (w['noiseN'], w['noiseMin'], w['noiseMax'], w['noiseSum']) == (1, -66, -66, -66), w
+    call('mockClearLog')
+    service(T + 50000)                           # within the period: none
+    assert log().count(RSSI_READ) == 0
+    service(T + 102000); service(T + 104000)     # the next one
+    assert log().count(RSSI_READ) == 1 and rwin()['noiseN'] == 1
+    # A sync word within 1.5 ms of the sample: it caught a preamble or sync word, dropped.
+    service(T + 210000)
+    edge(1, T + 210000 + 900); call('rGdo', 1); service(T + 210000 + 950); call('rGdo', 0)
+    edge(0, T + 210000 + 3000); service(T + 213500)
+    assert rwin()['noiseN'] == 0 and rs('framesBad') == 1   # (the discarded packet end)
+    # Never with GDO0 high, while we transmit, or within 1 ms of a packet end.
+    call('mockClearLog'); call('rGdo', 1); service(T + 400000); call('rGdo', 0)
+    assert log().count(RSSI_READ) == 0
+    packet(hb(ACKWIN), T + 500000); call('mockClearLog'); service(T + 500300)
+    assert rs('txBusy') and log().count(RSSI_READ) == 0   # the reply first; a TX blocks sampling
+    service(T + 500300 + 2000)
+    assert log().count(RSSI_READ) == 0
+    our_end(T + 500300, 10); service(T + 500300 + air(10) + 100)
+    assert log().count(RSSI_READ) == 0                    # 60 us after our end: not quiet yet
+    service(T + 500300 + air(10) + 1100)
+    assert log().count(RSSI_READ) == 1 and rs('lockErrors') == 0
+    say('PASS: radio task metrics: per window sync words (ours included), our frames, packets, skips, the paired id in '
+        'bad frames (3 kept per window with bytes, RSSI and LQI), FREQEST min/max/last, the LQI reaches the link; the '
+        'noise floor sampled at most every 100 ms when the air is quiet and kept only without a sync word in 1.5 ms; '
+        'the reply path\'s SPI accesses unchanged (no RSSI read before the STX).')
+
 for B in (0, 2**32 - 2000000):
     radio_task(B)
+    radio_metrics(B)
 result = {'passed': True, 'registers': {NAMES[a]: '0x%02X' % v for a, v in sorted(regs.items())},
           'rf': {'frequency_hz': round(f_actual, 1), 'bitrate_bps': round(rate, 1), 'deviation_hz': round(dev, 1),
                  'rx_filter_hz': round(bw), 'if_hz': round(f_if)},

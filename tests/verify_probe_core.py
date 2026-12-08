@@ -8,7 +8,8 @@ bounded wait for a closure after the expiry and the bootloader's 3-trial cap), t
 (happy path, rollback and every failure), malformed frames, longer bodies of newer stations and
 32-bit clock wrap-around; protocol 4: the status tail and report delivery, the check-in before every
 sniff the probe starts itself, remote parameters (apply, refuse, busy, probation, confirm, revert,
-limits, the trip path unchanged) and the AWAKE, RESET and SIM directives."""
+limits, the trip path unchanged) and the AWAKE, RESET and SIM directives; protocol 5: the RX quality
+counts, the report block and its delivery, the block codec and the single-bit locator."""
 from pathlib import Path
 import struct
 import sys
@@ -239,7 +240,7 @@ def test_boot_first_link(base):
     assert hello.bits & B_IRQ and hello.bits & B_ABORT and not hello.led
     m = hello.m
     assert m['id'] == ID and m['flags'] == pl.F_RFLAGS | pl.F_ACKWIN and m['trig'] == 0 and m['battery'] == 3000
-    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 4
+    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 5
     assert m['has_tail'] and hello.tx[0] == 6 + 19 + 2 and pl.airtime(hello.tx) == HELLO_AIR  # 19-byte body: 5.76 ms
     # No station frame yet: every heartbeat slot repeats the HELLO with a reply window; the slot
     # at the first-link timeout (3 s) is the check-in: the 31st HELLO, with CHECKIN in its tail.
@@ -251,7 +252,7 @@ def test_boot_first_link(base):
         assert a.m['rssi'] == pl.RSSI_NONE and a.m['fw'] == V1 and a.m['reset'] == 3
         assert a.led == (k % 10 == 1)  # 1 Hz; the first HELLO does not flash
         assert a.bits & B_ABORT and a.bits & B_IRQ
-        assert a.m['tail']['pflags'] == pl.P_BOOT | (pl.P_CHECKIN if k == 30 else 0), (k, a.m['tail'])
+        assert a.m['tail']['pflags'] == pl.P_BOOT | pl.P_RXQ | (pl.P_CHECKIN if k == 30 else 0), (k, a.m['tail'])
     seqs = [a.m['seq'] for a in s.tx()]
     assert seqs == [(seqs[0] + i) % 256 for i in range(len(seqs))]
     sleeps = [a for a in s.acts if a.kind == SLEEP_A and a.t < 3 * S]
@@ -362,7 +363,7 @@ def test_link_and_timeout(base):
     # CHECKIN; unanswered, the probe sniffs at the end of the window.
     checkin = s.tx()[-1]
     assert checkin.t == expect and checkin.type == pl.HEARTBEAT and checkin.win == 3000 and checkin.flags & pl.F_ACKWIN
-    assert checkin.m['tail']['pflags'] == pl.P_CHECKIN and pl.airtime(checkin.tx) == TAIL_HB_AIR
+    assert checkin.m['tail']['pflags'] == pl.P_CHECKIN | pl.P_RXQ and pl.airtime(checkin.tx) == TAIL_HB_AIR
     assert to_sniff.t == checkin.te == expect + LEAD_COLD + TAIL_HB_AIR + 3000
     assert s.tx()[-2].t == expect - 100 * MS and not s.tx()[-2].m['has_tail']
     s.check_clock()
@@ -416,7 +417,7 @@ def test_wake_in_reply_window():
     to_sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
     slot = -(-(last_ack + 30 * S) // (100 * MS)) * 100 * MS
     checkin = wins[-1]  # a WAKE in the check-in window is no answer either
-    assert checkin.t == slot and checkin.m['tail']['pflags'] == pl.P_CHECKIN and to_sniff.t == checkin.te
+    assert checkin.t == slot and checkin.m['tail']['pflags'] == pl.P_CHECKIN | pl.P_RXQ and to_sniff.t == checkin.te
     assert not s.u('linked')
     # A trial image that hears only WAKEs is not confirmed and resets at 120 s.
     s = new_sim(image=trial_image())
@@ -1602,7 +1603,7 @@ def test_boot_hello_link():
     assert first.ev == EV_RX_FRAME and not s.tx(pl.HELLO, since=first.t + 1)  # never back to the HELLO phase
     sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
     ci = s.tx()[-1]
-    assert tail_of(ci)['pflags'] == pl.P_CHECKIN and 30 * S <= ci.t - last <= 30 * S + 100 * MS and sniff.t == ci.te
+    assert tail_of(ci)['pflags'] == pl.P_CHECKIN | pl.P_RXQ and 30 * S <= ci.t - last <= 30 * S + 100 * MS and sniff.t == ci.te
     # SLEEP in the phase: sniff at once, nothing more sent.
     s = hello_sim()
     s.run(40 * S, lambda sim, a: (500, pl.sleep(ID), -50) if a.t >= 20 * S else None)
@@ -1972,14 +1973,14 @@ def test_tail_hello():
     s.run(50 * MS)
     h = s.tx(pl.HELLO)[0]
     t = tail_of(h)
-    assert h.tx[0] == 27 and h.m['proto'] == 4 and t and pl.airtime(h.tx) == HELLO_AIR
+    assert h.tx[0] == 27 and h.m['proto'] == 5 and t and pl.airtime(h.tx) == HELLO_AIR
     assert (t['layout'], t['cfg_id'], t['cfg_state'], t['pflags'], t['dir_id'], t['dir_res'], t['dir_det']) == \
-        (1, 0, 0, pl.P_BOOT, 0, 0, 0)
+        (1, 0, 0, pl.P_BOOT | pl.P_RXQ, 0, 0, 0)
     s = new_sim()
     s.call('sim_mode', 1, pl.DR_APPLIED)  # a rig image: the contact simulator is there
     s.boot()
     s.run(50 * MS)
-    assert tail_of(s.tx(pl.HELLO)[0])['pflags'] == pl.P_BOOT | pl.P_SIM
+    assert tail_of(s.tx(pl.HELLO)[0])['pflags'] == pl.P_BOOT | pl.P_SIM | pl.P_RXQ
     # Linked: plain heartbeats, also those with a reply window (no report pending).
     s = linked_sim()
     s.run(5 * S, acker())
@@ -1991,7 +1992,7 @@ def test_tail_hello():
     s.cycle(t0 + 50 * S, t0 + 70 * S, 6380, pl.wake(ID))
     s.run(t0 + 62 * S)
     h = s.tx(pl.HELLO, since=t0)[0]
-    assert tail_of(h)['pflags'] == 0 and tail_of(h)['cfg_id'] == 0
+    assert tail_of(h)['pflags'] == pl.P_RXQ and tail_of(h)['cfg_id'] == 0
 
 
 def test_config_apply():
@@ -2225,7 +2226,7 @@ def test_checkin():
         n0 = len(s.tx())
         s.run(slot + 1 * S)
         new = s.tx()[n0:]
-        assert len(new) == 1 and new[0].t == slot and new[0].win == 3000 and tail_of(new[0])['pflags'] == pl.P_CHECKIN
+        assert len(new) == 1 and new[0].t == slot and new[0].win == 3000 and tail_of(new[0])['pflags'] == pl.P_CHECKIN | pl.P_RXQ
         assert [a for a in s.all() if a.mode == M_SNIFF][0].t == new[0].te
         s.check_clock()
     # The answer decides (checked right after the window).
@@ -2244,7 +2245,7 @@ def test_checkin():
         s, slot = linked_then_silent()
         s.run(slot - 1)
         ci = send(s, f)
-        assert ci.t == slot and tail_of(ci)['pflags'] == pl.P_CHECKIN, name
+        assert ci.t == slot and tail_of(ci)['pflags'] == pl.P_CHECKIN | pl.P_RXQ, name
         assert ok(s), name
         if name == 'ack':  # linked for another link timeout, then the next check-in
             s.run(ci.te + 29 * S)
@@ -2306,6 +2307,345 @@ def test_report_delivery():
     assert all(not a.m['has_tail'] for a in s.tx(pl.OTA_REQ, pl.OTA_RESULT))
 
 
+# ---- Protocol 5: RX quality counts, the report block, the single-bit locator ---------------------
+RXQ_K = dict(win=0, ok=1, bad=2, silent=3, losses=4, checkins=5, links=6, rseq=7, snf_cur=8, snf_bad_cur=9,
+             snf_last=10, snf_bad_last=11, req=12, out=13, peer=14, gap_run=15, p_rssi_min=16, p_rssi_max=17,
+             p_bad_rssi=18, p_rssi_n=19, p_rssi_sum=20, p_gap_us=21, i_rssi_min=22, i_rssi_max=23, i_bad_rssi=24,
+             i_rssi_n=25, i_rssi_sum=26, i_gap_us=27, gap_boot_us=28, last_ok_us=29, last_gap_us=30, last_rssi=31)
+TAIL_HB_RXQ_AIR, HELLO_RXQ_AIR = (9 + 44) * 160, (9 + 50) * 160  # 8.48 ms, 9.44 ms
+FIX_NONE, FIX_OK = -1, -2
+
+
+def rxq(s, k):
+    return s.call('rxq', RXQ_K[k])
+
+
+def ended_windows(s):
+    """Reply windows that ended with a frame or a timeout (not aborted by a contact edge)."""
+    return len([a for a in s.acts if a.kind == TX_A and a.win and a.ev in (EV_RX_FRAME, EV_RX_TIMEOUT)])
+
+
+class RxqStation:
+    """Answers reply windows by mode: 'ok' (an ACK with rflags and the RSSI from rssi, cycled), 'bad'
+    (no frame, rx_bad 1 with bad_rssi), 'other' (a sync word, nothing decoded), 'wake' (a WAKE),
+    'silent' (nothing)."""
+
+    def __init__(self, mode='ok', rssi=(-50,), rflags=None, bad_rssi=-35):
+        self.mode, self.rssi, self.rflags, self.bad_rssi, self.n = mode, rssi, rflags, bad_rssi, 0
+        self.sent = []  # RSSI of every ACK delivered
+
+    def __call__(self, sim, a):
+        self.n += 1
+        if self.mode == 'ok':
+            self.sent.append(self.rssi[self.n % len(self.rssi)])
+            return 600, pl.ack(ID, self.n, -40, a.m['seq'], self.rflags), self.sent[-1]
+        if self.mode == 'bad':
+            sim.call('rx_diag', 1, 1, self.bad_rssi)
+        elif self.mode == 'other':
+            sim.call('rx_diag', 0, 1, pl.RSSI_NONE)
+        elif self.mode == 'wake':
+            return 600, pl.wake(ID), -45
+        return None
+
+
+def check_window_sum(s):
+    w, ok, bad, sil = (rxq(s, k) for k in ('win', 'ok', 'bad', 'silent'))
+    assert w == ended_windows(s) and ok + bad + sil <= w, (w, ok, bad, sil, ended_windows(s))
+
+
+def test_rxq_counts():
+    s = new_sim()
+    s.boot()
+    st = RxqStation('silent')
+    s.run(1 * S, st)
+    n = ended_windows(s)
+    assert n >= 9 and rxq(s, 'win') == rxq(s, 'silent') == n and rxq(s, 'ok') == rxq(s, 'bad') == 0
+    assert rxq(s, 'gap_run') and rxq(s, 'links') == 0 and rxq(s, 'p_rssi_n') == 0 and rxq(s, 'p_rssi_min') == pl.RSSI_NONE
+    # The first reply: the gap from boot, one link.
+    st.mode, st.rssi = 'ok', (-40, -60)
+    s.run(1200 * MS, st)
+    first = [a for a in s.acts if a.ev == EV_RX_FRAME][0]
+    assert rxq(s, 'ok') == 1 and rxq(s, 'links') == 1 and rxq(s, 'last_gap_us') == first.te == rxq(s, 'gap_boot_us')
+    assert rxq(s, 'last_ok_us') == s.clock(first.te) and rxq(s, 'p_gap_us') == first.te
+    # Replies every 500 ms, RSSI -40 / -60: the extremes and the sum of the period and the interval.
+    s.run(4 * S, st)
+    k = rxq(s, 'ok')
+    assert k == len([a for a in s.acts if a.ev == EV_RX_FRAME]) == len(st.sent) >= 6
+    assert rxq(s, 'p_rssi_n') == rxq(s, 'i_rssi_n') == k and set(st.sent) == {-40, -60}
+    assert (rxq(s, 'p_rssi_min'), rxq(s, 'p_rssi_max'), rxq(s, 'last_rssi')) == (-60, -40, st.sent[-1])
+    assert rxq(s, 'p_rssi_sum') == sum(st.sent) == rxq(s, 'i_rssi_sum')
+    assert rxq(s, 'p_gap_us') == rxq(s, 'gap_boot_us') == first.te  # the longest so far: from boot
+    check_window_sum(s)
+    # Rejected entries (bad, the highest RSSI of them), a sync word without a frame (other), a WAKE (other).
+    w0, b0, o0 = rxq(s, 'win'), rxq(s, 'bad'), rxq(s, 'ok')
+    for mode, bad_rssi in (('bad', -35), ('bad', -70), ('other', 0), ('wake', 0), ('silent', 0)):
+        st.mode, st.bad_rssi = mode, bad_rssi
+        w = rxq(s, 'win')
+        while rxq(s, 'win') == w:
+            s.step(st)
+    assert (rxq(s, 'win') - w0, rxq(s, 'bad') - b0, rxq(s, 'ok') - o0) == (5, 2, 0)
+    assert rxq(s, 'p_bad_rssi') == rxq(s, 'i_bad_rssi') == -35 and rxq(s, 'silent') == n + 1
+    check_window_sum(s)
+    # The gap the next reply ends: from the last reply over the five windows without one.
+    last_ok = [a for a in s.acts if a.ev == EV_RX_FRAME and a.rx_type == pl.ACK][-1].te
+    st.mode = 'ok'
+    w = rxq(s, 'win')
+    while rxq(s, 'win') == w:
+        s.step(st)
+    now = [a for a in s.acts if a.ev == EV_RX_FRAME][-1].te
+    assert rxq(s, 'last_gap_us') == now - last_ok == rxq(s, 'p_gap_us') == rxq(s, 'gap_boot_us') and now - last_ok >= 2900 * MS
+    # The interval: its extremes, an ongoing gap included; only i_* restart.
+    p = [rxq(s, k) for k in ('p_rssi_min', 'p_rssi_max', 'p_rssi_n', 'p_gap_us', 'p_bad_rssi')]
+    assert s.call('rxq_interval', 0) == -60 and [s.call('rxq_interval', i) for i in range(1, 6)][1:] == \
+        [-40, -35, now - last_ok, now - last_ok]
+    assert (rxq(s, 'i_rssi_n'), rxq(s, 'i_rssi_min'), rxq(s, 'i_bad_rssi'), rxq(s, 'i_gap_us')) == (0, pl.RSSI_NONE, pl.RSSI_NONE, 0)
+    assert p == [rxq(s, k) for k in ('p_rssi_min', 'p_rssi_max', 'p_rssi_n', 'p_gap_us', 'p_bad_rssi')]
+    st.mode = 'silent'
+    s.run(s.now() + 2 * S, st)
+    gap = s.now() - now
+    assert s.call('rxq_interval', 0) == pl.RSSI_NONE and s.call('rxq_interval', 4) == gap
+    assert s.call('rxq_interval', 5) == now - last_ok > gap > 1900 * MS
+    # A CONTACT-aborted window is not counted.
+    st.mode = 'ok'
+    s.run(s.now() + 600 * MS, st)
+    while not (s.pending().kind == TX_A and s.pending().win):
+        s.step(st)
+    hb = s.pending()
+    s.edge(hb.t + LEAD_HOT + pl.airtime(hb.tx) + 1000)
+    s.run(hb.t + 400 * MS, st)
+    assert [a for a in s.acts if a.t == hb.t][0].ev == EV_CONTACT
+    check_window_sum(s)
+    # Sniff windows are not reply windows; losses count only unanswered check-ins, not SLEEP.
+    s = linked_sim()
+    send(s, pl.sleep(ID))
+    t0 = s.now()
+    s.run(t0 + 200 * S)
+    assert rxq(s, 'losses') == 0 and rxq(s, 'checkins') == 0 and not rxq(s, 'gap_run') and rxq(s, 'snf_cur') == 3
+    check_window_sum(s)
+    print('PASS: RX quality counts: reply windows ok / bad / silent / other (a WAKE, a sync word without a frame), '
+          'RSSI min/max/sum of the period and of the interval, the highest rejected RSSI, gaps (from boot, between '
+          'replies, ongoing; the interval restarts only i_*), CONTACT-aborted and sniff windows not counted, SLEEP '
+          'no loss.')
+
+
+def test_rxq_sniff_and_gaps():
+    # Check-in expiry: a loss and a check-in; the gap is frozen in sniff and restarts at the WAKE.
+    s = linked_sim()
+    last = [a for a in s.acts if a.ev == EV_RX_FRAME][-1].te
+    s.run(last + 31 * S)
+    assert s.u('mode') == M_SNIFF and (rxq(s, 'losses'), rxq(s, 'checkins'), rxq(s, 'gap_run')) == (1, 1, 0)
+    sniff_t = [a for a in s.all() if a.mode == M_SNIFF][0].t
+    assert rxq(s, 'gap_boot_us') == sniff_t - last == rxq(s, 'p_gap_us')
+    s.run(last + 100 * S)
+    s.call('rxq_interval', 0)
+    assert s.call('rxq_interval', 4) == sniff_t - last  # frozen: no ongoing gap in sniff
+    # Two sniff periods: windows 1-2 empty, 3 with a corrupted WAKE (rx_bad), 4 with the WAKE.
+    t_s = sniff_t
+    s.run(t_s + 150 * S)  # past the windows at +60 s and +120 s
+    assert (rxq(s, 'snf_cur'), rxq(s, 'snf_bad_cur')) == (2, 0)
+    s.call('rx_diag', 1, 1, -33)
+    s.run(t_s + 200 * S)
+    assert (rxq(s, 'snf_cur'), rxq(s, 'snf_bad_cur')) == (3, 1)
+    s.cycle(t_s + 239 * S, t_s + 241 * S, 6380, pl.wake(ID))
+    s.run(t_s + 241 * S)
+    wake_t = [a for a in s.acts if a.kind == RX_A and a.ev == EV_RX_FRAME][-1].te
+    assert s.u('mode') == M_ACTIVE and (rxq(s, 'snf_last'), rxq(s, 'snf_bad_last'), rxq(s, 'snf_cur')) == (4, 1, 0)
+    assert rxq(s, 'gap_run') and rxq(s, 'last_ok_us') == s.clock(wake_t)
+    while rxq(s, 'links') == 1:
+        s.step(acker())
+    reply_t = [a for a in s.acts if a.kind == TX_A and a.rx_type == pl.ACK and a.t > wake_t][0].te
+    assert rxq(s, 'last_gap_us') == reply_t - wake_t > 900 * MS  # from the WAKE to the first reply
+    send(s, pl.sleep(ID))
+    t1 = s.now()
+    s.cycle(t1 + 59 * S, t1 + 61 * S, 6380, pl.wake(ID))
+    s.run(t1 + 61 * S)
+    assert (rxq(s, 'snf_last'), rxq(s, 'snf_bad_last'), rxq(s, 'losses')) == (1, 0, 1)
+    # The running gap saturates at 2000 s: a boot HELLO phase of 2000 s without a station.
+    s = new_sim()
+    s.cfg(CFG_HELLO, 2000 * S)
+    s.boot()
+    s.ff(2010 * S)
+    assert s.u('mode') == M_SNIFF and rxq(s, 'gap_boot_us') == 2000 * S and rxq(s, 'losses') == 1
+    print('PASS: RX quality gaps and sniff: a check-in expiry is one loss (gap frozen in sniff, restarted at the '
+          'WAKE), sniff windows per period with the corrupted WAKEs (4/1, then 1/0), the running gap saturates at '
+          '2000 s.')
+
+
+def test_rxq_report():
+    s = linked_sim()
+    send(s, pl.ack(ID))
+    plain = send(s, pl.ack(ID))
+    assert not plain.m['has_tail'] and not rxq(s, 'peer')
+    # LINK_R_RXQ: the next window's heartbeat carries tail + block (L 44); repeated until answered.
+    w0 = rxq(s, 'win')
+    send(s, pl.ack(ID, rflags=pl.R_RXQ))
+    assert rxq(s, 'req') and rxq(s, 'peer')
+    b1 = send(s, None)
+    assert b1.tx[0] == 44 and pl.airtime(b1.tx) == TAIL_HB_RXQ_AIR and b1.m['has_rxq'] and b1.win == 3000
+    assert tail_of(b1)['pflags'] == pl.P_RXQ
+    q1 = b1.m['rxq']
+    assert (q1['layout'], q1['rseq'], q1['win'], q1['ok'], q1['links'], q1['snf']) == (1, 0, w0 + 1, rxq(s, 'ok'), 1, 0)
+    assert (q1['rssi_min'], q1['rssi_max']) == (-50, -47) and -50 <= q1['rssi_avg'] <= -47 and q1['bad_rssi'] == pl.RSSI_NONE
+    b2 = send(s, pl.ack(ID))  # still requested (the last one was not answered): this one is answered
+    q2 = b2.m['rxq']
+    assert b2.m['has_rxq'] and q2['rseq'] == 0 and q2['win'] == q1['win'] + 1 and q2['silent'] == q1['silent'] + 1
+    assert q2['gap'] >= 99 and q2['gap'] > q1['gap'] >= 49  # the ongoing gap (10 ms units) grew by a window
+    assert rxq(s, 'rseq') == 1 and not rxq(s, 'req') and rxq(s, 'p_rssi_n') == 1  # the delivering reply opens the period
+    b3 = send(s, pl.ack(ID))
+    assert not b3.m['has_tail'] and b3.tx[0] == 13
+    # Never on TRIGGERED, RELEASED, CONTACT heartbeats, OTA_REQ or OTA_RESULT (lengths too), even requested.
+    send(s, pl.ack(ID, rflags=pl.R_RXQ))
+    T = s.now() + 1000
+    s.edge(T, T + 1200 * MS)
+    s.run(T + 2 * S)
+    for a in s.tx(since=T):
+        if a.type == pl.TRIGGERED or (a.type == pl.HEARTBEAT and a.flags & pl.F_CONTACT):
+            assert not a.m['has_tail'] and a.tx[0] == 13, a
+        if a.type == pl.RELEASED:
+            assert a.tx[0] == 15, a
+    first = [a for a in s.tx(pl.HEARTBEAT, since=T + 1200 * MS) if a.win][0]
+    assert first.m['has_rxq'] and first.tx[0] == 44  # the request goes out at the first window after the release
+    send(s, pl.offer(ID, 1, V2, 9000, 0))  # a reply: delivers the block; OTA mode
+    assert s.u('mode') == M_OTA and not rxq(s, 'req')
+    send(s, pl.ack(ID, rflags=pl.R_RXQ))  # asked again in an OTA_REQ window (an OTA miss)
+    assert rxq(s, 'req')
+    t_ota = s.now()
+    s.run(t_ota + 3 * S)
+    ota = s.tx(pl.OTA_REQ, pl.OTA_RESULT, since=t_ota)
+    assert len(ota) >= 20 and all(a.tx[0] in (17, 14) for a in ota) and s.u('mode') == M_ACTIVE, [a.tx[0] for a in ota]
+    assert [a for a in s.tx(pl.HEARTBEAT, since=t_ota) if a.win][0].m['has_rxq']
+    check_window_sum(s)
+    # QUERY + RXQ + SERVICE in one ACK: all three honoured.
+    s = linked_sim()
+    send(s, pl.ack(ID, rflags=pl.R_QUERY | pl.R_RXQ | pl.R_SERVICE))
+    b = send(s, pl.ack(ID, rflags=pl.R_SERVICE))
+    assert s.u('service') and b.m['has_rxq'] and tail_of(b) and not send(s, pl.ack(ID)).m['has_tail']
+    # After a station asked once: the check-in frame carries the block, and the HELLO after the sniff
+    # and the WAKE (the request survives sniff), with the sniff windows that led to it.
+    last = [a for a in s.acts if a.ev == EV_RX_FRAME][-1].te
+    slot = -(-(last + 30 * S) // (100 * MS)) * 100 * MS
+    s.run(slot + 1 * S)
+    ci = s.tx(since=slot)[0]
+    assert ci.m['has_rxq'] and tail_of(ci)['pflags'] == pl.P_CHECKIN | pl.P_RXQ and ci.tx[0] == 44
+    assert ci.m['rxq']['checkins'] == 1 and ci.m['rxq']['losses'] == 0 and ci.m['rxq']['gap'] >= 2990
+    sniff_t = [a for a in s.all() if a.mode == M_SNIFF][0].t
+    s.cycle(sniff_t + 119 * S, sniff_t + 121 * S, 6380, pl.wake(ID))
+    s.run(sniff_t + 121 * S)
+    h = s.tx(pl.HELLO, since=sniff_t)[0]
+    q = h.m['rxq']
+    assert h.tx[0] == 50 and pl.airtime(h.tx) == HELLO_RXQ_AIR and (q['losses'], q['checkins'], q['snf'], q['snf_bad']) == (1, 1, 2, 0)
+    assert q['gap'] >= 2990 and q['gap_boot'] >= 2990 and q['links'] == 1  # the period's gap: the one before the sniff
+    wake_t = [a for a in s.acts if a.kind == RX_A and a.ev == EV_RX_FRAME][-1].te
+    assert rxq(s, 'gap_run') and rxq(s, 'last_ok_us') == s.clock(wake_t)  # restarted at the WAKE
+    # A station that never asks (protocol 4): frames as in version 15 apart from the pflag and the proto.
+    s = linked_sim()
+    s.run(40 * S, acker())
+    assert all(not a.m['has_rxq'] for a in s.tx()) and not rxq(s, 'peer')
+    print('PASS: RX quality block: only after an ACK with LINK_R_RXQ, in the next HELLO or ACKWIN heartbeat (L 44, '
+          '8.48 ms; HELLO L 50), repeated until a reply follows (rseq +1, period restarted), never on TRIGGERED, '
+          'RELEASED, CONTACT, OTA_REQ or OTA_RESULT frames; with QUERY and SERVICE; once asked, every check-in and the '
+          'HELLO after a loss carry it; a station that never asks sees version 15 frames.')
+
+
+def test_rxq_wire():
+    # link_append_rxq / link_decode round trip; layout 0 and a short block are not decoded, a longer
+    # block of a future layout is (its first 23 bytes).
+    blk = dict(rseq=7, win=300, ok=290, bad=6, silent=3, rssi_min=-71, rssi_avg=-60, rssi_max=-52, bad_rssi=-48,
+               gap=123, gap_boot=4567, losses=2, checkins=3, links=4, snf=5, snf_bad=1)
+    for mk, L in ((lambda tb: pl.heartbeat(ID, 9, tail_bytes=tb), 44), (lambda tb: pl.hello(ID, 9, tail_bytes=tb), 50)):
+        t = pl.tail(pflags=pl.P_RXQ)
+        base = mk(t)
+        scratch = bytearray(256)
+        scratch[:len(base)] = base
+        scratch[128:128 + 23] = pl.rxq(layout=9, **blk)  # append writes layout 1 whatever the source
+        sim = Sim()
+        sim.scratch(scratch)
+        assert sim.u('rxq_append') == L + 1
+        got = bytes(sim.mem.read(sim.store, sim.u('scratch_ptr'), sim.u('scratch_ptr') + L + 1))
+        assert got == mk(t + pl.rxq(**blk)), got.hex()
+        m = pl.decode(got)
+        assert m['has_rxq'] and m['rxq'] == dict(layout=1, **blk)
+        assert sim.call('rxq_decode', L + 1, 0) == 7
+        assert [sim.call('rxq_decode', L + 1, k) for k in range(1, 18)] == [1] + [blk[n] for n in pl.RXQ_NAMES[1:]]
+        for tb, want in ((t + pl.rxq(layout=0, **blk), 3), (t + pl.rxq(**blk)[:22], 3), (t + pl.rxq(layout=2, **blk) + b'\x01' * 5, 7)):
+            f = mk(tb)
+            sim.scratch(f)
+            assert sim.call('rxq_decode', len(f), 0) == want, (tb.hex(), want)
+        assert sim.call('rxq_decode', len(f), 1) == 2 and sim.call('rxq_decode', len(f), 3) == 300
+    print('PASS: RX quality block on the wire: link_append_rxq builds what the reference encoder builds (HELLO L 50, '
+          'HEARTBEAT L 44), link_decode reads it; layout 0 or a short block is ignored, a longer block of a later '
+          'layout is read.')
+
+
+def test_crc_locator():
+    import random
+    sim = Sim()
+    rng = random.Random(16)
+
+    def fix(buf):
+        sim.scratch(buf)
+        return sim.call('crc_fix', len(buf))
+
+    def explains(buf, r):
+        g = bytearray(buf)
+        g[r >> 3] ^= 1 << (r & 7)
+        n = g[0]
+        return 8 <= n <= 60 and len(g) >= n + 1 and pl.crc16(g[:n - 1]) == (g[n - 1] << 8 | g[n])
+    cases = len_cases = false_len = 0
+    for L in range(8, 61):
+        f = pl.frame(rng.randrange(256), rng.getrandbits(32), rng.randrange(256), bytes(rng.randrange(256) for _ in range(L - 8)))
+        assert f[0] == L and fix(f) == FIX_OK
+        for i in range(1, L + 1):  # every data and CRC bit: exactly that position
+            for b in range(8):
+                g = bytearray(f)
+                g[i] ^= 1 << b
+                assert fix(g) == i << 3 | b, (L, i, b)
+                cases += 1
+        for b in range(8):  # the length byte: with the whole frame in the buffer, the flip is found
+            L2 = L ^ (1 << b)
+            g = bytearray(f) + bytes(rng.randrange(256) for _ in range(max(0, L2 - L)))
+            g[0] = L2
+            r = fix(g)
+            if 8 <= L2 <= 60 or L2 + 1 > len(g):
+                assert r == FIX_NONE and L2 + 1 > len(g) or r == b or (r >= 0 and explains(g, r)), (L, b, r)
+            else:
+                assert r == b, (L, b, r)  # an illegal length: only the length hypothesis
+            len_cases += 1
+            false_len += r != b
+    # The CRC field's own bits by syndrome, and an exact match.
+    for L in (8, 11, 60):
+        assert sim.call('crc_locate', L, 0) == FIX_OK
+        for b in range(16):
+            assert sim.call('crc_locate', L, 1 << b) == ((L - 1) << 3 | (b - 8) if b >= 8 else L << 3 | b)
+    # Two flipped bits never look like one (the polynomial has the factor x + 1, so a single bit plus
+    # two is an odd-weight error, which it always detects): none. Three: mostly none; a "fix" is then a
+    # false match, but always a valid single-bit explanation, at about (8L + 16) / 65536.
+    false = {2: 0, 3: 0}
+    for k in (2, 3):
+        for _ in range(3000):
+            L = rng.randrange(8, 61)
+            f = pl.frame(1, rng.getrandbits(32), 0, bytes(rng.randrange(256) for _ in range(L - 8)))
+            g = bytearray(f)
+            for p in rng.sample(range(8, 8 * (L + 1)), k):
+                g[p >> 3] ^= 1 << (p & 7)
+            r = fix(g)
+            if r != FIX_NONE:
+                false[k] += 1
+                assert r >= 0 and explains(g, r), (g.hex(), r)
+    assert false[2] == 0 and false[3] < 30, false
+    # The reference: the brute-force search agrees on a few random single flips.
+    for _ in range(50):
+        L = rng.randrange(8, 61)
+        f = bytearray(pl.frame(2, rng.getrandbits(32), 1, bytes(rng.randrange(256) for _ in range(L - 8))))
+        p = rng.randrange(8, 8 * (L + 1))
+        f[p >> 3] ^= 1 << (p & 7)
+        assert fix(f) == pl.crc_fix_reference(f) == p
+    print('PASS: single-bit locator: every bit of frames L 8..60 (%d positions, the CRC field included) found exactly, '
+          'the length byte by its hypothesis (%d cases, %d explained otherwise), the CRC field by its syndrome; '
+          '2-bit errors always none (3000), 3-bit errors none except %d false matches in 3000 (%.2f %%, each a valid '
+          'single-bit explanation).' % (cases, len_cases, false_len, false[3], false[3] / 30.0))
+
+
 def test_awake():
     s = linked_sim()
     win = send(s, dirf(pl.D_AWAKE, bytes([12]), 3))  # 120 s
@@ -2313,7 +2653,7 @@ def test_awake():
     assert s.u('awake_on') and s.u('awake_end') == s.clock(end) and dir_state(s) == (3, pl.D_AWAKE, pl.DR_APPLIED, 0)
     s.run(win.te + 150 * MS)
     rep = s.tx(pl.HEARTBEAT, since=win.te)[0]
-    assert tail_of(rep)['pflags'] == pl.P_AWAKE
+    assert tail_of(rep)['pflags'] == pl.P_AWAKE | pl.P_RXQ
     # The station goes silent: no sniff; LINKED clears at the link deadline and every slot
     # carries a HELLO with a window (no BOOT, AWAKE set), so a restarted station can pair.
     last = rep.te
@@ -2321,7 +2661,7 @@ def test_awake():
     assert s.u('mode') == M_ACTIVE and not s.u('linked')
     s.run(end - 1 * S)
     hellos = s.tx(pl.HELLO, since=last + 31 * S)
-    assert len(hellos) >= 8 and all(tail_of(a)['pflags'] == pl.P_AWAKE and a.win == 3000 for a in hellos)
+    assert len(hellos) >= 8 and all(tail_of(a)['pflags'] == pl.P_AWAKE | pl.P_RXQ and a.win == 3000 for a in hellos)
     assert all(b.t - a.t == 100 * MS for a, b in zip(hellos, hellos[1:]))
     s.run(end + 1 * S)
     ci = [a for a in s.tx(pl.HELLO, since=end - 1 * S) if tail_of(a)['pflags'] & pl.P_CHECKIN]
@@ -2345,7 +2685,7 @@ def test_awake():
     w = send(s, dirf(pl.D_AWAKE, bytes([1]), 6))
     s.run(w.te + 12 * S, acker())
     assert not s.u('awake_on')
-    assert [a for a in s.tx(pl.HEARTBEAT, since=w.te + 10 * S) if tail_of(a)][0].m['tail']['pflags'] == 0
+    assert [a for a in s.tx(pl.HEARTBEAT, since=w.te + 10 * S) if tail_of(a)][0].m['tail']['pflags'] == pl.P_RXQ
     s.boot()
     assert not s.u('awake_on')
 
@@ -2358,7 +2698,7 @@ def test_reset_directive():
     s.boot(0, reason=6)
     s.run(s.now() + 50 * MS)
     h = s.tx(pl.HELLO)[-1]
-    assert tail_of(h)['pflags'] == pl.P_BOOT and tail_of(h)['dir_id'] == 0 and h.m['reset'] == 6
+    assert tail_of(h)['pflags'] == pl.P_BOOT | pl.P_RXQ and tail_of(h)['dir_id'] == 0 and h.m['reset'] == 6
     # Twice: one reboot (the second never arrives before it). In a CONTACT window: ACCEPTED, the
     # reboot after the release and the 3 RELEASED.
     s = linked_sim()
@@ -2609,6 +2949,11 @@ def main():
           'follows a frame that carried it, QUERY asks for it); check-in before every probe-initiated sniff (one '
           'frame and one window; ACK stays, SLEEP sniffs without a second check-in, AWAKE, CONFIG, RESET, OTA_OFFER '
           'obeyed; WAKE, foreign and bad frames sniff; a closure moves it; clock wrap).')
+    test_rxq_counts()
+    test_rxq_sniff_and_gaps()
+    test_rxq_report()
+    test_rxq_wire()
+    test_crc_locator()
     test_config_apply()
     test_config_refused()
     test_config_busy()

@@ -424,7 +424,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
 | `BOARD_BRINGUP` | 1 | Bring-up mode while new hardware is brought up: event log ("dmesg") on DIO3 (J2 pad TXD) at 115200 8N1, one timestamped line per event (boot banner, debug window, mode and link changes, long sleeps, radio errors, reboots), and a 120 s debug window after start. Set to 0 once the hardware runs reliably (DIO3 parked, 30 s window). Application only. See "After programming". |
 | `BOARD_DEBUG_UART` | 0 | 1 = in addition, one log line per core step on DIO3. Bench use only: it changes the timing. |
-| `BOARD_RX_DIAG` | with the log | Receiver diagnostics: RSSI polled during each sniff RX (CPU awake for those 12 ms), a `sniff:` line per sniff window, four more stats lines. 0 = the log and timing of version 12. Needs the log. Application only. See "Receiver diagnostics". |
+| `BOARD_RX_DIAG` | with the log | Receiver diagnostics: RSSI polled during each sniff RX (CPU awake for those 12 ms), a `sniff:` line per sniff window, eight more stats lines (receiver counts, RX quality), the `link lost` / `link up` lines, the locator on the `rx bad:` dumps. 0 = the log and timing of version 12 (the RX quality counts and the radio report stay: they cost no time). Needs the log. Application only. See "Receiver diagnostics". |
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
@@ -851,7 +851,7 @@ one period instead of hanging in standby. It counts a rescue only when the compa
 2 ms behind the RTC; a tick that is merely being serviced (the guard runs between ClockP's RTC
 interrupt and its work) counts as `due`. A rescue also logs `clockp rescue: overdue <n> ms`.
 
-Every 60 s, at the start of a scheduled sleep with room, the bring-up log records 13 `stats`
+Every 60 s, at the start of a scheduled sleep with room, the bring-up log records 17 `stats`
 lines (9 with `BOARD_RX_DIAG=0`); every build writes the uptime into the journal then. The counts are per interval: what
 happened since the previous stats lines (about a minute; a skipped snapshot folds into the
 next). `rescue` and `skip` are totals since the start; `stby_max`, `fs_max` and `vdds_min` are
@@ -873,6 +873,10 @@ stats rx_win=<RX windows> rx_frm=<frames for this probe> rx_bad=<entries with a 
 stats rx_fgn=<valid frames not for this probe> rx_sync=<sync words found> rx_stop=<dropped by the radio>
 stats snf_win=<RX-only windows (sniff)> snf_frm=<their frames> temp=<chip temperature, C>
 stats snf_rssi=<lowest>/<highest RSSI read in the RX-only windows, dBm, or none>
+stats rq_win=<reply windows ended> rq_ok=<with a valid station reply> rq_bad=<without, a rejected entry>
+stats rq_sil=<without a sync word> loss=<unanswered check-ins> chk=<check-ins>
+stats rq_rssi=<min>/<avg>/<max RSSI of the valid replies, or none> bad_rssi=<highest of the rejected entries, or none>
+stats gap_ms=<longest time without a valid reply: interval>/<since boot> link=<links>
 ```
 
 `skip` counts the minutes whose snapshot was not taken because the previous lines were still
@@ -884,21 +888,48 @@ it delivered to the core. `rx_sync` and `rx_stop` are the radio core's own packe
 (`rfc_propRxOutput_t` of `CMD_PROP_RX`, cleared before and read after every RX command): every
 packet whose sync word it found, and those it dropped for an illegal length or a full buffer.
 In an RX-only window (sniff) the probe reads the RSSI about every 250 us instead of sleeping in
-WFI, and logs one line per window:
+WFI, and logs one line per window. The first two readings of each RX command (500 us: the receiver
+start and the AGC settling, which versions 13-15 logged as a bogus 0 dBm maximum) are skipped, and
+a reading of 0 dBm or more is dropped and counted:
 
 ```
 sniff: nothing, sync 0 bad 0, rssi -104..-98 dBm (46)
-sniff: frame, sync 1 bad 0, rssi -103..-57 dBm (12)
+sniff: frame, sync 1 bad 0, rssi -103..-57 dBm (12, 1 dropped)
+sniff: nothing, sync 0 bad 0, rssi none (44 dropped)
 ```
 
 Each stats interval also logs the raw bytes of the first three rejected entries and of the first
 valid frame (the length byte and the next 14 bytes, the CRC computed over the received bytes
-and the CRC received, the appended RSSI), to set against the frame the station sent:
+and the CRC received, the appended RSSI), to set against the frame the station sent. A rejected
+entry ends with `fix=<byte>.<bit>`: the single flipped bit its CRC syndrome names (byte 0 = the
+length byte; `fix=none` if no single bit explains it, `fix=ok` if the CRC matches; see
+docs/probe-link.md, "Single-bit locator": a hint, not proof, the same position in several dumps is
+the signature). It is found when the line is printed, from the dump when the whole frame is in it,
+else from the syndrome kept at capture; for an illegal length only the flipped length byte is tried.
+These lines are about 100 characters (8.7 ms):
 
 ```
-rx bad: crc 5d1e/9a40 rssi -61: 0a 82 00 55 fd 37 41 c8 3f 9a 40
+rx bad: crc 5d1e/9a40 rssi -61: 0a 8a 00 55 fd 37 41 c8 3f 9a 40 fix=1.3
 rx ok: crc 2b7c/2b7c rssi -60: 0a 82 00 55 fd 37 42 c8 40 2b 7c
 ```
+
+**RX quality** (protocol 5; the counts in every build, the lines with `BOARD_RX_DIAG`). The core
+classifies every reply window that ends (HELLO, heartbeat with ACKWIN, OTA_REQ; not the sniff RX,
+not a window a contact edge aborted): `rq_ok` a valid station reply, `rq_bad` none but a rejected
+entry (the radio found a sync word, the CRC failed: the version 14 fault), `rq_sil` no sync word at
+all; the rest heard a WAKE or another probe. `gap_ms` is the longest time without a valid reply, an
+ongoing one included (frozen in sniff, saturating at 2000 s). A line at every link change:
+
+```
+link lost: no reply 30.104 s, rssi -60, win 61 ok 0 bad 60 sil 1
+link up: down 120.114 s, first reply 0.110 s, rssi -60, win 1 ok 1 bad 0 sil 0
+```
+
+`lost` is an unanswered check-in (the probe sniffs on its own; a SLEEP is none); the counts are
+those since the last stats lines; `down` is measured on the RTC between the two lines, `-` for the
+first link since boot, `first reply` from boot or WAKE. In every build (field images too, without a
+log) the station can ask for these counts over the radio: after an ACK with `LINK_R_RXQ` the next
+HELLO or tailed heartbeat carries the 23-byte RX quality block (docs/probe-link.md, "Link metrics").
 
 They tell the causes of a deaf receiver apart: the station repeats its WAKE with gaps of
 3.5 ms, so a window without a frame but with high readings means a station signal that arrives
@@ -1120,3 +1151,6 @@ Protocol 3 (the 5-frame TRIGGERED burst instead of 1 s of back-to-back frames pl
 repeats, `age_us` in RELEASED, `age_us` 0xFFFF for a contact found closed at arming) came with
 the P3 tantalum capacitor C4: a P2 board has no such capacitor and runs these images too, but its
 cell then has to supply each frame on its own (only C1, about 45 uF at 3 V).
+Version 16 (protocol 5) added the link metrics: the RX quality counts in every build and the block
+the station asks for, the RX quality stats lines, the link lines, the dump locator and the sniff
+RSSI fix (about +2.8 KiB of flash, +0.2 KiB of RAM against version 15).

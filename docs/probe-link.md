@@ -121,10 +121,11 @@ increments once per contact closure and wraps at 256.
 
 ACK reply flags (third ACK body byte): LINK_R_SERVICE 0x01, "the station's Wi-Fi service mode
 is on" (the probe blinks fast); LINK_R_QUERY 0x02 (protocol 4), "send your status tail" (a
-station that restarted and does not know the probe's parameters; older probes ignore it). The
-station sends the 3-byte ACK only while a flag is set and only in reply to a frame that
-carries RFLAGS; every other ACK keeps the 2-byte body and its air time (3.04 ms; 3.20 ms with
-the flags byte). A 2-byte ACK means "no flags".
+station that restarted and does not know the probe's parameters; older probes ignore it);
+LINK_R_RXQ 0x04 (protocol 5), "send your RX quality block" (only to a probe whose tail carries
+LINK_P_RXQ). The station sends the 3-byte ACK only while a flag is set and only in reply to a
+frame that carries RFLAGS; every other ACK keeps the 2-byte body and its air time (3.04 ms; 3.20
+ms with the flags byte). A 2-byte ACK means "no flags".
 
 **Status tail** (protocol 4, `link_tail_t`): 8 bytes appended to the minimum body of a HELLO
 (body offset 11, always) or of a HEARTBEAT (offset 5) that has ACKWIN, the contact open and a
@@ -136,7 +137,7 @@ heartbeats without a reply window.
 | t0 | layout | `LINK_CFG_LAYOUT` the image accepts (1); 0 = no remote parameters |
 | t1-t2 | cfg_id (u16 LE) | ID of the station set in force; 0 = the compiled defaults run |
 | t3 | cfg_state | bits 0-1 source (0 defaults, 1 probation, 2 confirmed), bits 2-4 last revert reason (0 none, 1 link lost, 2 link timeout, 3 sleep, 4 defaults) |
-| t4 | pflags | CHECKIN 0x01 (last frame before a sniff the probe starts itself), BOOT 0x02 (no station reply since reset), AWAKE 0x04 (a stay-awake runs), SIM 0x08 (the image has the contact simulator) |
+| t4 | pflags | CHECKIN 0x01 (last frame before a sniff the probe starts itself), BOOT 0x02 (no station reply since reset), AWAKE 0x04 (a stay-awake runs), SIM 0x08 (the image has the contact simulator), RXQ 0x10 (protocol 5: the image sends the RX quality block on request; in every tail) |
 | t5 | dir_id | last directive handled since boot (0 = none) |
 | t6 | dir_res | op << 4 \| result (1 applied, 2 accepted, 3 busy, 4 range, 5 format, 6 unsupported) |
 | t7 | dir_det | range: the field index (0 for AWAKE / SIM); unsupported: 0 unknown op, 1 other parameter layout, 2 not in this image |
@@ -144,6 +145,48 @@ heartbeats without a reply window.
 The revert reason is written at every switch from a station set back to the defaults, cleared
 when a set is applied, kept across sniff and lost at a reset. HELLO grows from 4.48 ms to
 5.76 ms (L 19 -> 27), a heartbeat with the tail takes 4.80 ms (L 21).
+
+**RX quality block** (protocol 5, `link_rxq_t`): 23 bytes directly after the status tail of a
+HELLO (body offset 19) or HEARTBEAT (offset 13), never without the tail and never with the contact
+closed. The probe sends it after an ACK with LINK_R_RXQ, in the next HELLO or tailed heartbeat and in
+every one after it until a station reply follows a frame that carried it (like the pending report),
+and in every check-in once a station has asked since boot. Its totals are cumulative and wrap, so a
+lost or repeated block changes nothing: the station takes differences. A HELLO with the block is L
+50 (9.44 ms), a heartbeat L 44 (8.48 ms; 4.80 ms with the tail alone); the CC1101 FIFO holds the 53
+bytes, and the station's sync hold (10.26 ms) covers it.
+
+| Byte | Field | Meaning |
+|---|---|---|
+| q0 | layout | 1. A receiver decodes the first 23 bytes of any layout >= 1 (fields are only appended); 0 or a short block is not decoded |
+| q1 | rseq | report period number: +1 when a block is delivered (a station reply followed a frame that carried it); the same rseq again means our reply was lost |
+| q2-3 | win | reply windows that ended since boot (HELLO, heartbeat with ACKWIN, OTA_REQ; not sniff RX, not a window a contact edge aborted) |
+| q4-5 | ok | ... with a valid station reply |
+| q6-7 | bad | ... without one, but with an entry rejected (length, software CRC) or a packet the radio core rejected |
+| q8-9 | silent | ... with no sync word at all (the rest, win - ok - bad - silent, heard a sync word but nothing for us: a WAKE, another probe) |
+| q10-12 | rssi_min, rssi_avg, rssi_max | dBm of the valid replies in the period; -128 if none |
+| q13 | bad_rssi | highest RSSI of the rejected entries in the period: strong means "heard but corrupted" (an offset or interference), not the level |
+| q14-15 | gap | longest time without a valid reply in the period, an ongoing gap included, 10 ms units, saturating at 0xFFFF |
+| q16-17 | gap_boot | the same since boot (the probe saturates a running gap at 2000 s) |
+| q18 | losses | probe-initiated sniff entries (unanswered check-ins) since boot |
+| q19 | checkins | check-ins started since boot |
+| q20 | links | unlinked -> linked transitions since boot |
+| q21 | snf | sniff windows of the last sniff period up to the WAKE (saturating, 0 after boot) |
+| q22 | snf_bad | ... of them with a rejected entry (a WAKE heard but corrupted) |
+
+**Single-bit locator** (`link_crc_fix`, `link_crc_locate`; diagnostics at print time only, on
+the probe's "rx bad:" dump lines and the station's BADFRAME lines as `fix=<byte>.<bit>`, `fix=none`
+or `fix=ok`; byte 0 is the length byte, bit 0 the LSB). For equal lengths CRC(d ^ e) = CRC(d) ^
+CRC_0(e), so the syndrome (the CRC computed over the frame XOR the CRC received) of one flipped data
+bit k bits before the CRC field is x^(k+16) mod G. G = 0x11021 has order 32767, far more than the 488
+bits of the longest frame, so every position has its own syndrome and none equals a single bit (a
+flipped bit of the CRC field itself, found directly). The search walks 0x1021 shifted per bit (at most
+464 steps, no data needed); a flipped length byte changes the frame's extent, so it is tried
+separately: every one-bit change of the length byte that gives a legal length within the bytes
+received, checked against the CRC at that length (a flip that cut the frame short cannot be checked).
+G has the factor x + 1, so every odd number of flipped bits is detected: two flipped bits never look
+like one. Three or more give a random syndrome that matches some position with a probability of
+about (8L + 16) / 65536 (0.15 % for an ACK): the result is a hint, not proof; the same position in
+several dumps is the signature (version 14's fault was always the same bit of byte 1 of the ACK).
 
 **DIRECTIVE** (protocol 4): one station frame for every two-way command, sent only in a reply
 window, never to a frame with CONTACT, OTA or TRIAL, and only to a probe that has sent a
@@ -164,10 +207,11 @@ low.
 
 ### Protocol versions
 
-The protocol is 4 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
+The protocol is 5 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
 3 the `age_us` field of RELEASED, the 5-frame TRIGGERED burst and `age_us` 0xFFFF for a contact
 found closed at arming, 4 the status tail on HELLO / HEARTBEAT, the DIRECTIVE frame,
-LINK_R_QUERY and the check-in before sniff); HELLO carries the probe's value. A station must keep
+LINK_R_QUERY and the check-in before sniff, 5 the RX quality block on request: LINK_R_RXQ,
+LINK_P_RXQ); HELLO carries the probe's value. A station must keep
 talking to, and updating, probe images older than itself, and a probe image must keep working
 with a newer station:
 
@@ -198,6 +242,16 @@ with a newer station:
   works; after a downgrade the HELLO without a tail switches the station to "not supported".
   Protocol 1 stations (exact-length decoding) are already unsupported since the protocol 3
   RELEASED.
+- Protocol 5: the station asks for the RX quality block (LINK_R_RXQ) only a probe whose tail
+  carries LINK_P_RXQ, and the probe sends the block only after such an ACK:
+
+  | Probe \ station | Station protocol 5 | Station protocol 4 |
+  |---|---|---|
+  | 5 | Asked every `Config::rxqPeriodUs` (10 s), at once after a relink or a probe restart; the block in the next HELLO or tailed heartbeat. | Never asked: frames as in version 15 except the pflag bit and the protocol byte. |
+  | 4 or older | Never asked (no LINK_P_RXQ in the tail, or no tail). | As before. |
+  | 5, moved from a station 5 to a station 4 | - | Its check-ins (and the HELLO after a sniff) may still carry the block until a reply follows one; the tolerant decoding ignores the extra bytes. |
+
+  `Config::rxqPeriodUs = 0` makes a protocol 5 station behave like a protocol 4 one.
 - **Parameter layouts.** A change of the parameter set, its order or a unit gets a new layout
   number (never reused). A changed default needs none (an all-ones field means "the probe's own
   default"), nor does a changed range (the probe validates against its own table and answers
@@ -937,6 +991,114 @@ Directives: reset -, awake running (~512 s left), sim unsupported.
   messages, `HOLD=..s/60s` and `WIFI=phase(seconds left)` in the status line) and on the page
   (Service Wi-Fi state and time left).
 
+## Link metrics
+
+Version 16 / protocol 5. Version 14 lost about 89 % of the station's replies at the probe (a carrier
+offset against the probe's 98 kHz filter: the CRC failed, always at the same bit of byte 1 of the
+ACK); only the probe's UART dumps showed it, the station saw nothing wrong. The metrics below make
+such a fault visible on the station alone, also with a field image (no probe log).
+
+### Probe (every build, `probe_core.c`)
+
+The core counts, from the events the platform delivers anyway (no clock read, no output, no wait):
+
+- every reply window that ends (HELLO, heartbeat with ACKWIN, OTA_REQ; not a sniff RX, not a window a
+  contact edge aborted) as ok (a station reply), bad (no reply, but the platform rejected an entry
+  for its length or software CRC, or the radio core counted a packet not OK), silent (no sync word)
+  or other (a sync word, nothing for us); the platform reports per RX action `rx_bad`, `rx_sync` and
+  the highest RSSI of the rejected entries (`probe_event_t`);
+- the RSSI of the valid replies (min / sum / count) and the highest RSSI of rejected entries, per
+  report period and per platform interval;
+- the time without a valid reply, running from each reply and from boot or WAKE, frozen in sniff,
+  saturating at 2000 s: its maximum per period, per interval and since boot;
+- unanswered check-ins (probe-initiated sniff entries; a SLEEP is none), check-ins, links;
+- sniff windows per sniff period until the WAKE, and those with a rejected entry.
+
+The report period ends when a block is delivered (`rseq` + 1); the interval when the platform's
+stats snapshot reads it (`probe_rxq_interval()`). About 70 bytes of RAM, a few compares per step.
+
+The block (see [Frames](#frames)) goes out only after an ACK with LINK_R_RXQ: in the next HELLO or
+tailed heartbeat, repeated until a reply follows a frame that carried it, and in every check-in once
+a station has asked since boot (and in the HELLO after a sniff: the request survives sniff, so the
+station learns what happened before the loss). Never on TRIGGERED, RELEASED, OTA frames or with the
+contact closed. Until a protocol 5 station asks, every frame is that of version 15 except the pflag
+bit and the protocol byte.
+
+The bring-up log (BOARD_RX_DIAG, default with the log) prints the interval in four more stats lines
+(firmware/probe_cc1310/README.md, "Receiver diagnostics"), a "link lost" / "link up" line at every
+unanswered check-in and link, the locator on the "rx bad:" dump lines, and the sniff RSSI without
+the receiver start (version 13-15 logged a bogus 0 dBm there).
+
+### Station
+
+Per frame (`StationLink::Link::feed()`, O(1), no SPI access between a frame end and its reply): the
+paired probe's frames, RSSI and CC1101 LQI (7 bits, lower is better), the longest gap between two of
+its frames while linked, its sequence numbers (a gap of up to 64 counts as lost frames, a larger one
+as a jump; not across a loss or a restart's HELLO; heartbeats aborted by a contact edge before their
+TX and frames the probe failed to send count as lost too), bad, discarded and foreign frames
+(`lastFeed`), replies built and dropped (`replyDropped()`: decided too late, replaced in the same
+drain, or a failed TX), the windows heard. Per window the radio task (`StationRadio`, Cc1101Packet.h)
+adds its sync words (GDO0 rising edges, our own frames subtracted), packets, RX_SKIP / RX_ERROR
+reads, bad frames carrying the paired id (corrupted probe frames rather than noise), FREQEST
+min/max/last (`freq_off` is now the last station minute's, no longer "since the last `probe
+status`"), the noise floor (an RSSI read at most every 100 ms at the end of a service pass when
+nothing is on the air for 1 ms, kept only if no sync word follows within 1.5 ms; never in the reply
+path) and up to 3 bad frames with their bytes.
+
+**The report.** The station asks a probe that advertises LINK_P_RXQ (`Config::rxqPeriodUs`, 10 s; at
+once after a relink or a probe restart; repeated in every ACK until a block arrives: a lossy downlink
+is exactly when it matters). The first block after a restart, a counter that went back or an
+inconsistent block only sets a baseline; then each block's differences against the previous one,
+set against our own counts in between (windows heard, replies sent = built - dropped, both counted
+before the frame that carries the block, as the probe counts), give:
+
+- `up_lost` = its windows we did not hear (win - heard),
+- `not_sent` = windows heard but not answered in time (heard - sent),
+- `down_lost` = replies sent that it did not receive as valid (sent - ok): its `bad` part was heard
+  but corrupted (the version 14 fault), its `silent` part never arrived.
+
+A second station paired to the probe makes ok > sent (clamped; the CONFLICT logic flags it). The
+probe's stats minute and the station's window are not aligned: the decomposition is aligned per
+report, not per minute.
+
+**Loss and relink records.** At each READY loss: its cause (`sleep`: the last reply was SLEEP or
+sleep mode; `restart`: an update or a RESET pending; `checkin`: the last frame was a check-in, so our
+answer did not reach the probe; `silent` otherwise), the last frame and the window so far. At the
+first frame after a loss: its type, whether the probe restarted, its reset reason, the WAKEs since.
+
+**Serial lines** (`LinkStatsText.h`; the 1 s state line is unchanged). Every minute, `loop()` closes
+the window and prints:
+
+```
+LINKSTATS t=<s> frames=<n> lost=<seq lost> bad=<n> bad_id=<n> disc=<n> skip=<n> rxerr=<n> syncs=<received> false_sync=<n> rssi=<min>/<avg>/<max> lqi=<best>/<avg>/<worst> bad_rssi=<dBm> freq=<min>..<max>kHz noise=<min>/<avg>/<max>(<n>) gap=<ms> gap_boot=<ms> losses=<n> relinks=<n> polls=<n> reports=<n>[ warn=<flags>]
+PROBERX t=<s> win=<n> heard=<n> sent=<n> ok=<n> bad=<n> silent=<n> up_lost=<n> not_sent=<n> down_lost=<n> rssi=<min>/<avg>/<max> bad_rssi=<dBm> gap=<s.d>s gap_boot=<s.d>s losses=<n> checkins=<n> links=<n> sniff=<windows>/<corrupted> report=#<rseq> <age>s[ warn=...]
+```
+
+(PROBERX once a report is known; `false_sync` = received syncs - frames - foreign; unknown values
+print "-"). At events: `LINK LOST t=<s> cause=<...> last=<TYPE> flags=0x<xx> seq=<n> rssi=<dBm>
+lqi=<n> freq=<kHz> | minute: frames=<n> lost=<n> bad=<n> | probe: ok=<ok>/<win> bad=<n> silent=<n>
+gap=<s>s (report <age>s old|none)`, `LINK UP t=<s> down=<s.mmm>s|- first=<TYPE> restarted=<0|1>
+reset=<n> wakes=<n> rssi=<dBm> lqi=<n>` and `BADFRAME t=<s> len=<L> rssi=<dBm> lqi=<n>
+id=<paired|other> fix=<byte>.<bit>|none|ok: <hex bytes>` (at most 3 per minute). Warnings:
+`downlink` (down_lost >= 2 and >= 5 % of sent), `uplink` (up_lost >= 2 and >= 5 % of the windows),
+`frames` (seq lost >= 3 and >= 2 %), `corrupt` (>= 3 bad frames with the paired id), `noise` (noise
+floor up to -90 dBm), `gap` (the probe went 10 s, a third of its link timeout, without a valid reply).
+`probe status` adds the last minute, the totals, the last report, loss and relink. The /status JSON
+gains `linkMin`, `linkTotal`, `probeRx` (null until a report) and `lastLoss` (null until a loss);
+`link` (bool) stays. RAM only: the metrics are for live troubleshooting (an NVS write would hold
+READY low and stall the radio task).
+
+**Cost and risks.** A block costs 4.96 ms more TX every 10 s (about 1 % of the probe's active TX
+charge); during a one-way outage every ACKWIN heartbeat and HELLO carries it until a reply gets
+through (`rxqPeriodUs` is the knob). An ACK that asks is 1 byte longer (160 us). A closure that
+cuts a block-carrying heartbeat early leaves the station receiving that frame for its whole length
+(the CC1101 reads L bytes after the sync word): up to two TRIGGEREDs are lost and the third trips,
+about 11.3 ms after the edge instead of at most 7.6 ms (co-simulation), below the 20 ms late-trip
+limit, but above a 9 ms fixed-latency budget; it takes a closure in the 4.9 ms of one frame every 10
+s (about one closure in 2000). `nRxNok` on the CC1310 with `bUseCrc` 0 is not verified on the bench
+(it only moves windows between bad and other). A noise sample may still catch the start of a frame
+that never produced a sync word.
+
 ## Remote parameters and directives
 
 Protocol 4. Goal: tune the probe's behaviour from the station without reflashing or JTAG (the
@@ -1226,6 +1388,21 @@ The host tests (`scripts/test.py`) cover the following:
   off`, rollbacks of deferred and never-confirm images with the station gone or linked and with a
   stuck contact, the rollbacks of broken and never-confirm images also with the boot HELLO phase
   in every trial, a station powered up during and after the HELLO phase).
+- version 16 / protocol 5 (link metrics): the RX quality block codec, the locator (every bit of
+  frames L 8..60 found exactly, the length byte, the CRC field; 2-bit errors never, 3-bit errors
+  rarely and always as a valid single-bit explanation); the probe core (window classification, RSSI,
+  gaps, losses, sniff windows, the block only after LINK_R_RXQ and never on trip, OTA or CONTACT
+  frames, delivery, QUERY + RXQ + SERVICE); the platform on the host model (the receiver counts in the
+  events, the 17 stats lines and their widths, the link lines, the dump locator, the sniff RSSI fix,
+  the block in the field build, the version 11 digests unchanged); the station (LQI, sequence losses
+  and jumps, gaps, verdicts, the poll rules, the report decomposition and its baselines, loss causes,
+  relink records, every `LinkStatsText.h` line word for word, the JSON in every state); the radio task
+  (window counts, bad-frame capture, the noise floor, the reply path's SPI accesses unchanged); the
+  co-simulation (a clean channel, the version 14 fault as `P_DOWN_BAD` at 89 % and 100 %, muted
+  replies, missed probe frames against the channel's ground truth, protocol 1 / 3 / 4 probes and a
+  protocol 4 station never polled, the trip path with the poll on). Scenarios of earlier versions that
+  aim closures at frame boundaries computed for plain heartbeats, or check exact ACK lengths, run with
+  a protocol 4 station (`ST_RXQ_S` 0).
 
 READY drops after 350 ms without a valid frame, which is 3 lost heartbeats in a row. At 10 %
 random frame loss the co-simulation shows such a dropout about once per 100 s. The real
@@ -1253,3 +1430,7 @@ These still need checking on hardware:
   interrupts masked in the simulator's SIM handler; the WFI current during a stay-awake; a
   closure across a CONFIG reply on the real radios staying below 20 ms; the station sketch and
   the service page compiled with arduino-cli.
+- protocol 5: the CC1101 receiving the 53-byte block frames (FIFO, sync hold); what `nRxNok` counts
+  on the CC1310 with `bUseCrc` 0; the station's noise floor readings against a known channel; the
+  RSSI settle of the CC1310 sniff window (2 readings); the version 14 fault reproduced (a station
+  offset, `FSCTRL0`) showing as `down_lost` with `warn=downlink` and `fix=1.x` on both sides.

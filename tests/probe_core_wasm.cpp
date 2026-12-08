@@ -94,6 +94,9 @@ uint32_t battery_reads, reboots, nprogram, nor_violations, bad_ops;
 uint8_t reply_buf[64]; uint32_t reply_len, reply_delay; int8_t reply_rssi;
 uint8_t cyc_buf[64]; uint32_t cyc_len, cyc_period; uint64_t cyc_t0, cyc_t1; int8_t cyc_rssi;
 uint8_t rx_buf[64];
+// Receiver counts of the next RX event (rx_diag(): one shot, set from a station callback or before
+// a sniff window); without them a received frame reports one sync word, a timeout none.
+bool diag_set; uint8_t diag_bad, diag_sync; int8_t diag_bad_rssi;
 
 uint32_t clock32(uint64_t t) { return base + (uint32_t)t; }
 uint64_t later(uint64_t a, uint64_t b) { return a > b ? a : b; }
@@ -272,6 +275,12 @@ int advance(uint64_t until) {
   while (edge_cur < nedges && edges[edge_cur] <= te) ++edge_cur;  // consumed (or lost while disarmed)
   arm_t = NEVER;
   if (got) { ev.rx = rx_buf; ev.rx_len = (uint8_t)flen; ev.rssi = rssi; }
+  const bool diag = diag_set;
+  if (a.kind != PROBE_ACT_SLEEP) diag_set = false;  // used by this radio action (or lost with its abort)
+  if (kind == PROBE_EV_RX_FRAME || kind == PROBE_EV_RX_TIMEOUT) {
+    if (diag) { ev.rx_bad = diag_bad; ev.rx_sync = diag_sync; ev.rx_bad_rssi = diag_bad_rssi; }
+    else ev.rx_sync = got ? 1u : 0u;
+  }
   now_t = te;
   step(&ev);
   return 2;
@@ -297,6 +306,7 @@ void reset(unsigned start, unsigned closed) {
   plat.tx_sched_us[0] = plat.tx_sched_us[1] = 0;
   plat.sim = nullptr;  // no contact simulator unless sim_mode() turns it on
   sim_count = sim_arg_last = 0; sim_result = LINK_DR_APPLIED;
+  diag_set = false;
 }
 void set_param(unsigned id, unsigned value) {
   if (id >= P_COUNT) return;
@@ -422,5 +432,57 @@ EXPORT(boot_hello) unsigned boot_hello() { return probe_boot_hello(&core); }
 unsigned stat(unsigned id) {
   const unsigned v[] = {battery_reads, reboots, nprogram, nor_violations, bad_ops, (unsigned)nerase};
   return id < sizeof v / sizeof v[0] ? v[id] : 0;
+}
+// ---- RX quality (protocol 5) ---------------------------------------------------------------------
+// The receiver counts of the next RX event (rx_bad, rx_sync, rx_bad_rssi), one shot.
+EXPORT(rx_diag) void rx_diag(unsigned bad, unsigned sync, int bad_rssi) {
+  diag_set = true; diag_bad = (uint8_t)bad; diag_sync = (uint8_t)sync; diag_bad_rssi = (int8_t)bad_rssi;
+}
+// probe_rxq(): 0 win, 1 ok, 2 bad, 3 silent, 4 losses, 5 checkins, 6 links, 7 rseq, 8 snf_cur,
+// 9 snf_bad_cur, 10 snf_last, 11 snf_bad_last, 12 req, 13 out, 14 peer, 15 gap_run, 16 p_rssi_min,
+// 17 p_rssi_max, 18 p_bad_rssi, 19 p_rssi_n, 20 p_rssi_sum, 21 p_gap_us, 22 i_rssi_min, 23 i_rssi_max,
+// 24 i_bad_rssi, 25 i_rssi_n, 26 i_rssi_sum, 27 i_gap_us, 28 gap_boot_us, 29 last_ok_us,
+// 30 last_gap_us, 31 probe_last_rssi (signed values as int).
+EXPORT(rxq) int rxq(unsigned k) {
+  const probe_rxq_t *q = probe_rxq(&core);
+  const int v[] = {q->win, q->ok, q->bad, q->silent, q->losses, q->checkins, q->links, q->rseq, q->snf_cur, q->snf_bad_cur,
+                   q->snf_last, q->snf_bad_last, q->req, q->out, q->peer, q->gap_run, q->p_rssi_min, q->p_rssi_max,
+                   q->p_bad_rssi, q->p_rssi_n, (int)q->p_rssi_sum, (int)q->p_gap_us, q->i_rssi_min, q->i_rssi_max,
+                   q->i_bad_rssi, q->i_rssi_n, (int)q->i_rssi_sum, (int)q->i_gap_us, (int)q->gap_boot_us,
+                   (int)q->last_ok_us, (int)q->last_gap_us, probe_last_rssi(&core)};
+  return k < sizeof v / sizeof v[0] ? v[k] : (int)0xDEADBEEF;
+}
+// probe_rxq_interval() at the core time of the last event (k 0 calls it and returns rssi_min), then
+// k 1 rssi_avg, 2 rssi_max, 3 bad_rssi, 4 gap_us, 5 gap_boot_us of that call.
+static probe_rxq_ivl_t ivl;
+EXPORT(rxq_interval) int rxq_interval(unsigned k) {
+  if (k == 0) probe_rxq_interval(&core, clock32(now_t), &ivl);
+  const int v[] = {ivl.rssi_min, ivl.rssi_avg, ivl.rssi_max, ivl.bad_rssi, (int)ivl.gap_us, (int)ivl.gap_boot_us};
+  return k < sizeof v / sizeof v[0] ? v[k] : (int)0xDEADBEEF;
+}
+// LinkProtocol.h locator: link_crc_locate(len, syn), and link_crc_fix() on scratch[0..n).
+EXPORT(crc_locate) int crc_locate(unsigned len, unsigned syn) { return link_crc_locate((uint8_t)len, (uint16_t)syn); }
+EXPORT(crc_fix) int crc_fix(unsigned n) { return link_crc_fix(scratch, n > sizeof scratch ? sizeof scratch : n); }
+// link_append_rxq(): the frame in scratch[0..), the block given as its 23 wire bytes at scratch + 128
+// (read with link_get_rxq); returns the new size.
+EXPORT(rxq_append) unsigned rxq_append() {
+  link_rxq_t q;
+  link_get_rxq(scratch + 128, &q);
+  return (unsigned)link_append_rxq(scratch, &q);
+}
+// link_decode() of scratch[0..n): k 0 decodes and returns ok | has_tail << 1 | has_rxq << 2; k 1..17
+// the decoded block's fields in wire order (layout, rseq, win, ok, bad, silent, rssi_min, rssi_avg,
+// rssi_max, bad_rssi, gap, gap_boot, losses, checkins, links, snf, snf_bad).
+static link_msg_t dec;
+static bool dec_ok;
+EXPORT(rxq_decode) int rxq_decode(unsigned n, unsigned k) {
+  if (k == 0) {
+    dec_ok = link_decode(scratch, n, &dec);
+    return (dec_ok ? 1 : 0) | (dec_ok && dec.has_tail ? 2 : 0) | (dec_ok && dec.has_rxq ? 4 : 0);
+  }
+  const link_rxq_t &q = dec.rxq;
+  const int v[] = {q.layout, q.rseq, q.win, q.ok, q.bad, q.silent, q.rssi_min, q.rssi_avg, q.rssi_max, q.bad_rssi, q.gap,
+                   q.gap_boot, q.losses, q.checkins, q.links, q.snf, q.snf_bad};
+  return k - 1 < sizeof v / sizeof v[0] ? v[k - 1] : (int)0xDEADBEEF;
 }
 }

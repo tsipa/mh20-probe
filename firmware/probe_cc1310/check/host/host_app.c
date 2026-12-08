@@ -33,7 +33,7 @@ HOST_EXPORT(app_run) uint32_t h_app_run(uint32_t t_ms, uint32_t n) {
   return i;
 }
 /* The current event: 0 kind, 1 edge_seen, 2 edge_first_us, 3 edge_us, 4 contact_closed,
-   5 now_us, 6 edge_at_arm. */
+   5 now_us, 6 edge_at_arm, 7 rx_bad, 8 rx_sync, 9 rx_bad_rssi (as uint8). */
 HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
   switch (i) {
     case 0: return (uint32_t)h_ev.kind;
@@ -42,8 +42,20 @@ HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
     case 3: return h_ev.edge_us;
     case 4: return h_ev.contact_closed;
     case 6: return h_ev.edge_at_arm;
+    case 7: return h_ev.rx_bad;
+    case 8: return h_ev.rx_sync;
+    case 9: return (uint8_t)h_ev.rx_bad_rssi;
     default: return h_ev.now_us;
   }
+}
+/* The core's RX quality counts (probe_rxq): 0 win, 1 ok, 2 bad, 3 silent, 4 losses, 5 checkins,
+   6 links, 7 rseq, 8 req, 9 peer, 10 gap_run, 11 snf_last, 12 snf_bad_last, 13 last_gap_us,
+   14 gap_boot_us. */
+HOST_EXPORT(rxq) uint32_t h_rxq(uint32_t i) {
+  const probe_rxq_t *q = probe_rxq(&core);
+  const uint32_t v[] = {q->win, q->ok, q->bad, q->silent, q->losses, q->checkins, q->links, q->rseq, q->req, q->peer,
+                        q->gap_run, q->snf_last, q->snf_bad_last, q->last_gap_us, q->gap_boot_us};
+  return i < sizeof v / sizeof v[0] ? v[i] : 0xFFFFFFFFu;
 }
 HOST_EXPORT(mode) uint32_t h_mode(void) { return (uint32_t)probe_mode(&core); }
 /* Stay-awake state: 0 an AWAKE runs (probe_awake), 1 the window or an AWAKE holds the constraints
@@ -106,6 +118,19 @@ HOST_EXPORT(stats_preload) void h_stats_preload(uint32_t n, uint32_t r) {
   guard_calls += n; guard_last += n;
   clockp_rescues = r;
   stats_skip = r;
+}
+#endif
+#if BOARD_RX_DIAG
+/* The widest RX quality lines: the next stats snapshot counts n more of every reply-window count
+   (the base of its differences moved back), the interval's RSSI extremes and the highest rejected
+   RSSI are dbm, and the longest gaps (interval and since boot) gap_us. */
+HOST_EXPORT(rxq_preload) void h_rxq_preload(uint32_t n, int32_t dbm, uint32_t gap_us) {
+  rq_last.win = (uint16_t)(rq_last.win - n); rq_last.ok = (uint16_t)(rq_last.ok - n);
+  rq_last.bad = (uint16_t)(rq_last.bad - n); rq_last.silent = (uint16_t)(rq_last.silent - n);
+  probe_rxq_t *q = &core.rxq;
+  q->i_rssi_min = q->i_rssi_max = q->i_bad_rssi = (int8_t)dbm;
+  q->i_rssi_sum = dbm; q->i_rssi_n = 1;
+  q->i_gap_us = q->gap_boot_us = gap_us;
 }
 #endif
 /* plat_reboot() as the core calls it, with this reason (PROBE_REBOOT_*). */

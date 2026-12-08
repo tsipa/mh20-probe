@@ -148,6 +148,14 @@ typedef struct {
   const uint8_t *rx;      /* PROBE_EV_RX_FRAME: frame bytes, rx[0] = length byte */
   uint8_t rx_len;         /* bytes in rx (rx[0] + 1 when complete) */
   int8_t rssi;            /* PROBE_EV_RX_FRAME: RSSI in dBm */
+  /* Receiver counts of the RX action this event ends (RX_FRAME / RX_TIMEOUT; 0 otherwise),
+     including its re-opened windows. A zeroed event means "nothing rejected, no sync word".
+     rx_bad: entries the platform rejected (illegal length, software CRC) plus packets the radio
+     core counted as not OK, saturating at 255; rx_sync: packets the radio core found (sync
+     words), saturating; rx_bad_rssi: the highest appended RSSI of the rejected entries with a
+     legal length (valid only if rx_bad > 0). They feed the RX quality counts (probe_rxq_t). */
+  uint8_t rx_bad, rx_sync;
+  int8_t rx_bad_rssi;
 } probe_event_t;
 
 /* ---- Actions (core -> platform) ----------------------------------------------------- */
@@ -178,6 +186,33 @@ typedef struct {
   bool tx_at_valid;       /* TX: start the first preamble bit at tx_at_us (at once if that */
   uint32_t tx_at_us;      /* has already passed); only with probe_platform_t.tx_sched_us */
 } probe_action_t;
+
+/* ---- RX quality (protocol 5) -----------------------------------------------------------
+   What the probe sees of the station's replies, counted in every build from the events the
+   platform delivers anyway (no clock read, no output). The totals go into the RX quality block
+   (link_rxq_t) when a station asks for it (LINK_R_RXQ); the report period extremes (p_*) restart
+   when a block is delivered; the platform interval extremes (i_*) restart at each
+   probe_rxq_interval() (the bring-up log's stats minute). Read only through probe_rxq(). */
+typedef struct {
+  uint16_t win, ok, bad, silent;            /* reply windows: ended / valid reply / rejected entries / no sync (wrap) */
+  uint8_t losses, checkins, links, rseq;    /* unanswered check-ins, check-ins, links (wrap); report period number */
+  uint8_t snf_cur, snf_bad_cur, snf_last, snf_bad_last;  /* sniff windows of this / the last sniff period (saturating) */
+  bool req;                                 /* the block is requested (until a reply follows a frame that carried it) */
+  bool out;                                 /* the last transmission carried the block */
+  bool peer;                                /* a protocol 5 station has asked since boot */
+  bool gap_run;                             /* active: a gap from last_ok_us is running */
+  int8_t p_rssi_min, p_rssi_max, p_bad_rssi; int32_t p_rssi_sum; uint16_t p_rssi_n; uint32_t p_gap_us;  /* report period */
+  int8_t i_rssi_min, i_rssi_max, i_bad_rssi; int32_t i_rssi_sum; uint16_t i_rssi_n; uint32_t i_gap_us;  /* platform interval */
+  uint32_t gap_boot_us, last_ok_us;
+  uint32_t last_gap_us;                     /* the gap the most recent reply ended (first reply: from boot / WAKE) */
+} probe_rxq_t;
+
+/* probe_rxq_interval(): the interval's RSSI of valid replies (LINK_RSSI_NONE if none), the highest
+   RSSI of rejected entries, the longest gap (an ongoing one included) and the longest since boot. */
+typedef struct {
+  int8_t rssi_min, rssi_avg, rssi_max, bad_rssi;
+  uint32_t gap_us, gap_boot_us;
+} probe_rxq_ivl_t;
 
 /* ---- Observable state (tests, debug UART) ------------------------------------------- */
 typedef enum {
@@ -237,6 +272,7 @@ typedef struct {
   bool hello_slow;         /* it runs: a HELLO about every boot_hello_period_us */
   uint32_t rng;            /* xorshift32 state of the boot HELLO jitter */
   uint32_t trial_exp_us;   /* when trial_expired latched (the closure wait starts) */
+  probe_rxq_t rxq;         /* RX quality (protocol 5) */
 } probe_core_t;
 
 /* Why the core calls probe_platform_t.reboot (probe_reboot_cause): the platform records it
@@ -276,6 +312,13 @@ uint8_t probe_reboot_cause(const probe_core_t *c);
 /* The boot HELLO phase runs (probe_config_t.boot_hello_us): no station reply yet, a HELLO about
    every second. */
 bool probe_boot_hello(const probe_core_t *c);
+/* RX quality (protocol 5): the counts and extremes (read only). */
+const probe_rxq_t *probe_rxq(const probe_core_t *c);
+/* The platform interval's extremes up to now (an ongoing gap included); restarts them. Only the
+   platform's stats snapshot calls it: the core never reads them. */
+void probe_rxq_interval(probe_core_t *c, uint32_t now, probe_rxq_ivl_t *out);
+/* RSSI of the last station frame addressed to us (LINK_RSSI_NONE before any). */
+int8_t probe_last_rssi(const probe_core_t *c);
 
 #ifdef __cplusplus
 }

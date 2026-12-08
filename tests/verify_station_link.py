@@ -8,7 +8,9 @@ pairing save order (StationLink.h), probe bundle storage and the web upload's re
 (ProbeBundleStore.h); protocol 4: the status tail and DIRECTIVE codecs, the probe config / reset /
 awake / sim parser, the desired-set NVS blob, the parameter push and its gating, budgets, failure
 marks, restart strikes and conflicts, READY in PROBE_SETUP, LINK_R_QUERY, the one-shot slots and the
-reboot detection, and the operator text of ProbeParamText.h (table, replies, event lines, /status JSON).
+reboot detection, and the operator text of ProbeParamText.h (table, replies, event lines, /status JSON);
+protocol 5: the link metrics (window counts, sequence losses, the RX quality poll and report
+decomposition, loss and relink records) and the text of LinkStatsText.h.
 Frames and bundles are built here independently from the C headers."""
 from pathlib import Path
 import json
@@ -2139,6 +2141,282 @@ def checkins(base):
     call('command', CMD['awake'], 30)
     assert p.window(checkin=True)['op'] == D_AWAKE
 
+# ---- Link metrics (protocol 5: the RX quality report, the station's counts, LinkStatsText.h) -------------
+MET = {n: i for i, n in enumerate(
+    'lastFeed discarded seqLost seqJumps relinks windowsHeard replies repliesDropped rxqPolls rxqReports gapMaxUs '
+    'probeWin probeHeard probeSent probeOk probeBad probeSilent upLost notSent downLost rxqWant prxKnown prxBaseline '
+    'prxAt prxHeard prxSent prxRseq lqi lossKnown lossCause lossAt lossType lossSeq lossFrames lossSeqLost lossBad '
+    'lossWakes relinkKnown relinkType relinkRestarted relinkReset relinkWakes relinkRssi relinkLqi relinkAt windowStart '
+    'lossLqi lossRssi lossPOk lossPWin'.split())}
+WIN = {n: i for i, n in enumerate(
+    'startUs durUs frames foreign bad discarded seqLost rssiMin rssiMax rssiSum rssiN lqiBest lqiWorst lqiSum lqiN '
+    'badRssiMax gapMaxUs losses relinks polls reports pWin pHeard pSent pOk pBad pSilent pUpLost pNotSent pDownLost '
+    'pRssiMin pRssiMax pRssiSumW pRssiW pBadRssi pGapMax pLosses pCheckins pLinks'.split())}
+FEED_OK, FEED_FOREIGN, FEED_BAD, FEED_DISCARDED = range(4)
+LOSS_SILENT, LOSS_CHECKIN, LOSS_SLEEP, LOSS_RESTART = range(4)
+R_RXQ, P_RXQ, R_SERVICE = 0x04, 0x10, 0x01
+def met(k): return call('metric', MET[k])
+def win(k, last=False): return call('win', int(last), WIN[k])
+def ltext(kind, now=0, ts=0, a=0, size=0):
+    n = call('linkText', kind, now % 2**32, ts, a, size)
+    return bytes(mem.read(store, call('text'), call('text') + n)).decode('ascii')
+
+class M5:
+    """A protocol 5 probe as the station sees it: heartbeats every 100 ms (t), a window every 5th, the
+    status tail with LINK_P_RXQ where given, and an RX quality block where given."""
+    def __init__(m, s, t0=1000):
+        m.s, m.t, m.seq = s, t0, 0
+    def feed(m, f, rssi=-60, lqi=0x20):
+        mem.write(store, f, call('rx'))
+        n = call('feedq', len(f), m.s.t(m.t), rssi, lqi)
+        r = parse(bytes(mem.read(store, call('tx'), call('tx') + n))) if n else None
+        if r: m.s.done(m.t + 1700)
+        return r
+    def hb(m, win=False, tail=None, block=b'', dt=100000, lost=False, flags=0, rssi=-60, lqi=0x20):
+        m.t += dt
+        sq = m.seq; m.seq = (m.seq + 1) & 0xFF
+        if lost: return None
+        f = frame(HEARTBEAT, PID, sq, bytes([RFLAGS | (ACKWIN if win else 0) | flags, 0]) + (2950).to_bytes(2, 'little') +
+                  bytes([0xC4]) + (tail or b'') + block)
+        return m.feed(f, rssi, lqi)
+    def hello(m, pf=P_BOOT, block=b'', reset=1, dt=100000, rssi=-60, lqi=0x20, rxq=True, seq=None):
+        m.t += dt
+        if seq is not None: m.seq = seq
+        sq = m.seq; m.seq = (m.seq + 1) & 0xFF
+        f = frame(HELLO, PID, sq, bytes([RFLAGS | ACKWIN, 0]) + (2950).to_bytes(2, 'little') + (0x00010000).to_bytes(4, 'little') +
+                  bytes([reset, 0xC4, 5]) + tl(pflags=(P_RXQ if rxq else 0) | pf) + block)
+        return m.feed(f, rssi, lqi)
+T5 = tl(pflags=P_RXQ)
+
+def link_metrics(base):
+    s = Station(base, PID)
+    m = M5(s)
+    # The first HELLO of a protocol 5 probe: its ACK asks for the block (no report yet), and again in the
+    # next window; the window's frames: RSSI and LQI (best = lowest).
+    r = m.hello(rssi=-50, lqi=12)
+    assert r['type'] == ACK and r['rflags'] == R_RXQ and met('rxqPolls') == 1 and met('lastFeed') == FEED_OK
+    assert (met('windowsHeard'), met('replies'), met('lqi'), met('relinks')) == (1, 1, 12, 0)
+    for _ in range(4):
+        assert m.hb(rssi=-55, lqi=20) is None
+    assert m.hb(win=True, rssi=-65, lqi=30)['rflags'] == R_RXQ and met('rxqPolls') == 2 and win('polls') == 2
+    assert (win('frames'), win('rssiMin'), win('rssiMax'), win('rssiSum'), win('rssiN')) == (6, -65, -50, -50 - 220 - 65, 6)
+    assert (win('lqiBest'), win('lqiWorst'), win('lqiSum'), win('lqiN'), win('gapMaxUs')) == (12, 30, 12 + 80 + 30, 6, 100000)
+    # A sequence gap (one frame missing), a gap of 200 ms.
+    m.hb(lost=True)
+    m.hb(); m.hb(); m.hb()
+    assert met('seqLost') == 1 and win('seqLost') == 1 and win('gapMaxUs') == 200000 == met('gapMaxUs')
+    # The first block: a baseline only; the reply no longer asks.
+    b1 = pl.rxq(rseq=0, win=2, ok=2, rssi_min=-62, rssi_avg=-61, rssi_max=-60, gap=50, gap_boot=60, links=1)
+    r = m.hb(win=True, tail=T5, block=b1)
+    assert r['rflags'] == 0 and (met('rxqReports'), met('prxKnown'), met('prxBaseline'), met('prxHeard'), met('prxSent')) == (1, 1, 1, 2, 2)
+    assert (met('rxqWant'), win('reports'), win('pWin'), win('pRssiMin'), win('pRssiMax'), win('pGapMax')) == (0, 1, 0, -62, -60, 50)
+    t_b1 = m.t
+    # 20 windows in 10 s: one we did not hear (also a frame missing from the sequence), 19 answered, one of
+    # them dropped (decided too late); the probe saw 18 valid replies and one corrupted. The ACK after
+    # 10 s asks again.
+    asked = []
+    for k in range(100):
+        w = k % 5 == 4
+        r = m.hb(win=w, lost=k == 49)
+        assert (r is not None) == (w and k != 49)
+        if r:
+            asked.append(bool(r['rflags'] & R_RXQ))
+            if k == 24: call('replyDropped')
+    assert asked == [False] * 18 + [True] and m.t - t_b1 == 10000000
+    assert (met('windowsHeard'), met('replies'), met('repliesDropped'), met('seqLost')) == (22, 22, 1, 2)
+    b2 = pl.rxq(rseq=1, win=23, ok=20, bad=1, silent=2, rssi_min=-70, rssi_avg=-64, rssi_max=-58, bad_rssi=-45, gap=120,
+                gap_boot=120, checkins=1, links=1, snf=3, snf_bad=1)
+    r = m.hb(win=True, tail=T5, block=b2)
+    assert r['rflags'] == 0
+    dec = [win(k) for k in ('pWin', 'pHeard', 'pSent', 'pOk', 'pBad', 'pSilent', 'pUpLost', 'pNotSent', 'pDownLost')]
+    assert dec == [21, 20, 19, 18, 1, 2, 1, 1, 1], dec
+    assert [met(k) for k in ('probeWin', 'probeHeard', 'probeSent', 'probeOk', 'probeBad', 'probeSilent', 'upLost', 'notSent',
+                             'downLost')] == dec
+    assert (win('pRssiMin'), win('pRssiMax'), win('pBadRssi'), win('pGapMax'), win('pRssiSumW'), win('pRssiW')) == (-70, -58, -45, 120, -64 * 18, 18)
+    assert (win('pCheckins'), win('pLinks'), win('pLosses'), met('prxRseq'), met('rxqReports')) == (1, 0, 0, 1, 2)
+    # The same period repeated (our reply was lost: one more window, silent): only that window counts; the
+    # extremes do not move.
+    b2r = pl.rxq(rseq=1, win=24, ok=20, bad=1, silent=3, rssi_min=-70, rssi_avg=-64, rssi_max=-58, bad_rssi=-45, gap=120,
+                 gap_boot=120, checkins=1, links=1, snf=3, snf_bad=1)
+    for _ in range(4): m.hb()
+    m.hb(win=True, tail=T5, block=b2r)
+    assert [win(k) for k in ('pWin', 'pHeard', 'pSent', 'pOk', 'pSilent', 'pDownLost')] == [22, 21, 20, 18, 3, 2]
+    assert (win('pRssiMin'), win('pRssiMax'), win('pGapMax'), win('reports')) == (-70, -58, 120, 3)
+    # Inconsistent (more ok + bad + silent than windows) or a counter that went back: a new baseline only.
+    for bad_block in (pl.rxq(rseq=2, win=25, ok=23, bad=1, silent=3), pl.rxq(rseq=2, win=10, ok=9, bad=1, silent=0)):
+        for _ in range(4): m.hb()
+        m.hb(win=True, tail=T5, block=bad_block)
+        assert win('pWin') == 22 and met('prxBaseline')
+    # Bad, discarded and foreign frames.
+    m.t += 50000
+    bad = bytearray(frame(HEARTBEAT, PID, 7, bytes([RFLAGS, 0, 0x86, 0x0B, 0xC4]))); bad[3] ^= 0x10
+    mem.write(store, bytes(bad), call('rx')); call('feedq', len(bad), s.t(m.t), -41, 50)
+    assert met('lastFeed') == FEED_BAD and win('bad') == 1 and win('badRssiMax') == -41
+    call('feedq', 0, s.t(m.t + 10), -128, 0xFF)
+    assert met('lastFeed') == FEED_DISCARDED and win('discarded') == 1 == met('discarded') and stat('framesBad') == 2
+    mem.write(store, heartbeat(OTHER, 1, 0, 0), call('rx')); call('feedq', len(heartbeat(OTHER, 1, 0, 0)), s.t(m.t + 20), -70, 9)
+    assert met('lastFeed') == FEED_FOREIGN and win('foreign') == 1
+    # The window closes: last = cur with its length, cur starts again.
+    frames = win('frames')
+    call('closeWindow', s.t(m.t + 30))
+    assert win('frames', True) == frames and win('durUs', True) & 0xFFFFFFFF == s.t(m.t + 30) == met('windowStart') & 0xFFFFFFFF
+    assert win('frames') == 0 and win('reports') == 0 and win('pWin') == 0 and win('pWin', True) == 22
+    # A loss (silence): cause silent; then the WAKE cycle and a HELLO without BOOT: a relink whose ACK asks
+    # for the block at once (the last report is only seconds old).
+    t_last = m.t
+    s.poll(t_last + READY_TIMEOUT + 1)
+    assert stat('losses') == 1 and met('lossKnown') and met('lossCause') == LOSS_SILENT and met('lossType') == HEARTBEAT
+    assert (met('lossFrames'), met('lossSeqLost'), met('lossBad')) == (win('frames'), 0, 0) and win('losses') == 1
+    wakes0 = stat('wakes')
+    t = t_last + REWAKE
+    for _ in range(3):
+        w = s.poll(t)
+        assert w and w['type'] == WAKE
+        s.done(t + 1500); t += WAKE_GAP + 1500
+    m.t = t
+    r = m.hello(pf=0, rssi=-48, lqi=7, dt=1000)
+    assert r['rflags'] == R_RXQ and met('relinks') == 1 and win('relinks') == 1 and met('relinkKnown')
+    assert (met('relinkType'), met('relinkRestarted'), met('relinkReset'), met('relinkWakes'), met('relinkRssi'), met('relinkLqi')) == \
+        (HELLO, 0, 1, stat('wakes') - wakes0, -48, 7) and stat('wakes') - wakes0 == 3
+    assert met('seqLost') == 2  # a frame after a loss does not count against the old sequence
+    # A probe restart (HELLO with BOOT): the next block is a baseline; the ACK asks at once.
+    m.hb(win=True, tail=T5, block=pl.rxq(rseq=5, win=40, ok=30))
+    for _ in range(4): m.hb()
+    r = m.hello(pf=P_BOOT, seq=0)
+    assert r['rflags'] == R_RXQ and not met('prxKnown') and met('seqLost') == 2  # a restart's HELLO starts the sequence
+    m.hb(win=True, tail=T5, block=pl.rxq(rseq=0, win=1, ok=1))
+    assert met('prxKnown') and win('pWin') == 0
+    # Sequence: wrap 255 -> 0 counts nothing, a jump > 64 is a jump.
+    while m.seq != 254: m.hb()
+    for _ in range(3): m.hb()
+    assert met('seqLost') == 2 and met('seqJumps') == 0 and m.seq == 1
+    m.seq = (m.seq + 100) & 0xFF
+    m.hb()
+    assert met('seqLost') == 2 and met('seqJumps') == 1
+    # Loss causes: a check-in heard (our answer did not reach it), SLEEP, a pending RESET.
+    m.hb(win=True, tail=tl(pflags=P_RXQ | P_CHECKIN))
+    s.poll(m.t + READY_TIMEOUT + 1)
+    assert met('lossCause') == LOSS_CHECKIN and stat('checkins') >= 1
+    for cmd, cause in (('sleep', LOSS_SLEEP), ('reset', LOSS_RESTART)):
+        m.t += 2 * REWAKE
+        s.poll(m.t)
+        if s.poll(m.t + 1): pass
+        m.hello(pf=0, dt=10000)
+        call('command', CMD[cmd], 0)
+        for _ in range(5): m.hb(win=_ == 4)
+        s.poll(m.t + READY_TIMEOUT + 1)
+        assert met('lossCause') == cause, (cmd, met('lossCause'))
+        call('command', CMD['wake'], 0)
+
+def rxq_poll_rules(base):
+    # Never with rxqPeriodUs 0, never for a protocol 4 tail (no LINK_P_RXQ), a protocol 3 HELLO (no tail) or
+    # a protocol 1 probe (no RFLAGS); with SERVICE in the same ACK; QUERY first after a station restart.
+    for setup in ('period0', 'proto4', 'proto3', 'proto1'):
+        s = Station(base, PID)
+        m = M5(s)
+        if setup == 'period0':
+            call('rxqPeriod', 0)
+            r = m.hello()
+        elif setup == 'proto4':
+            r = m.hello(rxq=False)
+        elif setup == 'proto3':
+            m.t += 100000
+            r = m.feed(hello(PID, 0, RFLAGS | ACKWIN, 0, proto=3))
+        else:
+            m.t += 100000
+            r = m.feed(hello(PID, 0, ACKWIN, 0, proto=1))
+        for _ in range(30):
+            for _ in range(4): m.hb()
+            r2 = m.hb(win=True, flags=0 if setup != 'proto1' else 0)
+            assert r2 is None or not r2['rflags'] & R_RXQ, (setup, r2)
+        assert not r['rflags'] & R_RXQ and met('rxqPolls') == 0, setup
+    s = Station(base, PID)
+    call('service', 1)
+    m = M5(s)
+    assert m.hello()['rflags'] == R_RXQ | R_SERVICE
+    call('service', 0)
+    s = Station(base, PID)  # a station that restarted under a running probe: QUERY, then the tail, then RXQ
+    m = M5(s)
+    r = m.hb(win=True)
+    assert r['rflags'] == R_QUERY
+    r = m.hb(win=True, tail=T5, dt=500000)
+    assert r['rflags'] == R_RXQ and met('rxqPolls') == 1
+    # Repeated in every ACK until a block arrives, then every rxqPeriodUs.
+    call('rxqPeriod', 2000000)
+    asked = []
+    for k in range(60):
+        r = m.hb(win=k % 5 == 4, tail=T5 if k == 14 else None, block=pl.rxq(win=3, ok=3) if k == 14 else b'')
+        if r: asked.append(bool(r['rflags'] & R_RXQ))
+    assert asked == [True, True, False, False, False, False, True, True, True, True, True, True], asked
+
+def link_text(base):
+    s = Station(base, PID)
+    call('radioSet', 99, 0)  # a fresh radio window
+    m = M5(s)
+    now = lambda: s.t(m.t)
+    fresh = json.loads('{' + ltext(6, now())[1:] + '}')
+    assert fresh['probeRx'] is None and fresh['lastLoss'] is None and fresh['linkMin']['rssi'] is None and fresh['linkMin']['warn'] == []
+    assert fresh['linkMin']['lqi'] is None and fresh['linkMin']['noise'] is None and fresh['linkMin']['freqKhz'] is None
+    assert ltext(1, now(), 5) == ''  # no report: no PROBERX line
+    m.hello(rssi=-50, lqi=12)
+    for k in range(9):
+        m.hb(win=k == 3, rssi=-60 - k, lqi=20 + k)
+    m.hb(win=True, tail=T5, block=pl.rxq(rseq=0, win=2, ok=2))
+    for k in range(4): m.hb(lost=k == 1)
+    blk = pl.rxq(rseq=1, win=40, ok=30, bad=6, silent=4, rssi_min=-71, rssi_avg=-66, rssi_max=-61, bad_rssi=-44, gap=1234,
+                 gap_boot=2345, losses=1, checkins=2, links=1, snf=5, snf_bad=3)
+    m.hb(win=True, tail=T5, block=blk)
+    call('closeWindow', now())
+    for k, v in ((0, 30), (1, 2), (2, 25), (3, 1), (4, 2), (5, 4), (6, -3), (7, 5), (9, 1), (10, -101), (11, -88), (12, -950), (13, 10)):
+        call('radioSet', k, v)
+    w = lambda k: win(k, True)
+    rssi = '%d/%d/%d' % (w('rssiMin'), int(w('rssiSum') / w('rssiN')), w('rssiMax'))
+    lqi = '%d/%d/%d' % (w('lqiBest'), w('lqiSum') // w('lqiN'), w('lqiWorst'))
+    frames, lost = w('frames'), w('seqLost')
+    assert (frames, lost) == (15, 1)
+    syncs = 30 - 2
+    want = ('LINKSTATS t=77 frames=%d lost=1 bad=0 bad_id=4 disc=0 skip=1 rxerr=2 syncs=%d false_sync=%d rssi=%s lqi=%s '
+            'bad_rssi=- freq=-5..8kHz noise=-101/-95/-88(10) gap=%d gap_boot=%d losses=0 relinks=0 polls=%d reports=2 '
+            'warn=uplink,corrupt,noise,gap' % (frames, syncs, syncs - frames, rssi, lqi, w('gapMaxUs') // 1000, met('gapMaxUs') // 1000,
+                                    w('polls')))
+    assert ltext(0, now(), 77) == want, (ltext(0, now(), 77), want)
+    d = [w(k) for k in ('pWin', 'pHeard', 'pSent', 'pOk', 'pBad', 'pSilent', 'pUpLost', 'pNotSent', 'pDownLost')]
+    assert d[0] == 38 and d[3] == 28
+    want = ('PROBERX t=77 win=%d heard=%d sent=%d ok=%d bad=%d silent=%d up_lost=%d not_sent=%d down_lost=%d rssi=-71/-66/-61 '
+            'bad_rssi=-44 gap=12.3s gap_boot=23.4s losses=1 checkins=2 links=1 sniff=5/3 report=#1 0s warn=uplink,gap' % tuple(d))
+    assert d[6] >= 2 and ltext(1, now(), 77) == want, (ltext(1, now(), 77), want)
+    j = json.loads('{' + ltext(6, now())[1:] + '}')
+    assert j['linkMin']['frames'] == frames and j['linkMin']['rssi'] == [w('rssiMin'), int(w('rssiSum') / w('rssiN')), w('rssiMax')]
+    assert j['linkMin']['noise'] == [-101, -95, -88] and j['linkMin']['freqKhz'] == [-5, 8] and j['linkMin']['warn'] == ['uplink', 'corrupt', 'noise', 'gap']
+    assert j['probeRx']['rseq'] == 1 and j['probeRx']['gapMs'] == 12340 and j['probeRx']['min']['win'] == 38 and j['lastLoss'] is None
+    assert j['linkTotal']['lost'] == 1 and j['linkTotal']['frames'] == stat('framesOk')
+    # Loss and relink lines; a bad frame line (one flipped bit, then none).
+    s.poll(m.t + READY_TIMEOUT + 1)
+    want = ('LINK LOST t=80 cause=silent last=HEARTBEAT flags=0x90 seq=%d rssi=-60 lqi=32 freq=3 | minute: frames=0 lost=0 bad=0 '
+            '| probe: ok=0/0 bad=0 silent=0 gap=12s (report 0s old)' % met('lossSeq'))
+    assert ltext(2, s.t(m.t + READY_TIMEOUT + 1), 80, 2) == want, ltext(2, s.t(m.t + READY_TIMEOUT + 1), 80, 2)
+    assert ltext(2, s.t(m.t + READY_TIMEOUT + 1), 80, 1000).split(' | ')[0].endswith(' freq=-')
+    m.t += 2 * REWAKE
+    m.hello(pf=0, reset=6, rssi=-47, lqi=9)
+    assert ltext(3, now(), 82, 1234) == 'LINK UP t=82 down=1.234s first=HELLO restarted=0 reset=6 wakes=0 rssi=-47 lqi=9'
+    assert ltext(3, now(), 82, -1).startswith('LINK UP t=82 down=- first=HELLO')
+    ack = frame(ACK, PID, 3, bytes([0xC4, 0]))
+    bad1 = bytearray(ack); bad1[1] ^= 0x08
+    mem.write(store, bytes(bad1), call('rx')); call('badSet', len(bad1), 0, -52, 17, 1)
+    assert ltext(4, 0, 90) == 'BADFRAME t=90 len=10 rssi=-52 lqi=17 id=paired fix=1.3: ' + ' '.join('%02x' % b for b in bad1)
+    bad1[4] ^= 1
+    mem.write(store, bytes(bad1), call('rx')); call('badSet', len(bad1), 0, -52, 0xFF, 0)
+    assert ltext(4, 0, 90).startswith('BADFRAME t=90 len=10 rssi=-52 lqi=- id=other fix=none: 0a 8a')
+    st = ltext(5, now())
+    lines = st.split('\n')
+    assert len(lines) == 5 and lines[0].startswith('Link last minute (') and lines[1].startswith('Link totals frames=')
+    assert lines[2].startswith('Probe report #1 (') and ' sniff=5/3 | totals win=38 ' in lines[2]
+    assert lines[3].startswith('Last loss 1 s ago: cause=silent last=HEARTBEAT') and lines[4].startswith('Last relink 0 s ago: first=HELLO')
+    j = json.loads('{' + ltext(6, now())[1:] + '}')
+    assert j['lastLoss'] == {'ageS': 1, 'cause': 'silent', 'lastType': 'HEARTBEAT', 'rssi': -60, 'lqi': 32}  # 2 s - 350 ms ago
+    # Cut to the buffer like the sketch's: always terminated.
+    assert len(ltext(0, now(), 77, size=40)) == 39
+
 for base in BASES:
     pairing_and_wake(base)
 print('PASS: broadcast WAKE cycle, sync hold, pairing by HELLO (never id 0), replies and their deadline, READY 350 ms '
@@ -2230,6 +2508,17 @@ for base in BASES:
 print('PASS: operator text (ProbeParamText.h): the probe config table as documented, command replies and event lines '
       'word for word, the /status fragment valid JSON in every state with the rows the page reads by index (largest '
       '%d bytes of the 2048-byte buffer).' % big)
+for base in BASES:
+    link_metrics(base)
+    rxq_poll_rules(base)
+    link_text(base)
+print('PASS: link metrics (protocol 5): the window\'s frames, RSSI, LQI (best = lowest), gaps, sequence losses (a missing '
+      'frame, wrap 255 -> 0, a jump > 64, not after a loss or a restart\'s HELLO), bad / discarded / foreign verdicts; '
+      'the RX quality poll (repeated until a block, then every period, at once after a relink or a probe restart, with '
+      'SERVICE, after QUERY; never with period 0 or for protocol 1, 3 or 4 probes); the report decomposed (20 heard of '
+      '21 windows, 19 sent, 18 received: one each lost up, not sent, lost down), a repeated period, inconsistent or '
+      'decreasing counters and a restart only a baseline; replyDropped; loss causes (silent, check-in, sleep, restart) '
+      'and the relink record; LinkStatsText lines word for word and the JSON in every state.')
 result = {'passed': True, 'timer_bases': list(BASES),
           'scope': 'StationLink and ProbeBundleStore logic with simulated radio timing and NOR flash; CC1101, ESP32 tasks and real probe untested.'}
 (ROOT / 'station-link-validation.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

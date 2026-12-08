@@ -40,6 +40,7 @@ struct Chip {
   unsigned rxHead = 0, rxCount = 0, txCount = 0, logCount = 0, paIndex = 0;
   unsigned calibrations = 0, badStrobes = 0, underruns = 0, glitches = 0, resets = 0;
   int stuck = -1;  // register that ignores writes
+  uint8_t rssiReg = 0, freqest = 0;  // status registers RSSI and FREQEST (mockRssi, mockFreqest)
   bool overflow = false, ready = true, selected = false, sidleExits = false;
   uint8_t marc = MARC_IDLE, header = 0, addr = 0;
   unsigned phase = 0;
@@ -77,6 +78,8 @@ struct Chip {
     switch (a) {
       case VERSION: return 0x14;
       case MARCSTATE: return marc;
+      case RSSI: return rssiReg;
+      case FREQEST: return freqest;
       case TXBYTES: return uint8_t(txCount);
       case RXBYTES:
         if (glitches) { --glitches; return uint8_t(rxCount + 1); }  // errata: inconsistent read
@@ -264,8 +267,36 @@ EXPORT(rStat) unsigned rStat(unsigned k) {
     case 13: return radio.reconfigs; case 14: return radio.lateReplies; case 15: return radio.calibrations;
     case 16: return hal.lockErrors + unsigned(hal.locks != 0); case 17: return hal.drives; case 18: return hal.irq;
     case 19: return hal.irqOffs; case 20: return hal.irqOns; case 21: return hal.out; case 22: return hal.rec.storm;
+    case 23: return slink.probe.lqi; case 24: return slink.lastFeed; case 25: return c.repliesDropped; case 26: return c.replies;
+    case 27: return radio.freqKnown; case 28: return unsigned(int(radio.freqLast));
     default: return 0xDEADBEEFu;
   }
 }
+// ---- Link metrics of the radio task ----------------------------------------------------------------
+EXPORT(mockRssi) void mockRssi(unsigned raw) { chip.rssiReg = uint8_t(raw); }
+EXPORT(mockFreqest) void mockFreqest(unsigned v) { chip.freqest = uint8_t(v); }
+// closeWindow() into a copy (k 0 closes it and returns syncs), then its fields: 0 syncs, 1 txFrames,
+// 2 pkts, 3 skips, 4 rxErrors, 5 badId, 6 freqMin, 7 freqMax, 8 freqLast, 9 freqAny, 10 noiseMin,
+// 11 noiseMax, 12 noiseSum, 13 noiseN (signed values as int).
+static StationLink::RadioWindow rwin;
+EXPORT(rWindow) int rWindow(unsigned k) {
+  if (k == 0) { hal.lock(); radio.closeWindow(rwin); hal.unlock(); }
+  const int v[] = {int(rwin.syncs), int(rwin.txFrames), int(rwin.pkts), int(rwin.skips), int(rwin.rxErrors), int(rwin.badId),
+                   rwin.freqMin, rwin.freqMax, rwin.freqLast, rwin.freqAny, rwin.noiseMin, rwin.noiseMax, int(rwin.noiseSum),
+                   int(rwin.noiseN)};
+  return k < sizeof v / sizeof v[0] ? v[k] : int(0xDEADBEEF);
+}
+// takeBad(): k 0 takes the next one (1 = got one), then its fields: 1 n, 2 rssi, 3 lqi, 4 idMatch, 5 atUs,
+// 6 + i byte i; 200 the sequence counter.
+static StationLink::BadFrame bfr;
+static uint32_t badSeq;
+EXPORT(rBad) int rBad(unsigned k) {
+  if (k == 0) { hal.lock(); const bool got = radio.takeBad(badSeq, bfr); hal.unlock(); return got; }
+  if (k == 200) return int(badSeq);
+  if (k >= 6) return k - 6 < LINK_FRAME_MAX ? bfr.f[k - 6] : -1;
+  const int v[] = {0, bfr.n, bfr.rssi, bfr.lqi, bfr.idMatch, int(bfr.atUs)};
+  return k < sizeof v / sizeof v[0] ? v[k] : int(0xDEADBEEF);
+}
+EXPORT(rBadReset) void rBadReset() { badSeq = 0; }
 }
 

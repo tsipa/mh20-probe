@@ -1368,7 +1368,8 @@ print('PASS: PWRCTL 0x7 at the start: DCDC_ACTIVE and DCDC_EN cleared, EXT_REG_M
 # -- S1: stats lines every minute, counts per interval --
 STATS_KEYS = (b'stats up=', b'stats stby=', b'stats idle=', b'stats wake_t=', b'stats sw_guard=', b'stats rescue=',
               b'stats rf_post=', b'stats rf_guard=', b'stats vdds_min=', b'stats rx_win=', b'stats rx_fgn=',
-              b'stats snf_win=', b'stats snf_rssi=')
+              b'stats snf_win=', b'stats snf_rssi=', b'stats rq_win=', b'stats rq_sil=', b'stats rq_rssi=',
+              b'stats gap_ms=')
 STATS_MAX = 62  # characters per line without its CRLF: 64 on the wire, about 5.6 ms
 
 
@@ -1434,17 +1435,35 @@ for m in (2, 3):  # sniff without a station: one RX-only window a minute, nothin
     assert (v[m]['snf_win'], v[m]['snf_frm'], v[m]['rx_frm'], v[m]['snf_rssi']) == ('1', '0', '0', '-100/-100'), (m, v[m])
 for m in range(6, 9):  # the AWAKE: a HELLO with a reply window every slot, no sniff
     assert int(v[m]['rx_win']) >= 550 and (v[m]['snf_win'], v[m]['snf_rssi']) == ('0', 'none'), (m, v[m])
+# RX quality lines (the core's counts of the station's replies): the 31 boot HELLO windows silent, the
+# check-in a loss, the 3 s first-link gap; nothing while sniffing (the gap frozen); the AWAKE directive
+# the one reply (-60 dBm, a link) right after the WAKE; then silent HELLO windows with the gap running.
+assert (v[1]['rq_win'], v[1]['rq_ok'], v[1]['rq_bad'], v[1]['rq_sil'], v[1]['loss'], v[1]['chk'], v[1]['link']) == \
+    ('31', '0', '0', '31', '1', '1', '0'), v[1]
+assert (v[1]['rq_rssi'], v[1]['bad_rssi']) == ('none', 'none') and re.fullmatch(r'30\d\d/30\d\d', v[1]['gap_ms']), v[1]
+for m in (2, 3):
+    assert (v[m]['rq_win'], v[m]['loss'], v[m]['link'], v[m]['rq_rssi']) == ('0', '0', '0', 'none'), (m, v[m])
+    assert v[m]['gap_ms'] == '0/' + v[1]['gap_ms'].split('/')[1], (m, v[m])  # frozen in sniff
+assert (v[4]['rq_win'], v[4]['rq_sil'], v[4]['link'], v[4]['rq_rssi']) == ('1', '1', '0', 'none'), v[4]  # the first HELLO
+gap4, boot4 = map(int, v[4]['gap_ms'].split('/'))
+assert gap4 < 1000 and boot4 == int(v[1]['gap_ms'].split('/')[1]), v[4]  # the WAKE restarted the gap
+assert (v[5]['rq_ok'], v[5]['link'], v[5]['rq_rssi']) == ('1', '1', '-60/-60/-60'), v[5]  # the AWAKE directive
+for m in range(6, 9):
+    w = int(v[m]['rq_win'])
+    assert w >= 550 and v[m]['rq_sil'] == str(w) and v[m]['rq_ok'] == '0' and v[m]['rq_rssi'] == 'none', (m, v[m])
+    assert int(v[m]['gap_ms'].split('/')[0]) >= (m - 5) * 60000, (m, v[m])  # the ongoing gap since the last reply
 sn = lines_of(h.log(), b'] sniff: ')
 assert len(sn) >= 3 and all(re.fullmatch(rb'\[\d+\.\d{3}\] sniff: nothing, sync 0 bad 0, rssi -100\.\.-100 dBm \(\d+\)', l)
                             for l in sn[:-1]), sn
 assert re.fullmatch(rb'\[\d+\.\d{3}\] sniff: frame, sync 1 bad 0, rssi -100\.\.-100 dBm \(\d+\)', sn[-1]), sn
 assert all(30 <= int(l.split(b'(')[1][:-1]) <= 60 for l in sn[:-1]), sn  # a reading about every 250 us of 12 ms
-print('PASS: stats: 13 lines of at most %d characters at every minute, counts per interval: in the window stby=0 '
+print('PASS: stats: 17 lines of at most %d characters at every minute, counts per interval: in the window stby=0 '
       'idle=0 jtag_pd=1, then standbys (all woken by ClockP, about 60000 ms per sniff minute) and jtag_pd=0; '
       'stby_max, fs_max and vdds_min restart every minute (a slow radio start and TX sags do not stick); none in an '
       'AWAKE; stack=512/2048, no rescue, no radio error; receiver: one sniff window a minute with its RSSI '
-      '(snf_rssi=-100/-100), a reply window per AWAKE HELLO, a "sniff:" line per sniff window (nothing, then the WAKE).'
-      % STATS_MAX)
+      '(snf_rssi=-100/-100), a reply window per AWAKE HELLO, a "sniff:" line per sniff window (nothing, then the WAKE); '
+      'RX quality: 31 silent boot HELLO windows, a loss and a check-in, gaps (3 s at boot, frozen in sniff, 240 s to '
+      'the AWAKE reply, then running), the reply\'s RSSI.' % STATS_MAX)
 
 # -- S2: the stats never move a slot or hold up a touch more than one line --
 
@@ -1484,12 +1503,16 @@ print('PASS: stats print: unlinked HELLO slots stay on the 100 ms grid across th
 # the busiest minutes) and sniff minutes.
 h = boot_host(noinit=jnl_with(j2, boot=999998), src=1, pre_us=4000000 * 10**6)
 h.stats_preload(5000000, 99999)
+h.rxq_preload(60000, -127, 2000000000)  # the widest RX quality lines: 5-digit counts, a 7-digit gap, 4-character dBm
 deliver(h, 1, pl.D_AWAKE, bytes([30]))
 t0 = h.time_us() / 1e6
 assert h.run_to(int(t0 * 1000) + 545000) == HALT['none']
 snaps = stats_snapshots(h.log())  # every line at most STATS_MAX characters
 assert len(snaps) >= 9 and all(len(b'%d' % t) == 7 for t, _, _ in snaps), [t for t, _, _ in snaps]
 assert all((x['boot'], x['rescue'], x['skip']) == ('999999', '99999', '99999') for _, x, _ in snaps), snaps[0]
+x = snaps[0][1]
+assert len(x['rq_win']) == len(x['rq_ok']) == len(x['rq_bad']) == len(x['rq_sil']) == 5, x
+assert x['gap_ms'] == '2000000/2000000' and x['rq_rssi'].startswith('-127/') and x['bad_rssi'] == '-127', x
 awake = [x for t, x, _ in snaps if t0 + 70 < t < t0 + 290]
 assert len(awake) >= 3 and all(550 <= int(x['wake_t']) <= 610 and x['stby'] == '0' for x in awake), awake
 sniff = [x for t, x, _ in snaps if t > t0 + 400]  # the AWAKE ends at 300 s: a check-in, then sniff
@@ -1519,6 +1542,118 @@ assert len(gaps) >= 18 and all(abs(g - 100000) <= 2 * RTC_TICK for g in gaps), g
 print('PASS: 40 recorded lines at once: each sleep prints until 12 ms before its end (%s of 40 after the first '
       'sleeps), the rest follows in order with the time they were recorded; the HELLO slots stay on the 100 ms grid.'
       % '/'.join(str(c) for c in partial))
+
+# -- S6: RX quality on the platform (version 16): receiver counts per window in the core's events, the
+#    RX quality stats lines, the link event lines, the dump locator, the sniff RSSI fix --
+def answer_windows(h, frame, until_us):
+    """Queues frame (None: nothing) for every reply window until model time until_us (not while the
+    probe sniffs: a frame left queued would go to its next sniff window)."""
+    while h.time_us() < until_us:
+        if frame and not h.stat(22) and h.mode() != 0:
+            h.ex['memory'].write(h.store, frame, h.frame_buf())
+            h.queue_frame(len(frame))
+        h.app_step()
+
+
+def answer_once(h, frame):
+    """frame for the next RX window; steps until that window has taken it, and once more (the core
+    takes the window's event)."""
+    h.ex['memory'].write(h.store, frame, h.frame_buf())
+    h.queue_frame(len(frame))
+    while h.stat(22):
+        h.app_step()
+    h.app_step()
+
+
+def flipped(f, *bits):
+    """f with the given bits (byte << 3 | bit) flipped."""
+    g = bytearray(f)
+    for p in bits:
+        g[p >> 3] ^= 1 << (p & 7)
+    return bytes(g)
+
+
+ACK = pl.ack(PROBE_ID)
+h = boot_host()
+# Per minute: an ACK in every window, then ACKs with byte 1 bit 3 flipped (rejected: bad, -60 dBm; the
+# check-in 30 s after the last valid one, then sniff), then no station.
+answer_windows(h, ACK, 60000000)
+answer_windows(h, flipped(ACK, 1 << 3 | 3), 120000000)
+answer_windows(h, None, 152000000)  # the stats lines of the sniff come after its window at about 150 s
+log = h.log()
+sn = stats_snapshots(log)
+x0, x1 = sn[0][1], sn[1][1]
+assert (h.rxq(4), h.rxq(5), h.mode()) == (1, 1, 0)  # one check-in, one loss
+w = int(x0['rq_win'])
+assert w >= 115 and int(x0['rq_ok']) >= w - 1 and x0['rq_sil'] == '0' and x0['rq_rssi'] == '-60/-60/-60', x0
+assert int(x0['gap_ms'].split('/')[0]) in range(495, 506), x0  # a reply every 500 ms
+w = int(x1['rq_win'])
+assert w >= 55 and int(x1['rq_bad']) >= w - 2 and int(x1['rq_ok']) <= 1 and x1['rq_sil'] == '0', x1
+assert (x1['bad_rssi'], x1['loss'], x1['chk']) == ('-60', '1', '1'), x1
+# rx_bad: the same entries (one more if the frame queued after the check-in window reached the sniff window).
+assert int(x1['rx_bad']) - int(x1['rq_bad']) in (0, int(x1['snf_win'])), x1
+assert int(x1['gap_ms'].split('/')[0]) >= 29000, x1  # folded at the sniff entry
+bad = lines_of(log, b'] rx bad: ')
+assert len(bad) >= 3 and all(l.endswith(b' fix=1.3') and b' 8a 78 56 34 12 ' in l for l in bad), bad
+# The link event lines: up at the first reply, lost at the check-in (no reply 30 s, the counts since the
+# last stats lines).
+up = lines_of(log, b'] link up: ')
+lost = lines_of(log, b'] link lost: ')
+assert len(up) == 1 and re.fullmatch(rb'\[0\.\d{3}\] link up: down - s, first reply 0\.0\d\d s, rssi -60, win 1 ok 1 bad 0 sil 0', up[0]), up
+assert len(lost) == 1 and re.search(rb'link lost: no reply 3[01]\.\d{3} s, rssi -60, win \d+ ok [01] bad \d+ sil 0$', lost[0]), lost
+# A WAKE: up again, "down" since the loss record.
+h.queue_wake(0)
+while h.mode() == 0:
+    h.app_step()
+answer_windows(h, ACK, h.time_us() + 2000000)
+h.app_run(h.time_us() // 1000 + 3000, 100000)
+up = lines_of(h.log(), b'] link up: ')
+t_lost = float(lost[0][1:lost[0].index(b']')])
+m = re.fullmatch(rb'\[(\d+\.\d{3})\] link up: down (\d+\.\d{3}) s, first reply 0\.\d{3} s, rssi -60, win \d+ ok \d+ bad \d+ sil 0', up[1])
+assert len(up) == 2 and m and abs(float(m.group(2)) - (float(m.group(1)) - t_lost)) < 0.01, up
+print('PASS: RX quality on the platform: a minute of ACKs (rq_ok = rq_win, -60 dBm, 500 ms gaps), then ACKs with one '
+      'flipped bit (rq_bad = rq_win = rx_bad, bad_rssi -60, "rx bad:" dumps ending fix=1.3) until the check-in (a loss); '
+      '"link up" at the first reply and after the WAKE (down %s s), "link lost" at the check-in.' % m.group(2).decode())
+# The dump locator: one flip (fix=1.3), two flips (fix=none: never one bit), the length byte (fix=0.0, the
+# whole frame in the dump: 11 bytes of the ACK and one more).
+h = boot_host()
+answer_once(h, ACK)
+n0 = len(h.log())
+for f in (flipped(ACK, 1 << 3 | 3), flipped(ACK, 1 << 3 | 3, 4 << 3), flipped(ACK + b'\x5a', 0)):
+    answer_once(h, f)
+h.app_run(h.time_us() // 1000 + 2000, 100000)
+bad = lines_of(h.log()[n0:], b'] rx bad: ')
+assert [l.rsplit(b' ', 1)[1] for l in bad] == [b'fix=1.3', b'fix=none', b'fix=0.0'], bad
+assert bad[2].split(b': ', 2)[2].startswith(b'0b 82 78 56 34 12'), bad[2]
+print('PASS: dump locator: "rx bad:" lines end with fix=1.3 (one flipped bit), fix=none (two), fix=0.0 (the length byte, '
+      'with the whole frame in the dump).')
+# Sniff RSSI: the first reading of each RX (the receiver start) is skipped, a reading of 0 dBm dropped.
+h = boot_host()
+h.set_rssi_first(1, 0)
+assert h.run_to(130000) == HALT['none']
+sn = lines_of(h.log(), b'] sniff: ')
+assert sn and all(re.fullmatch(rb'\[\d+\.\d{3}\] sniff: nothing, sync 0 bad 0, rssi -100\.\.-100 dBm \(\d+\)', l) for l in sn), sn
+h.set_rssi_air(0)
+assert h.run_to(190000) == HALT['none']
+sn = lines_of(h.log(), b'] sniff: ')
+m = re.fullmatch(rb'\[\d+\.\d{3}\] sniff: nothing, sync 0 bad 0, rssi none \((\d+) dropped\)', sn[-1])
+assert m and 30 <= int(m.group(1)) <= 60, sn
+assert stats_snapshots(h.log())[-1][1]['snf_rssi'] == 'none'
+print('PASS: sniff RSSI: the receiver start (a first reading of 0 dBm) does not reach the maximum (-100..-100); a '
+      'window of 0 dBm readings gives "rssi none (%s dropped)" and snf_rssi=none.' % m.group(1).decode())
+# The field build (no log): an ACK with LINK_R_RXQ, and the next ACKWIN heartbeat is L 44 with the block.
+q = boot_host('probe_host_prod')
+answer_once(q, ACK)  # the first HELLO: linked
+answer_once(q, pl.ack(PROBE_ID, rflags=pl.R_RXQ))
+assert q.stat(40) == 0 and q.rxq(8) == 1
+answer_once(q, ACK)  # the next window: its heartbeat carries the block, the reply delivers it
+blk = [i for i in range(q.stat(2)) if q.tx_len(i) == 44]
+assert q.stat(40) >= 1 and blk and q.tx_type(blk[0]) == pl.HEARTBEAT and q.stat(14) == 0, (q.stat(40), blk)
+r = pl.decode_rxq(bytes(q.rxq_byte(i) for i in range(pl.RXQ_LEN)))
+assert (r['layout'], r['rseq'], r['links'], r['silent'], r['bad'], r['losses']) == (1, 0, 1, 0, 0, 0), r
+assert r['ok'] == r['win'] >= 2 and r['rssi_min'] == r['rssi_max'] == -60 and (q.rxq(7), q.rxq(8), q.rxq(9)) == (1, 0, 1), r
+print('PASS: field build: an ACK with LINK_R_RXQ, the next window\'s heartbeat is L 44 with the block (win = ok = %d, '
+      '-60 dBm, one link), delivered by the reply (rseq 1); no UART byte.' % r['win'])
 
 # -- S3: the field build: no UART, the journal and the ring are kept anyway --
 q = boot_host('probe_host_prod')

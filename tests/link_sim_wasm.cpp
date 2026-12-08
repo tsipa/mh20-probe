@@ -66,6 +66,12 @@
 //    replies P_ST2_REPLY after the probe frame; its WAKEs are dropped; the first station hears
 //    its frames too).
 //    Reset reasons as SysCtrlResetSourceGet(): power-on 0, watchdog 1, system reset 6.
+//  - Protocol 5 (link metrics): the probe platform reports per RX action the sync words found, the
+//    entries rejected for their CRC and their RSSI (probe_event_t rx_sync, rx_bad, rx_bad_rssi); the
+//    station polls the RX quality block every P_ST_RXQ_S seconds (0: a protocol 4 station; never with
+//    P_ST_OLD); a late reply is reported with replyDropped(). Faults: P_DOWN_BAD (a station frame
+//    reaching the probe has its sync word found and a bad CRC: the version 14 bench fault) and
+//    P_PROBE_PROTO4 (a protocol 4 image: no LINK_P_RXQ, no block, LINK_R_RXQ ignored).
 #include "probe_core.h"
 #include "StationLink.h"
 #include "Cc1101Packet.h"  // the station's recalibration policy constants
@@ -109,6 +115,10 @@ enum Param {
   P_ST2, P_ST2_LOSS, P_ST2_REPLY,   // second paired station: on, its misses (x / 65536), reply delay (us)
   P_ST_OLD,                         // 1: the station behaves like protocol 3 (Config::directives false)
   P_ST_DEAF_T0, P_ST_DEAF_T1,       // frames starting in [T0, T1) (true us) are lost at the station
+  // Protocol 5 (link metrics):
+  P_DOWN_BAD,                       // a station frame reaching the probe: sync found, CRC bad (x / 65536)
+  P_PROBE_PROTO4,                   // 1: the probe behaves like a protocol 4 image (no RX quality block)
+  P_ST_RXQ_S,                       // the station's RX quality poll period in s (0: a protocol 4 station)
   P_COUNT
 };
 uint32_t param[P_COUNT];
@@ -239,6 +249,11 @@ struct ProbeSim {
   uint16_t cfg_seen;        // P_PROBE_RESET_WITH_CFG: the station set whose reset is scheduled
   uint32_t crashes;         // P_PROBE_RESET_WITH_CFG resets
   uint32_t dropped_dirs;    // P_PROBE_PROTO1/3: DIRECTIVE frames the old image dropped
+  // Receiver counts of the current RX action (main.c do_radio(): sync words found, entries rejected
+  // for their CRC), for the core's RX events; and those of the last RX event, for the test.
+  uint32_t win_sync, win_bad;
+  uint8_t ev_bad, ev_sync; int8_t ev_bad_rssi;
+  uint32_t down_bad;        // P_DOWN_BAD: station frames corrupted at the probe
 } P;
 uint8_t flash[PIMG_FLASH_SIZE];
 uint32_t hello_default_us;  // probe_config_t.boot_hello_us of every image (probe_hello_default)
@@ -297,6 +312,13 @@ void probe_event(T t, probe_ev_kind_t kind, bool frame) {
   ev.tx_start_us = plocal(P.last_tx_start);
   ev.rssi = (int8_t)LINK_RSSI_NONE;
   if (frame) { ev.rx = P.rxbuf; ev.rx_len = P.rxlen; ev.rssi = (int8_t)param[P_RSSI_PROBE]; }
+  ev.rx_bad_rssi = (int8_t)LINK_RSSI_NONE;
+  if (kind == PROBE_EV_RX_FRAME || kind == PROBE_EV_RX_TIMEOUT) {  // make_event(): the RX action's counts
+    ev.rx_bad = (uint8_t)(P.win_bad > 0xFFu ? 0xFFu : P.win_bad);
+    ev.rx_sync = (uint8_t)(P.win_sync > 0xFFu ? 0xFFu : P.win_sync);
+    if (P.win_bad) ev.rx_bad_rssi = (int8_t)param[P_RSSI_PROBE];
+    P.ev_bad = ev.rx_bad; P.ev_sync = ev.rx_sync; P.ev_bad_rssi = ev.rx_bad_rssi;
+  }
   probe_radio_idle();
   P.busy = 0;
   const probe_action_t *a = probe_step(&P.core, &ev);
@@ -340,6 +362,7 @@ void probe_start(T t0, const probe_action_t *a) {
     }
   }
   const bool cold = P.radio_off;
+  P.win_sync = P.win_bad = 0;  // do_radio(): the counts of this action
   if (a->kind == PROBE_ACT_SLEEP) {
     P.radio_off = true;
     const int32_t d = (int32_t)(a->wake_at_us - plocal(t0));
@@ -351,14 +374,25 @@ void probe_start(T t0, const probe_action_t *a) {
     memcpy(f, a->tx, a->tx_len);
     uint32_t n = a->tx_len;
     const bool old = param[P_PROBE_PROTO1] || param[P_PROBE_PROTO3];
-    if (old && n > 7u) {  // what a protocol 1 / 3 image sends: no status tail, its protocol in HELLO
+    if (old && n > 7u) {  // what a protocol 1 / 3 image sends: no status tail (nor block), its protocol in HELLO
       const uint32_t min_body = f[1] == LINK_T_HELLO ? LINK_BODY_HELLO : f[1] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
-      if (min_body && f[0] == LINK_HEADER_LEN + min_body + LINK_TAIL_LEN + LINK_CRC_LEN) {
+      if (min_body && f[0] >= LINK_HEADER_LEN + min_body + LINK_TAIL_LEN + LINK_CRC_LEN) {
         f[0] = (uint8_t)(LINK_HEADER_LEN + min_body + LINK_CRC_LEN);
         n = f[0] + 1u;
       }
       if (param[P_PROBE_PROTO1]) f[7] &= (uint8_t)~LINK_F_RFLAGS;
       if (f[1] == LINK_T_HELLO && n > 17u) f[17] = param[P_PROBE_PROTO1] ? 1u : 3u;
+      const uint16_t crc = link_crc16(f, f[0] - 1u);
+      f[f[0] - 1u] = (uint8_t)(crc >> 8); f[f[0]] = (uint8_t)crc;
+    } else if (param[P_PROBE_PROTO4] && n > 7u) {  // a protocol 4 image: the tail without LINK_P_RXQ, no block
+      const uint32_t min_body = f[1] == LINK_T_HELLO ? LINK_BODY_HELLO : f[1] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
+      const uint32_t tailed = LINK_HEADER_LEN + min_body + LINK_TAIL_LEN + LINK_CRC_LEN;
+      if (min_body && f[0] >= tailed) {
+        f[0] = (uint8_t)tailed;
+        n = f[0] + 1u;
+        f[1 + LINK_HEADER_LEN + min_body + 4] &= (uint8_t)~LINK_P_RXQ;
+      }
+      if (f[1] == LINK_T_HELLO && n > 17u) f[17] = 4u;
       const uint16_t crc = link_crc16(f, f[0] - 1u);
       f[f[0] - 1u] = (uint8_t)(crc >> 8); f[f[0]] = (uint8_t)crc;
     }
@@ -623,6 +657,7 @@ void station_power(T t, bool on) {
   S.powered = true; ++S.gen;
   StationLink::Config lc;
   lc.directives = !param[P_ST_OLD];
+  lc.rxqPeriodUs = param[P_ST_OLD] ? 0u : param[P_ST_RXQ_S] * 1000000u;  // a protocol 3 station never asks
   S.link.begin(lc);
   S.link.setPairing(S.nvs_paired, S.nvs_id);
   S.link.setDesired(S.nvs_cfg);  // loadLinkSettings(): the desired set from NVS
@@ -686,6 +721,9 @@ void on_sync(uint32_t id, uint8_t r, T t) {
     if (rnd() & 1) return;  // sync word missed
     bad = true;             // sync found, data corrupted
   }
+  // P_DOWN_BAD: the bench fault of version 14 (a carrier offset against a narrow filter): the probe finds
+  // the station's sync word but the CRC fails.
+  if (r == PROBE && x.from == STATION && param[P_DOWN_BAD] && (rnd() & 0xFFFF) < param[P_DOWN_BAD]) { bad = true; ++P.down_bad; }
   if (r == PROBE) { P.rx_lock = id; P.rx_bad = bad; }
   else {
     S.rx_lock = id; S.rx_bad = bad; ++S.syncs;
@@ -699,6 +737,8 @@ void probe_frame_end(uint32_t id, T t, bool bad) {
   const Tx &x = tx_of(id);
   P.rx_lock = -1;
   const bool good = !bad && probe_accepts(x);
+  ++P.win_sync;            // the radio core found its sync word
+  if (bad) ++P.win_bad;    // rx_entry_take(): the software CRC fails (frames on the channel have legal lengths)
   // A protocol 1 core decoded every body at its exact length: an ACK with reply flags fails
   // link_decode() and is ignored (the platform already ended the RX command with it).
   const bool old_reject = good && param[P_PROBE_PROTO1] && x.f[1] == LINK_T_ACK &&
@@ -711,8 +751,9 @@ void probe_frame_end(uint32_t id, T t, bool bad) {
   if (good && old && x.f[1] == LINK_T_DIRECTIVE) { ++P.dropped_dirs; probe_event(t, PROBE_EV_RX_TIMEOUT, false); return; }
   if (good) {
     memcpy(P.rxbuf, x.f, x.len); P.rxlen = x.len;
-    if (old && x.f[1] == LINK_T_ACK && x.f[0] > LINK_HEADER_LEN + LINK_BODY_ACK + LINK_CRC_LEN) {
-      P.rxbuf[1 + LINK_HEADER_LEN + LINK_BODY_ACK] &= (uint8_t)~LINK_R_QUERY;
+    // An older core ignores the reply flags it does not know (protocol 1-3: QUERY and RXQ; 4: RXQ).
+    if ((old || param[P_PROBE_PROTO4]) && x.f[1] == LINK_T_ACK && x.f[0] > LINK_HEADER_LEN + LINK_BODY_ACK + LINK_CRC_LEN) {
+      P.rxbuf[1 + LINK_HEADER_LEN + LINK_BODY_ACK] &= (uint8_t)~(LINK_R_RXQ | (old ? LINK_R_QUERY : 0u));
       const uint16_t crc = link_crc16(P.rxbuf, P.rxbuf[0] - 1u);
       P.rxbuf[P.rxbuf[0] - 1u] = (uint8_t)(crc >> 8); P.rxbuf[P.rxbuf[0]] = (uint8_t)crc;
     }
@@ -759,7 +800,7 @@ void on_station_feed(uint32_t id, bool bad, T t) {
   uint8_t reply[LINK_FRAME_MAX]; uint32_t n = 0;
   if (a.kind == StationLink::TRANSMIT) {
     if (StationLink::since(slocal(t), a.replyBy) <= 0) { n = a.len; memcpy(reply, a.frame, n); }
-    else { ++S.late_replies; S.link.txDone(slocal(t)); }  // decided too late: dropped
+    else { ++S.late_replies; S.link.txDone(slocal(t)); S.link.replyDropped(); }  // decided too late: dropped
   }
   station_after(t);
   // P_ST_REPLY: probe frame end -> first preamble bit of the reply (SPI, STX, RX->TX).
@@ -862,6 +903,7 @@ void reset() {
   param[P_RSSI_PROBE] = (uint32_t)-62; param[P_RSSI_STATION] = (uint32_t)-58; param[P_INTF_ID] = 0x0BADF00Du;
   param[P_ST_CAL_LINKED] = (uint32_t)Cc1101::CAL_LINKED_US; param[P_ST_CAL_DEFER] = Cc1101::CAL_DEFER_US;
   param[P_ST_LOOP] = 1000;  // loop(): a pass plus delay(1)
+  param[P_ST_RXQ_S] = 10;   // Config::rxqPeriodUs: the station asks a protocol 5 probe every 10 s
   memset(&P, 0, sizeof P);
   P.tx = P.rx_lock = -1;
   hello_default_us = 0;
@@ -976,6 +1018,21 @@ unsigned probe_stat(unsigned k) {
     case 24: return P.ident.reset_reason;
     case 25: return P.crashes;
     case 26: return P.dropped_dirs;
+    // Protocol 5: the core's RX quality counts, the last RX event's receiver counts, P_DOWN_BAD hits.
+    case 27: return probe_rxq(&P.core)->win;
+    case 28: return probe_rxq(&P.core)->ok;
+    case 29: return probe_rxq(&P.core)->bad;
+    case 30: return probe_rxq(&P.core)->silent;
+    case 31: return probe_rxq(&P.core)->losses;
+    case 32: return probe_rxq(&P.core)->checkins;
+    case 33: return probe_rxq(&P.core)->links;
+    case 34: return probe_rxq(&P.core)->rseq;
+    case 35: return probe_rxq(&P.core)->req;
+    case 36: return probe_rxq(&P.core)->peer;
+    case 37: return P.ev_bad;
+    case 38: return P.ev_sync;
+    case 39: return (uint8_t)P.ev_bad_rssi;
+    case 40: return P.down_bad;
     default: return 0xDEADBEEFu;
   }
 }
@@ -1004,6 +1061,16 @@ EXPORT(probe_boot_hello) unsigned probe_boot_hello_now() { return P.powered && P
 // Commands to the second station (P_ST2).
 EXPORT(station2_cmd) unsigned station2_cmd(unsigned code, unsigned arg) {
   return param[P_ST2] ? S2.link.apply((StationLink::Command)code, arg) : 0xFFu;
+}
+// The station's link window (station.ino loop(): a minute): k 0 closes it at the current time, then its
+// fields: 1 frames, 2 seqLost, 3 bad, 4 losses, 5 relinks, 6 polls, 7 reports, 8 pWin, 9 pHeard, 10 pSent,
+// 11 pOk, 12 pBad, 13 pSilent, 14 pUpLost, 15 pNotSent, 16 pDownLost, 17 pGapMax, 18 foreign.
+EXPORT(station_window) unsigned station_window(unsigned k) {
+  if (k == 0) { S.link.closeWindow(slocal(now_t)); return 0; }
+  const auto &w = S.link.last;
+  const unsigned v[] = {0, w.frames, w.seqLost, w.bad, w.losses, w.relinks, w.polls, w.reports, w.pWin, w.pHeard, w.pSent,
+                        w.pOk, w.pBad, w.pSilent, w.pUpLost, w.pNotSent, w.pDownLost, w.pGapMax, w.foreign};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
 }
 EXPORT(station2_stat) unsigned station2_stat(unsigned k) {
   const auto &l = S2.link;
@@ -1048,6 +1115,15 @@ unsigned station_stat(unsigned k) {
     case 72: return p.resetReason; case 73: return S.muted; case 74: return S.link.state(slocal(now_t));
     case 75: return S.link.slot[StationLink::SLOT_RESET].tries; case 76: return S.link.slot[StationLink::SLOT_AWAKE].tries;
     case 77: return S.link.slot[StationLink::SLOT_SIM].tries;
+    // Protocol 5 / link metrics (totals; the window's in station_window()).
+    case 78: return s.rxqPolls; case 79: return s.rxqReports; case 80: return s.seqLost; case 81: return s.seqJumps;
+    case 82: return s.relinks; case 83: return s.windowsHeard; case 84: return s.replies; case 85: return s.repliesDropped;
+    case 86: return s.probeWin; case 87: return s.probeHeard; case 88: return s.probeSent; case 89: return s.probeOk;
+    case 90: return s.probeBad; case 91: return s.probeSilent; case 92: return s.upLost; case 93: return s.notSent;
+    case 94: return s.downLost; case 95: return S.link.lastLoss.known; case 96: return S.link.lastLoss.cause;
+    case 97: return S.link.prx.known; case 98: return S.link.prx.last.snf; case 99: return S.link.prx.last.snf_bad;
+    case 100: return S.link.prx.last.rseq; case 101: return s.discarded; case 102: return S.link.lastRelink.known;
+    case 103: return S.link.lastRelink.restarted;
     default: return 0xDEADBEEFu;
   }
 }

@@ -70,15 +70,16 @@ def abort(target, seq=0, reason=0):
 
 
 # ---- Protocol 4: status tail, DIRECTIVE, remote parameters (docs/probe-link.md) ---------------
-PROTO = 4
+PROTO = 5
 DIRECTIVE = 0x87
 R_QUERY = 0x02  # ACK reply flag: "send your status tail"
+R_RXQ = 0x04    # ACK reply flag (protocol 5): "send your RX quality block"
 D_CONFIG, D_DEFAULTS, D_RESET, D_AWAKE, D_SIM = 1, 2, 3, 4, 5
 DR_NONE, DR_APPLIED, DR_ACCEPTED, DR_BUSY, DR_RANGE, DR_FORMAT, DR_UNSUPPORTED = range(7)
 DU_OP, DU_LAYOUT, DU_BUILD = 0, 1, 2
 SRC_DEFAULTS, SRC_PROBATION, SRC_CONFIRMED = 0, 1, 2
 RV_NONE, RV_LINK_LOST, RV_LINK_TIMEOUT, RV_SLEEP, RV_DEFAULTS = range(5)
-P_CHECKIN, P_BOOT, P_AWAKE, P_SIM = 1, 2, 4, 8
+P_CHECKIN, P_BOOT, P_AWAKE, P_SIM, P_RXQ = 1, 2, 4, 8, 16  # P_RXQ: protocol 5, in every tail
 SIM_RESUME, SIM_STOP = 0xFE, 0xFF
 CFG_LAYOUT, CFG_DEFAULT, PROBATION_US = 1, 0xFFFF, 10_000_000
 AWAKE_UNIT_S, AWAKE_MAX_UNITS = 10, 180
@@ -122,6 +123,47 @@ def tail(layout=CFG_LAYOUT, cfg_id=0, src=SRC_DEFAULTS, reason=RV_NONE, pflags=0
                                                                 (op & 15) << 4 | res, det])
 
 
+# ---- Protocol 5: RX quality block (docs/probe-link.md), 23 bytes after the status tail ----------
+RXQ_LEN, RXQ_LAYOUT, RXQ_GAP_UNIT_US = 23, 1, 10_000
+RXQ_FMT = '<BBHHHHbbbbHHBBBBB'
+RXQ_NAMES = ('layout', 'rseq', 'win', 'ok', 'bad', 'silent', 'rssi_min', 'rssi_avg', 'rssi_max', 'bad_rssi', 'gap',
+             'gap_boot', 'losses', 'checkins', 'links', 'snf', 'snf_bad')
+assert struct.calcsize(RXQ_FMT) == RXQ_LEN
+
+
+def rxq(layout=RXQ_LAYOUT, rseq=0, win=0, ok=0, bad=0, silent=0, rssi_min=RSSI_NONE, rssi_avg=RSSI_NONE,
+        rssi_max=RSSI_NONE, bad_rssi=RSSI_NONE, gap=0, gap_boot=0, losses=0, checkins=0, links=0, snf=0, snf_bad=0):
+    """The block's bytes (counters wrap as on the probe)."""
+    return struct.pack(RXQ_FMT, layout, rseq & 0xFF, win & 0xFFFF, ok & 0xFFFF, bad & 0xFFFF, silent & 0xFFFF, rssi_min,
+                       rssi_avg, rssi_max, bad_rssi, gap, gap_boot, losses & 0xFF, checkins & 0xFF, links & 0xFF, snf,
+                       snf_bad)
+
+
+def decode_rxq(b):
+    return dict(zip(RXQ_NAMES, struct.unpack(RXQ_FMT, bytes(b[:RXQ_LEN]))))
+
+
+def crc_fix_reference(f):
+    """The single flipped bit that makes the entry f valid, found by brute force (every bit of every
+    byte flipped in turn, the length byte included): byte << 3 | bit, 'ok', or None (no single bit,
+    or more than one position)."""
+    f = bytes(f)
+
+    def valid(g):
+        n = g[0]
+        return 8 <= n <= 60 and len(g) >= n + 1 and crc16(g[:n - 1]) == (g[n - 1] << 8 | g[n])
+    if valid(f):
+        return 'ok'
+    hits = []
+    for i in range(len(f)):
+        for b in range(8):
+            g = bytearray(f)
+            g[i] ^= 1 << b
+            if valid(bytes(g)) and (i != 0 or g[0] + 1 <= len(f)):
+                hits.append(i << 3 | b)
+    return hits[0] if len(hits) == 1 else None
+
+
 def hello(ident, seq=0, flags=F_RFLAGS | F_ACKWIN, trig=0, battery=3000, fw=0x01000001, reset=0, rssi=RSSI_NONE,
           proto=PROTO, tail_bytes=None):
     body = struct.pack('<BBHIBbB', flags, trig, battery, fw, reset, rssi, proto) + (tail_bytes or b'')
@@ -151,12 +193,13 @@ _TAIL_NAMES = ('layout', 'cfg_id', 'cfg_state', 'pflags', 'dir_id', 'dir_res', '
 
 def decode(f):
     """Decodes a probe -> station frame; asserts length, CRC and body size (HELLO and HEARTBEAT
-    exactly the minimum or the minimum plus the 8-byte status tail: has_tail, tail fields)."""
+    exactly the minimum, the minimum plus the 8-byte status tail (has_tail, tail fields), or that
+    plus the 23-byte RX quality block (has_rxq, rxq fields))."""
     f = bytes(f)
     n = f[0]
     assert 8 <= n <= 60 and len(f) == n + 1, f.hex()
     assert crc16(f[:n - 1]) == (f[n - 1] << 8 | f[n]), 'bad CRC ' + f.hex()
-    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'has_tail': False}
+    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'has_tail': False, 'has_rxq': False}
     body = f[7:n - 1]
     if f[1] == OTA_REQ:
         assert len(body) == 9
@@ -165,6 +208,10 @@ def decode(f):
     else:
         fmt, names = _PROBE_BODY[f[1]]
         size = struct.calcsize(fmt)
+        if f[1] in (HELLO, HEARTBEAT) and len(body) == size + TAIL_LEN + RXQ_LEN:
+            m.update(has_rxq=True, rxq=decode_rxq(body[size + TAIL_LEN:]))
+            assert m['rxq']['layout'] == RXQ_LAYOUT, m
+            body = body[:size + TAIL_LEN]
         if f[1] in (HELLO, HEARTBEAT) and len(body) == size + TAIL_LEN:
             t = body[size:]
             m.update(has_tail=True, tail=dict(zip(_TAIL_NAMES, struct.unpack('<BHBBBBB', t))))

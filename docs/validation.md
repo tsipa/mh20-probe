@@ -13,6 +13,7 @@
 | Station service mode (Wi-Fi on demand, probe fast blink) | Host tests and co-simulation | `tests/verify_service.py`, `tests/verify_station_link.py`, `tests/verify_probe_core.py`, `tests/verify_link_sim.py` | Pass; page not run in a browser, Wi-Fi not run on the ESP32 |
 | Probe link end to end (probe + station) | Co-simulation and a short bench run | `tests/link_sim_wasm.cpp`, [bench run](#cc1310-probe-bench-run) | Pass at short range |
 | Remote probe parameters, check-in and directives (protocol 4, [probe-link.md](probe-link.md#remote-parameters-and-directives)) | Host tests, co-simulation, platform host model | `tests/verify_probe_core.py`, `tests/verify_station_link.py`, `tests/verify_link_sim.py`, `tests/verify_mkimage.py`, `make check` | Pass; not run on hardware; the station sketch and service page changes not yet compiled with arduino-cli |
+| Link metrics: the probe's RX quality report, station metrics and logs (probe version 16, protocol 5, [probe-link.md](probe-link.md#link-metrics)) | Host tests, co-simulation, platform host model, CC13x0 SDK build | `tests/verify_probe_core.py`, `tests/verify_mkimage.py`, `tests/verify_station_link.py`, `tests/verify_cc1101_regs.py`, `tests/verify_link_sim.py`, `make check` | Pass; not run on hardware; `station.ino` changes not yet compiled with arduino-cli |
 
 ## Bench prototype
 

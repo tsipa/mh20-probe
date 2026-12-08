@@ -658,6 +658,7 @@ static bool rx_is_queued;
 static int8_t rx_rssi = -60;
 #define NTX 4096
 static uint8_t tx_type[NTX];
+static uint8_t tx_len[NTX];    /* the frame's length byte */
 static uint16_t tx_age[NTX];   /* TRIGGERED: age_us of the frame, else 0xFFFF */
 static uint64_t tx_time[NTX];
 static uint32_t ntx;
@@ -666,9 +667,15 @@ static uint64_t rx_time[NRX];  /* RX windows: start (after any TX in the chain) 
 static uint32_t rx_window[NRX], nrx;
 static uint8_t tail_last[LINK_TAIL_LEN];  /* status tail of the last HELLO / HEARTBEAT that carried one */
 static uint32_t ntail;
+static uint8_t rxq_last[LINK_RXQ_LEN];    /* RX quality block of the last frame that carried one */
+static uint32_t nrxq;
 static uint8_t frame_buf[LINK_FRAME_MAX];  /* queue_frame(): written by the test */
 
 static uint32_t rf_powerup_us = 1000u;  /* radio power-up + XOSC_HF from sleep (set_rf_powerup) */
+/* set_rssi_first: the first valid CMD_GET_RSSI reading of each RX post returns rssi_first (the
+   receiver start that versions 13-15 logged as 0 dBm). */
+static bool rssi_first_on, rssi_first_due;
+static int8_t rssi_first;
 void RF_Params_init(RF_Params *p) { p->nInactivityTimeout = 0; }
 RF_Handle RF_open(RF_Object *o, RF_Mode *m, RF_RadioSetup *s, RF_Params *p) { (void)m; (void)s; (void)p; rf.h = o; return o; }
 RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb, RF_EventMask mask) {
@@ -693,6 +700,7 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
       if (ntx < NTX) {
         const uint8_t *f = RF_cmdPropTx.pPkt;  /* frame after its length byte: type, id[4], seq, body */
         tx_type[ntx] = RF_cmdPropTx.pktLen ? f[0] : 0u;
+        tx_len[ntx] = (uint8_t)RF_cmdPropTx.pktLen;
         tx_age[ntx] = RF_cmdPropTx.pktLen >= 10u && f[0] == LINK_T_TRIGGERED ? (uint16_t)(f[8] | f[9] << 8) : 0xFFFFu;
         tx_time[ntx] = t;
         ntx++;
@@ -700,15 +708,21 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
       {
         const uint8_t *f = RF_cmdPropTx.pPkt;
         const unsigned body = f[0] == LINK_T_HELLO ? LINK_BODY_HELLO : f[0] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
-        if (body && RF_cmdPropTx.pktLen == LINK_HEADER_LEN + body + LINK_TAIL_LEN + LINK_CRC_LEN) {
+        const unsigned tailed = LINK_HEADER_LEN + body + LINK_TAIL_LEN + LINK_CRC_LEN;
+        if (body && RF_cmdPropTx.pktLen >= tailed) {
           for (unsigned i = 0; i < LINK_TAIL_LEN; ++i) tail_last[i] = f[LINK_HEADER_LEN + body + i];
           ntail++;
+        }
+        if (body && RF_cmdPropTx.pktLen >= tailed + LINK_RXQ_LEN && f[LINK_HEADER_LEN + body + LINK_TAIL_LEN] >= 1u) {
+          for (unsigned i = 0; i < LINK_RXQ_LEN; ++i) rxq_last[i] = f[LINK_HEADER_LEN + body + LINK_TAIL_LEN + i];
+          nrxq++;
         }
       }
       t += link_airtime_us(RF_cmdPropTx.pktLen);
       rf.tx_end = t; rf.tx_pending = true;
     } else if (op_ == (RF_Op *)&RF_cmdPropRx) {
       rf.has_rx = true;
+      rssi_first_due = rssi_first_on;  /* set_rssi_first: the first reading of this RX */
       if (nrx < NRX) { rx_time[nrx] = t; rx_window[nrx] = RF_cmdPropRx.endTime / 4u; nrx++; }
       if (rx_is_queued) { rf.rx_frame = true; t += 200u + link_airtime_us(rx_queued[0]); }
       else t += RF_cmdPropRx.endTime / 4u;
@@ -769,7 +783,9 @@ static uint32_t rssi_reads;
 int8_t RF_getRssi(RF_Handle h) {
   (void)h;
   rssi_reads++;
-  return rf.busy && rf.has_rx && !rf.tx_pending ? rssi_air : (int8_t)RF_GET_RSSI_ERROR_VAL;
+  if (!(rf.busy && rf.has_rx && !rf.tx_pending)) return (int8_t)RF_GET_RSSI_ERROR_VAL;
+  if (rssi_first_due) { rssi_first_due = false; return rssi_first; }
+  return rssi_air;
 }
 /* Radio timer (4 MHz) from the RTC, as the driver computes it while the radio is off. */
 uint32_t RF_getCurrentTime(void) {
@@ -919,6 +935,11 @@ HOST_EXPORT(flash_refuse) void h_flash_refuse(uint32_t addr) { flash_refuse = ad
 HOST_EXPORT(set_vdds) void h_set_vdds(uint32_t idle_mv, uint32_t tx_mv) { vdds_idle_mv = idle_mv; vdds_tx_mv = tx_mv; }
 HOST_EXPORT(set_rf_powerup) void h_set_rf_powerup(uint32_t us) { rf_powerup_us = us; }
 HOST_EXPORT(set_rssi_air) void h_set_rssi_air(int32_t dbm) { rssi_air = (int8_t)dbm; }
+/* The first valid RSSI reading of each RX post returns dbm (on = 0: off). Test instrument, no model time. */
+HOST_EXPORT(set_rssi_first) void h_set_rssi_first(uint32_t on, int32_t dbm) { rssi_first_on = on != 0; rssi_first = (int8_t)dbm; }
+/* Byte i of the RX quality block of the last frame that carried one (stat 40 counts them). */
+HOST_EXPORT(rxq_byte) uint32_t h_rxq_byte(uint32_t i) { return i < LINK_RXQ_LEN ? rxq_last[i] : 0xFFFFFFFFu; }
+HOST_EXPORT(tx_len) uint32_t h_tx_len(uint32_t i) { return i < ntx ? tx_len[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(rssi_reads) uint32_t h_rssi_reads(void) { return rssi_reads; }
 HOST_EXPORT(set_temp) void h_set_temp(int32_t c) { temp_c = c; }
 HOST_EXPORT(set_standby_blocked) void h_set_standby_blocked(uint32_t b) { standby_blocked = b != 0; }
@@ -1047,6 +1068,7 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
     case 38: return (uint32_t)irq[INT_AON_PROG0].constructed | (uint32_t)irq[INT_AON_PROG0].enabled << 1 |
                     (uint32_t)irq[INT_AON_PROG0].pending << 2;
     case 39: return jtag_pd;
+    case 40: return nrxq;
     default: return 0;
   }
 }
