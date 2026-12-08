@@ -147,9 +147,14 @@ rfc_CMD_PROP_RADIO_DIV_SETUP_t RF_cmdPropRadioDivSetup = {
   .modulation.deviation = 0x64,     /* 100 x 250 Hz = 25 kHz */
   .symbolRate.preScale = 0xF,
   .symbolRate.rateWord = 0x8000,    /* 50 kbps with prescaler 15 */
-  /* VERIFY: 0x24 = 98 kHz, SmartRF default for 50 kbps. 0x25 (119 kHz) tolerates more
-     crystal offset between probe and station (the CC1101 uses 135 kHz). */
-  .rxBw = 0x24,
+  /* 0x25 = 119 kHz. SmartRF's default for 50 kbps / 25 kHz is 0x24 (98 kHz), about the width
+     of the signal itself: on the bench the station's frames arrived about 5 kHz off the
+     probe's receiver (the CC1101 heard the probe at 0..-2 kHz), and with 98 kHz about nine
+     in ten failed the CRC, always a zero read as a one in the first bytes after the sync
+     word (the long zero runs of the length and type bytes, before the offset is tracked);
+     -4.8 kHz more at the station and no sync word was found at all, +4.8 kHz and every
+     frame passed. The CC1101 receives with 135 kHz and compensates +-34 kHz. */
+  .rxBw = 0x25,
   .preamConf.nPreamBytes = LINK_PREAMBLE_BYTES,
   /* 1 = first preamble bit is 1: the preamble is 0xAA like the CC1101's, and it keeps
      alternating into the sync word 0xD3 (first bit 1 after the last preamble bit 0). */

@@ -342,7 +342,12 @@ found. Otherwise find them on the bench:
 VERIFY list for the RF path:
 
 - [ ] `smartrf_settings.c` values from a SmartRF Studio 7 export for 433.92 MHz, 50 kbps,
-      25 kHz deviation (overrides, PA table, `rxBw`, `intFreq`).
+      25 kHz deviation (overrides, PA table, `intFreq`). The overrides match the SDK's
+      CC1350_LAUNCHXL_433 examples. `rxBw` is 0x25 (119 kHz), not the export's 0x24 (98 kHz):
+      with 98 kHz the station's frames, about 5 kHz off the probe's receiver on the bench,
+      failed the CRC nine times in ten (a zero read as a one in the first bytes after the sync
+      word), and the probe lost the link for minutes; see the comment there and "Receiver
+      diagnostics".
 - [ ] frontEndMode / biasMode as found above; record the RSSI of all candidates.
 - [ ] Output power at 10 dBm (spectrum analyser or a calibrated SDR) and the TX current
       through JP1 (expected about 20 mA with the LDO). VDD during the 5-frame TRIGGERED burst
