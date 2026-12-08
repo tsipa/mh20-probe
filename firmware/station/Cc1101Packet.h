@@ -105,6 +105,19 @@ constexpr Exp deviation(const Phy &p) {
     }
   return best;
 }
+// Bench test option: the preamble the station sends, in bytes (rounded up to a CC1101 step,
+// 2..24). Default: the link's LINK_PREAMBLE_BYTES. A longer one gives the synthesizer more
+// time after the RX->TX switch (no calibration) before the payload starts; replyDeadline()
+// still assumes LINK_PREAMBLE_BYTES, so a reply started late in its slot may miss the window.
+#ifndef STATION_PREAMBLE_BYTES
+#define STATION_PREAMBLE_BYTES LINK_PREAMBLE_BYTES
+#endif
+// Bench test option: FSCTRL0, a signed synthesizer offset in steps of F_XOSC / 2^14 (1.59 kHz
+// at 26 MHz), for TX and RX alike (RX frequency offset compensation covers +-34 kHz).
+// Default 0: the carrier is exactly LINK_FREQ_HZ in station crystal units.
+#ifndef STATION_FREQOFF
+#define STATION_FREQOFF 0
+#endif
 // MDMCFG1 NUM_PREAMBLE code for a preamble length in bytes (0 = 2 bytes ... 7 = 24).
 constexpr uint8_t preambleCode(uint32_t bytes) {
   constexpr uint8_t n[8] = {2, 3, 4, 6, 8, 12, 16, 24};
@@ -142,12 +155,12 @@ constexpr Table makeTable(const Phy &p) {
     {PKTCTRL0, 0x01},            // no whitening, FIFO mode, no hardware CRC, variable length
     {ADDR, 0x00}, {CHANNR, 0x00},
     {FSCTRL1, uint8_t((uint64_t(p.ifHz) * 1024u + p.xtalHz / 2u) / p.xtalHz)},  // IF
-    {FSCTRL0, 0x00},
+    {FSCTRL0, uint8_t(int8_t(STATION_FREQOFF))},  // 0 (bench test option: synthesizer offset)
     {FREQ2, uint8_t(f >> 16)}, {FREQ1, uint8_t(f >> 8)}, {FREQ0, uint8_t(f)},
     {MDMCFG4, uint8_t(bw.e << 6 | bw.m << 4 | dr.e)},
     {MDMCFG3, dr.m},
     {MDMCFG2, 0x13},             // DC filter on, GFSK, no Manchester, 30/32 sync bits (sync sent twice)
-    {MDMCFG1, uint8_t(preambleCode(LINK_PREAMBLE_BYTES) << 4 | 0x02)},  // no FEC; CHANSPC_E default
+    {MDMCFG1, uint8_t(preambleCode(STATION_PREAMBLE_BYTES) << 4 | 0x02)},  // no FEC; CHANSPC_E default
     {MDMCFG0, 0xF8},             // channel spacing (unused, CHANNR = 0)
     {DEVIATN, uint8_t(dev.e << 4 | dev.m)},
     {MCSM2, 0x07},               // no RX timeout
@@ -168,7 +181,7 @@ constexpr Table REGS = makeTable(LINK_PHY);
 static_assert(REGS[FREQ2] == 0x10 && REGS[FREQ1] == 0xB0 && REGS[FREQ0] == 0x71, "FREQ");
 static_assert(REGS[MDMCFG4] == 0xAA && REGS[MDMCFG3] == 0xF8 && REGS[DEVIATN] == 0x40, "modem");
 static_assert(REGS[SYNC1] == 0xD3 && REGS[SYNC0] == 0x91 && (REGS[MDMCFG2] & 7) == 3, "sync");
-static_assert((REGS[MDMCFG1] >> 4 & 7) == 2, "4 preamble bytes");
+static_assert(STATION_PREAMBLE_BYTES != LINK_PREAMBLE_BYTES || (REGS[MDMCFG1] >> 4 & 7) == 2, "4 preamble bytes");
 #endif
 
 // RSSI status byte -> dBm (two's complement, half-dB steps, floor).
@@ -401,7 +414,12 @@ template <class H> class StationRadio {
  public:
   static constexpr uint32_t CHECK_US = 1000000, ALIVE_US = 100000;
   static constexpr uint32_t TX_END_SLACK_US = 100;  // ISR stamps come after the edge anyway
-  uint8_t pa = PA_10DBM;
+  // Bench test option STATION_PA: another PATABLE value (433 MHz: 0x60 about 0 dBm, 0x34 about
+  // -10 dBm), to move the level at the probe's receiver.
+#ifndef STATION_PA
+#define STATION_PA ::Cc1101::PA_10DBM
+#endif
+  uint8_t pa = STATION_PA;
   // Diagnostics for the status output.
   uint32_t radioErrors = 0, rxErrors = 0, overruns = 0, reconfigs = 0, lateReplies = 0, calibrations = 0;
   // Frequency offset of received frames (FREQEST, 2's complement, F_XTAL / 2^14 = 1.59 kHz per
