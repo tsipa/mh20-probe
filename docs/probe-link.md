@@ -534,6 +534,14 @@ standby becomes allowed (mode 2). Details: [firmware/probe_cc1310/README.md](../
 | 7 | warm reset |
 | 8 | wake-up from shutdown |
 
+A probe image built with the DC/DC bench variant `BOARD_TEST_RESET_REASON=1` (version 17, dry run
+only) reports the injected sources 2..5 here at the 4 boots after an arming power-on, so the
+station shows them as `reset=N` although the real reset was a pin reset: note them in the bench
+log. The DC/DC controller itself (`BOARD_DCDC_RUNTIME`) changes nothing on the air; its state is in
+the probe's journal, ring and log ([firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md),
+"DC/DC on the fly"). A probe that refuses the DC/DC after a VDDR loss (4) or a clock loss (5) shows
+that reset reason in its next HELLO.
+
 ### Probe LED
 
 The core sets the LED level of every action it returns (`probe_action_t.led_on`); the level

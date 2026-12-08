@@ -28,6 +28,7 @@ BUILD_ID   ?=
 
 CC      := $(ARM_PREFIX)gcc
 OBJCOPY := $(ARM_PREFIX)objcopy
+NM      := $(ARM_PREFIX)nm
 MKIMAGE := $(PYTHON) tools/mkimage.py
 IMAGE_OPTS = --version $(FW_VERSION) $(if $(BUILD_TIME),--build-time $(BUILD_TIME)) $(if $(BUILD_ID),--build-id $(BUILD_ID))
 
@@ -189,6 +190,11 @@ $(CHK)/app_%.elf: $(CHK_APP_OBJS) $(CHK)/driverlib.a linker/app_slot_%.ld linker
 # The power modes, the debug window up to its 4294967295 ms limit, the trial confirmation (T up to
 # 2020 s, NEVER with E up to 2140 s, a misspelt NEVER) and the boot HELLO phase (up to 2000 s), each
 # with the bench option sets of the plan, and every value past a limit (the lines with !).
+# The DC/DC controller (BOARD_DCDC_RUNTIME 1 and 2) with the bench option sets D0a..D4, its limits and
+# every invalid combination; the stores to PWRCTL of the compiled code (check/pwrctl_check.py on GCC's
+# optimized GIMPLE: in RUNTIME 0 and 1 every store only clears the DC/DC bits, in RUNTIME 2 a store that
+# sets one is only in dcdc_hw_set) and the symbol (no dcdc_hw_set in RUNTIME 1, one in RUNTIME 2).
+DCDC_CHECK = $(PYTHON) check/pwrctl_check.py
 check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DEBUG_UART=1 -DBOARD_EDGE_RTC_CAPTURE=0 -DBOARD_FAULT_HALT=1 app/main.c board/board.c linker/startup_gcc.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 app/main.c board/board.c
@@ -236,6 +242,53 @@ check-variants: | $(CHK_SHIM)
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_BOOT_AWAKE_MS=60000u app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_CLOCKP_DROP=1 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -fdump-tree-optimized=$(CHK)/main_dcdc0.gimple app/main.c -o $(CHK)/main_dcdc0.o
+	$(DCDC_CHECK) --clear-only $(CHK)/main_dcdc0.gimple
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -fdump-tree-optimized=$(CHK)/main_dcdc1.gimple app/main.c -o $(CHK)/main_dcdc1.o
+	$(DCDC_CHECK) --clear-only $(CHK)/main_dcdc1.gimple
+	! $(NM) $(CHK)/main_dcdc1.o | grep -q dcdc_hw_set
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -fdump-tree-optimized=$(CHK)/main_dcdc2.gimple app/main.c -o $(CHK)/main_dcdc2.o
+	$(DCDC_CHECK) --set-in=dcdc_hw_set $(CHK)/main_dcdc2.gimple
+	$(NM) $(CHK)/main_dcdc2.o | grep -q dcdc_hw_set
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_BRINGUP=0 -fdump-tree-optimized=$(CHK)/main_dcdc1p.gimple app/main.c -o $(CHK)/main_dcdc1p.o
+	$(DCDC_CHECK) --clear-only $(CHK)/main_dcdc1p.gimple
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_BRINGUP=0 app/main.c -o $(CHK)/main_dcdc2p.o
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_TEST_RESET_REASON=1 -fdump-tree-optimized=$(CHK)/main_dcdc1t.gimple app/main.c -o $(CHK)/main_dcdc1t.o
+	$(DCDC_CHECK) --clear-only $(CHK)/main_dcdc1t.gimple
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_RX_DIAG=0 app/main.c -o $(CHK)/main_dcdc2r.o
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DEBUG_UART=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_POWER_MODE=0 -DBOARD_BOOT_HELLO_S=130 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_POWER_MODE=0 -DBOARD_BOOT_HELLO_S=130 -DBOARD_TEST_RESET_REASON=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_POWER_MODE=2 -DBOARD_BOOT_HELLO_S=120 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_POWER_MODE=0 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_LEASE_S=10 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 -DBOARD_POWER_MODE=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=1900 -DBOARD_POWER_MODE=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_POWER_MODE=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_POWER_MODE=2 -DBOARD_BOOT_HELLO_S=120 app/main.c
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_KEEP_IN_SNIFF=1 -DBOARD_DCDC_LEASE_S=600 app/main.c -o $(CHK)/main_dcdc2k.o
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=30 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=86400 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_LEASE_S=65535 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=3 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RECHARGE=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_RECHARGE=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=29 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=86401 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_LEASE_S=65536 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_KEEP_IN_SNIFF=2 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_AT_S=180 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=0 -DBOARD_DCDC_LEASE_S=10 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_KEEP_IN_SNIFF=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESET_REASON=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_TEST_RESET_REASON=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_TEST_RESET_REASON=1 -DBOARD_BRINGUP=0 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_TEST_RESETS=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=125 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=135 -DBOARD_BOOT_HELLO_S=130 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=300 -DBOARD_TRIAL_CONFIRM_S=300 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=595 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DSTARTUP_BOOTLOADER -DBOARD_FAULT_HALT=1 linker/startup_gcc.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=14 app/smartrf_settings.c bootloader/ccfg.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=0 app/smartrf_settings.c

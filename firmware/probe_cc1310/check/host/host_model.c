@@ -25,6 +25,11 @@
    million, as an RC oscillator does between calibrations; the CPU clock, the radio timer
    (RX windows) and air times stay exact (crystal or calibrated RCOSC_HF).
 
+   AON_SYSCTL PWRCTL is watched (every change logged, with or without an AON sync, with the
+   radio busy or not) and DC/DC faults can be injected (no inductor: a VDDR loss reset; a clear
+   or a set of DCDC_ACTIVE that does not take), as well as radio faults (failed posts, CMD_FS
+   errors); see "DC/DC: PWRCTL watch and faults".
+
    Flash is the low 128 KiB of the wasm memory (the module is linked with its data above
    it), so the firmware's absolute flash addresses work unchanged. A reset, a watchdog
    reset, the bootloader hand-off and deep sleep end the call with a trap; the test then
@@ -50,19 +55,23 @@ rfc_CMD_PROP_RX_t RF_cmdPropRx;
 const uint8_t __slot_base[4];  /* not at PIMG_SLOT_B_BASE: the application runs as slot A */
 
 /* ---- Halt, registers ------------------------------------------------------------------------ */
-static uint32_t halt_reason, halts[9];
+static uint32_t halt_reason, halts[10];
 
 void host_halt(uint32_t reason) {
   halt_reason = reason;
-  if (reason < 9u) halts[reason]++;
+  if (reason < 10u) halts[reason]++;
   __builtin_trap();
 }
 
 #define NREG 96
 static uint32_t reg_addr[NREG], reg_val[NREG];
 static unsigned nreg;
+/* PWRCTL watch (see "DC/DC: PWRCTL watch" below): called before every register access, at every AON
+   sync and time advance; synced: the access is the AON sync. */
+static void pwrctl_watch(bool synced);
 
 volatile uint32_t *host_reg(uint32_t addr) {
+  pwrctl_watch(addr == AON_RTC_BASE + AON_RTC_O_SYNC);
   for (unsigned i = 0; i < nreg; ++i) if (reg_addr[i] == addr) return &reg_val[i];
   if (nreg == NREG) host_halt(HOST_HALT_MODEL);
   reg_addr[nreg] = addr;
@@ -105,9 +114,12 @@ static void wdt_count(uint64_t t0, uint64_t dt) {
   wdt.count_h -= dec;
 }
 
+static uint64_t vddr_loss_at = UINT64_MAX;  /* set_dcdc_fault 1 with a delay: the VDDR loss reset */
 static void advance(uint64_t dt, bool standby) {
+  pwrctl_watch(false);
   const uint64_t t0 = t_us;
   t_us += dt;
+  if (t_us >= vddr_loss_at) { t_us = vddr_loss_at > t0 ? vddr_loss_at : t0; vddr_loss_at = UINT64_MAX; host_halt(HOST_HALT_VDDR_LOSS); }
   if (standby) standby_us += dt;
   else { idle_us += dt; wdt_count(t0, dt); }
   if (t_us >= time_limit_us) host_halt(HOST_HALT_TIME_LIMIT);  /* ends loops that never return */
@@ -306,7 +318,7 @@ void SysCtrlSystemReset(void) { sysresets++; host_halt(HOST_HALT_SYSRESET); }
 uint32_t SysCtrlResetSourceGet(void) {
   return (HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_RESETCTL) & AON_SYSCTL_RESETCTL_RESET_SRC_M) >> AON_SYSCTL_RESETCTL_RESET_SRC_S;
 }
-void SysCtrlAonSync(void) { op(OP_AON_SYNC); }
+void SysCtrlAonSync(void) { pwrctl_watch(true); op(OP_AON_SYNC); }
 /* Power constraints the firmware holds, counted per id like the driver does; RAM state of
    the power driver, so Power_init() at every start clears them. DISALLOW_STANDBY blocks
    standby; DISALLOW_IDLE only changes TI's idle into plain WFI, which the model (idle = the
@@ -676,11 +688,15 @@ static uint32_t rf_powerup_us = 1000u;  /* radio power-up + XOSC_HF from sleep (
    receiver start that versions 13-15 logged as 0 dBm). */
 static bool rssi_first_on, rssi_first_due;
 static int8_t rssi_first;
+/* set_rf_fault: the next rf_post_fail posts fail (-1), the next rf_fs_fail CMD_FS end with an error status. */
+static uint32_t rf_post_fail, rf_fs_fail;
+static uint32_t hello_reset = 0xFFFFFFFFu;  /* reset_reason (body byte 8) of the last HELLO sent */
 void RF_Params_init(RF_Params *p) { p->nInactivityTimeout = 0; }
 RF_Handle RF_open(RF_Object *o, RF_Mode *m, RF_RadioSetup *s, RF_Params *p) { (void)m; (void)s; (void)p; rf.h = o; return o; }
 RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb, RF_EventMask mask) {
   (void)pri; (void)mask;
   if (rf.busy) return -1;
+  if (rf_post_fail) { rf_post_fail--; return -1; }
   uint64_t t = t_us + (rf.powered ? 50u : rf_powerup_us);  /* radio power-up + XOSC_HF from sleep */
   rf.has_fs = rf.has_rx = rf.tx_pending = rf.rx_frame = false;
   for (unsigned n = 0; op_; ++n) {
@@ -709,6 +725,7 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
         const uint8_t *f = RF_cmdPropTx.pPkt;
         const unsigned body = f[0] == LINK_T_HELLO ? LINK_BODY_HELLO : f[0] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
         const unsigned tailed = LINK_HEADER_LEN + body + LINK_TAIL_LEN + LINK_CRC_LEN;
+        if (f[0] == LINK_T_HELLO && RF_cmdPropTx.pktLen >= LINK_HEADER_LEN + LINK_BODY_HELLO) hello_reset = f[LINK_HEADER_LEN + 8u];
         if (body && RF_cmdPropTx.pktLen >= tailed) {
           for (unsigned i = 0; i < LINK_TAIL_LEN; ++i) tail_last[i] = f[LINK_HEADER_LEN + body + i];
           ntail++;
@@ -745,7 +762,10 @@ static void rf_fire(void) {
     in_tx_end = false;
     return;
   }
-  if (rf.has_fs) RF_cmdFs.status = 0x0400u;  /* DONE_OK */
+  if (rf.has_fs) {
+    RF_cmdFs.status = 0x0400u;  /* DONE_OK */
+    if (rf_fs_fail) { rf_fs_fail--; RF_cmdFs.status = 0x0802u; }  /* set_rf_fault 2: an error status */
+  }
   if (rf.has_rx) {
     if (rf.rx_frame) {
       rfc_dataEntryGeneral_t *e = (rfc_dataEntryGeneral_t *)RF_cmdPropRx.pQueue->pCurrEntry;
@@ -791,6 +811,53 @@ int8_t RF_getRssi(RF_Handle h) {
 uint32_t RF_getCurrentTime(void) {
   const uint64_t v = AONRTCCurrent64BitValueGet();
   return (uint32_t)((v >> 32) * 4000000u + (((v & 0xFFFFFFFFu) * 4000000u) >> 32));
+}
+
+/* ---- DC/DC: PWRCTL watch and faults -----------------------------------------------------------
+   Every HWREG goes through host_reg(), so a write to AON_SYSCTL PWRCTL is noticed at the next register
+   access, AON sync (synced: the AON_RTC SYNC read or SysCtrlAonSync()) or time advance. Each change is
+   counted and logged (time, old, new, synced, radio busy, flash erases so far); a test preset
+   (set_reg) is no change. The model never touches PWRCTL in standby: it is kept across standby.
+   Faults (set_dcdc_fault): 1 no inductor: dcdc_fault_us after bit 2 went 0 -> 1 (0: when the change is
+   noticed) a VDDR loss reset (HOST_HALT_VDDR_LOSS); 2 stuck: a clear of bit 2 does not take; 3 no
+   take: a set of bit 2 does not take. */
+#define PWRCTL_ADDR (AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL)
+#define NPWR_LOG 32u
+static struct { uint64_t t; uint32_t old, val, erases; uint8_t synced, busy; } pwr_log[NPWR_LOG];
+static uint32_t pwr_seen, pwr_changes, pwr_unsynced, pwr_busy, pwr_rise2, pwr_bit0;
+static uint64_t pwr_on_us, pwr_on_since;
+static uint32_t dcdc_fault, dcdc_fault_us;
+static int pwr_slot = -1;  /* index of PWRCTL in the register table, once it exists */
+static void pwrctl_watch(bool synced) {
+  if (pwr_slot < 0) {
+    for (unsigned i = 0; i < nreg; ++i) if (reg_addr[i] == PWRCTL_ADDR) pwr_slot = (int)i;
+    if (pwr_slot < 0) return;
+  }
+  uint32_t v = reg_val[pwr_slot];
+  if (v == pwr_seen) return;
+  const uint32_t old = pwr_seen;
+  if (dcdc_fault == 2u && (old & 4u) && !(v & 4u)) v |= 4u;  /* the clear of bit 2 does not take */
+  if (dcdc_fault == 3u && !(old & 4u) && (v & 4u)) v &= ~4u; /* the set of bit 2 does not take */
+  reg_val[pwr_slot] = v;
+  pwr_seen = v;
+  if (v == old) return;
+  if (pwr_changes < NPWR_LOG) {
+    pwr_log[pwr_changes].t = t_us; pwr_log[pwr_changes].old = old; pwr_log[pwr_changes].val = v;
+    pwr_log[pwr_changes].erases = erases; pwr_log[pwr_changes].synced = synced; pwr_log[pwr_changes].busy = rf.busy;
+  }
+  pwr_changes++;
+  if (!synced) pwr_unsynced++;
+  if (rf.busy) pwr_busy++;
+  if (v & 1u) pwr_bit0++;
+  if (!(old & 4u) && (v & 4u)) {
+    pwr_rise2++;
+    pwr_on_since = t_us;
+    if (dcdc_fault == 1u) {
+      if (!dcdc_fault_us) host_halt(HOST_HALT_VDDR_LOSS);
+      vddr_loss_at = t_us + dcdc_fault_us;
+    }
+  }
+  if ((old & 4u) && !(v & 4u)) pwr_on_us += t_us - pwr_on_since;
 }
 
 /* ---- Event delivery, idle ------------------------------------------------------------------ */
@@ -983,7 +1050,35 @@ HOST_EXPORT(wdt_forget) void h_wdt_forget(void) { wdt.inten = wdt.resen = wdt.lo
 HOST_EXPORT(wdt_max_clear) void h_wdt_max_clear(void) { wdt.max_run_us = wdt.run_us; }
 HOST_EXPORT(set_time_limit) void h_set_time_limit(uint32_t ms) { time_limit_us = (uint64_t)ms * 1000u; }
 HOST_EXPORT(reg) uint32_t h_reg(uint32_t addr) { return HWREG(addr); }
-HOST_EXPORT(set_reg) void h_set_reg(uint32_t addr, uint32_t v) { HWREG(addr) = v; }
+/* A test preset of PWRCTL is no change for the PWRCTL watch. */
+HOST_EXPORT(set_reg) void h_set_reg(uint32_t addr, uint32_t v) {
+  HWREG(addr) = v;
+  if (addr != PWRCTL_ADDR) return;
+  if ((v & 4u) && !(pwr_seen & 4u)) pwr_on_since = t_us;  /* the time with bit 2 set counts, the change does not */
+  if (!(v & 4u) && (pwr_seen & 4u)) pwr_on_us += t_us - pwr_on_since;
+  pwr_seen = v;
+}
+/* DC/DC faults (see "DC/DC: PWRCTL watch and faults"): kind 0 none, 1 no inductor (VDDR loss delay_us after
+   bit 2 rises, 0 = at once), 2 stuck (a clear of bit 2 does not take), 3 no take (a set does not take). */
+HOST_EXPORT(set_dcdc_fault) void h_set_dcdc_fault(uint32_t kind, uint32_t delay_us) { dcdc_fault = kind; dcdc_fault_us = delay_us; }
+/* Radio faults: kind 1 the next n RF_postCmd fail (-1), kind 2 the next n CMD_FS end with an error status. */
+HOST_EXPORT(set_rf_fault) void h_set_rf_fault(uint32_t kind, uint32_t n) { if (kind == 1u) rf_post_fail = n; else rf_fs_fail = n; }
+/* PWRCTL change i (stat 41 counts them, the first 32 kept): k 0 time (ms), 1 old, 2 new, 3 synced, 4 radio
+   busy, 5 flash erases before it, 6 time (us, low 32 bits). */
+HOST_EXPORT(pwr_log) uint32_t h_pwr_log(uint32_t i, uint32_t k) {
+  if (i >= NPWR_LOG || i >= pwr_changes) return 0xFFFFFFFFu;
+  switch (k) {
+    case 0: return (uint32_t)(pwr_log[i].t / 1000u);
+    case 1: return pwr_log[i].old;
+    case 2: return pwr_log[i].val;
+    case 3: return pwr_log[i].synced;
+    case 4: return pwr_log[i].busy;
+    case 5: return pwr_log[i].erases;
+    default: return (uint32_t)pwr_log[i].t;
+  }
+}
+/* reset_reason of the last HELLO sent (0xFFFFFFFF: none yet). */
+HOST_EXPORT(hello_reset_reason) uint32_t h_hello_reset_reason(void) { return hello_reset; }
 HOST_EXPORT(rtc_capture_value) uint32_t h_rtc_capture_value(uint64_t t) { return (uint32_t)(rtc_value(t) >> 16); }
 /* A WAKE for probe id (0 = the FCFG1 id) in the next RX window. */
 HOST_EXPORT(queue_wake) void h_queue_wake(uint32_t id) {
@@ -1069,6 +1164,14 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
                     (uint32_t)irq[INT_AON_PROG0].pending << 2;
     case 39: return jtag_pd;
     case 40: return nrxq;
+    /* PWRCTL watch: changes, changes not at an AON sync, changes while a radio command ran, rises of bit 2
+       (DCDC_ACTIVE), changes to a value with bit 0 (DCDC_EN) set, time with bit 2 set (ms). */
+    case 41: return pwr_changes;
+    case 42: return pwr_unsynced;
+    case 43: return pwr_busy;
+    case 44: return pwr_rise2;
+    case 45: return pwr_bit0;
+    case 46: return (uint32_t)((pwr_on_us + ((pwr_seen & 4u) ? t_us - pwr_on_since : 0u)) / 1000u);
     default: return 0;
   }
 }

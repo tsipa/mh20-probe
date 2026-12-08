@@ -18,7 +18,8 @@ enum {
   HOST_HALT_IDLE_FOREVER, /* Power_idleFunc() with no wake-up source */
   HOST_HALT_MODEL,        /* model misuse (register table full, bad RF chain) */
   HOST_HALT_TIME_LIMIT,   /* model time reached the limit set by the test (set_time_limit) */
-  HOST_HALT_STORM         /* an interrupt kept re-entering (its source never dropped): a storm */
+  HOST_HALT_STORM,        /* an interrupt kept re-entering (its source never dropped): a storm */
+  HOST_HALT_VDDR_LOSS     /* the DC/DC switched on without its inductor (set_dcdc_fault 1): a VDDR loss reset */
 };
 
 /* Model time in microseconds since power-on. */

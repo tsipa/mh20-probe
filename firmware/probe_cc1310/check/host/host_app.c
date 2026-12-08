@@ -7,8 +7,9 @@
    BOARD_BRINGUP=0 BOARD_BOOT_AWAKE_MS=0 (no debug window: only the AWAKE directive holds the
    power constraints), with BOARD_CONTACT_SIM=1 (the contact simulator and its SIM directive),
    with the bench test variants (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP), with power modes 0
-   and 1 (also without a window), an uncapped window, and deferred / never-confirm trials
-   (BOARD_TRIAL_CONFIRM_S, BOARD_TRIAL_EXPIRE_S).
+   and 1 (also without a window), an uncapped window, deferred / never-confirm trials
+   (BOARD_TRIAL_CONFIRM_S, BOARD_TRIAL_EXPIRE_S), and the DC/DC controller (BOARD_DCDC_RUNTIME 1
+   and 2 with the plan's bench option sets, BOARD_TEST_RESET_REASON).
    The journal (.noinit on the target) is an ordinary variable here; its address and size are
    exported, so the test models SRAM kept across a reset by writing the previous instance's
    bytes into the next one before app_init. The stack window the firmware paints is an array. */
@@ -131,6 +132,36 @@ HOST_EXPORT(rxq_preload) void h_rxq_preload(uint32_t n, int32_t dbm, uint32_t ga
   q->i_rssi_min = q->i_rssi_max = q->i_bad_rssi = (int8_t)dbm;
   q->i_rssi_sum = dbm; q->i_rssi_n = 1;
   q->i_gap_us = q->gap_boot_us = gap_us;
+}
+#endif
+/* DC/DC controller (BOARD_DCDC_RUNTIME): 0 state (DCDC_ST_*), 1 the boot's refusal (DCDC_REF_*; 0x10 | the
+   record's reason when refused by the failure record), 2 the close reason in dcdc[0], 3 time on in this boot (ms,
+   the running attempt included), 4 the journal's dcdc[0], 5 dcdc[1], 6 dcdc_fp(), 7 the reset source the gate
+   used, 8 station replies (the core's count). 0xFFFFFFFF without the controller. */
+HOST_EXPORT(dcdc_state) uint32_t h_dcdc_state(uint32_t i) {
+#if BOARD_DCDC_RUNTIME
+  switch (i) {
+    case 0: return dcdc_st;
+    case 1: return dcdc_by_rec ? 0x10u | (dcdc_rec0 & 0xFu) : dcdc_ref;
+    case 2: return (jnl.h.dcdc[0] >> 4) & 0xFu;
+    case 3: return (uint32_t)((dcdc_on_total_us + (dcdc_st == DCDC_ST_ON ? dcdc_t64 - dcdc_on64 : 0u)) / 1000u);
+    case 4: return jnl.h.dcdc[0];
+    case 5: return jnl.h.dcdc[1];
+    case 6: return dcdc_fp();
+    case 7: return dcdc_src;
+    case 8: return probe_rxq(&core)->ok;
+    default: break;
+  }
+#else
+  (void)i;
+#endif
+  return 0xFFFFFFFFu;
+}
+#if BOARD_DCDC_RUNTIME && BOARD_UART_LOG
+/* The widest DC/DC stats line: on_s seconds more time on in this boot (the interval's on_ms stays). */
+HOST_EXPORT(dcdc_preload) void h_dcdc_preload(uint32_t on_s) {
+  dcdc_on_total_us += (uint64_t)on_s * 1000000u;
+  dcdc_on_snap_us += (uint64_t)on_s * 1000000u;
 }
 #endif
 /* plat_reboot() as the core calls it, with this reason (PROBE_REBOOT_*). */

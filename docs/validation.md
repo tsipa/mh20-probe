@@ -14,6 +14,7 @@
 | Probe link end to end (probe + station) | Co-simulation and a short bench run | `tests/link_sim_wasm.cpp`, [bench run](#cc1310-probe-bench-run) | Pass at short range |
 | Remote probe parameters, check-in and directives (protocol 4, [probe-link.md](probe-link.md#remote-parameters-and-directives)) | Host tests, co-simulation, platform host model | `tests/verify_probe_core.py`, `tests/verify_station_link.py`, `tests/verify_link_sim.py`, `tests/verify_mkimage.py`, `make check` | Pass; not run on hardware; the station sketch and service page changes not yet compiled with arduino-cli |
 | Link metrics: the probe's RX quality report, station metrics and logs (probe version 16, protocol 5, [probe-link.md](probe-link.md#link-metrics)) | Host tests, co-simulation, platform host model, CC13x0 SDK build | `tests/verify_probe_core.py`, `tests/verify_mkimage.py`, `tests/verify_station_link.py`, `tests/verify_cc1101_regs.py`, `tests/verify_link_sim.py`, `make check` | Pass; not run on hardware; `station.ino` changes not yet compiled with arduino-cli |
+| DC/DC switched on the fly behind a default-deny gate (probe version 17, `BOARD_DCDC_RUNTIME`, off by default, [README](../firmware/probe_cc1310/README.md#dcdc-on-the-fly)) | Platform host model (gate, triggers, faults, dry run, trial cap end to end), PWRCTL store check on the compiled code, CC13x0 SDK build | `tests/verify_mkimage.py` (section 11), `make check` (`check/pwrctl_check.py`) | Pass; not run on hardware (bench steps D0a..D4 pending); no current meter on the bench |
 
 ## Bench prototype
 

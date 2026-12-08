@@ -65,6 +65,64 @@
 #define BOARD_DCDC             0
 #endif
 
+/* DC/DC converter switched at runtime (README.md, "DC/DC on the fly"), application only. The CCFG
+   keeps the global LDO (BOARD_DCDC=0) for every boot. 0 = no controller (PWRCTL is only cleared at
+   the start; the journal's DC/DC words are passed on as found). 1 = dry run: gate, conditions,
+   journal records, revert triggers, stats and log exactly as with 2, but no code that sets a PWRCTL
+   bit is compiled. 2 = real: DCDC_ACTIVE (PWRCTL bit 2) only, never DCDC_EN (bit 0, recharge on the
+   DC/DC). At most one attempt per boot, and only after a gate that refuses every boot that a
+   DC/DC fault could have caused (default deny). The options below need BOARD_DCDC_RUNTIME 1 or 2:
+   BOARD_DCDC_AT_S (30..86400, default 180) = the earliest enable, s of uptime, at a station reply;
+   BOARD_DCDC_LEASE_S (0..65535, default 0) = back to the LDO after this many s on (0 = only on a
+   trigger); BOARD_DCDC_KEEP_IN_SNIFF (0/1, default 0) = 1 stays on through sniff (0 = back to the
+   LDO before the first sniff sleep); BOARD_TEST_RESET_REASON = 1: bench variant (dry run with the
+   log only) that injects the reset sources 2..5 into the gate, see "Bench test variants". */
+#if defined(BOARD_DCDC_RECHARGE) && BOARD_DCDC_RECHARGE
+#error "BOARD_DCDC_RECHARGE: recharge on the DC/DC (PWRCTL bit 0) is not supported"
+#endif
+#ifndef BOARD_DCDC_RUNTIME
+#define BOARD_DCDC_RUNTIME     0
+#endif
+#if BOARD_DCDC_RUNTIME < 0 || BOARD_DCDC_RUNTIME > 2
+#error "BOARD_DCDC_RUNTIME: 0 (off), 1 (dry run) or 2 (real)"
+#endif
+#if BOARD_DCDC_RUNTIME && BOARD_DCDC
+#error "BOARD_DCDC_RUNTIME needs BOARD_DCDC=0: never boot with the DC/DC on in the CCFG"
+#endif
+#if !BOARD_DCDC_RUNTIME && (defined(BOARD_DCDC_AT_S) || defined(BOARD_DCDC_LEASE_S) || defined(BOARD_DCDC_KEEP_IN_SNIFF))
+#error "BOARD_DCDC_AT_S, BOARD_DCDC_LEASE_S, BOARD_DCDC_KEEP_IN_SNIFF: only with BOARD_DCDC_RUNTIME 1 or 2"
+#endif
+#if !BOARD_DCDC_RUNTIME && defined(BOARD_TEST_RESET_REASON) && BOARD_TEST_RESET_REASON
+#error "BOARD_TEST_RESET_REASON: only with BOARD_DCDC_RUNTIME=1"
+#endif
+#ifndef BOARD_DCDC_AT_S
+#define BOARD_DCDC_AT_S        180
+#endif
+#ifndef BOARD_DCDC_LEASE_S
+#define BOARD_DCDC_LEASE_S     0
+#endif
+#ifndef BOARD_DCDC_KEEP_IN_SNIFF
+#define BOARD_DCDC_KEEP_IN_SNIFF 0
+#endif
+#ifndef BOARD_TEST_RESET_REASON
+#define BOARD_TEST_RESET_REASON 0
+#endif
+#if BOARD_DCDC_AT_S < 30 || BOARD_DCDC_AT_S > 86400
+#error "BOARD_DCDC_AT_S: 30..86400 s"
+#endif
+#if BOARD_DCDC_LEASE_S < 0 || BOARD_DCDC_LEASE_S > 65535
+#error "BOARD_DCDC_LEASE_S: 0 (none) or 1..65535 s"
+#endif
+#if BOARD_DCDC_KEEP_IN_SNIFF != 0 && BOARD_DCDC_KEEP_IN_SNIFF != 1
+#error "BOARD_DCDC_KEEP_IN_SNIFF: 0 or 1"
+#endif
+#if BOARD_TEST_RESET_REASON != 0 && BOARD_TEST_RESET_REASON != 1
+#error "BOARD_TEST_RESET_REASON: 0 or 1"
+#endif
+#if BOARD_TEST_RESET_REASON && BOARD_DCDC_RUNTIME != 1
+#error "BOARD_TEST_RESET_REASON: only in a dry run (BOARD_DCDC_RUNTIME=1)"
+#endif
+
 /* RF front end, CMD_PROP_RADIO_DIV_SETUP config.frontEndMode / config.biasMode:
    frontEndMode 0 = differential, 1 = single-ended on RF_P, 2 = single-ended on RF_N;
    biasMode 0 = internal bias, 1 = external bias. The E70 manual does not say which network
@@ -272,6 +330,32 @@
 #endif
 #if BOARD_TEST_RESETS && BOARD_TEST_CLOCKP_DROP
 #error "one test per image"
+#endif
+/* BOARD_TEST_RESET_REASON = 1 (with BOARD_DCDC_RUNTIME=1, see above): the first 4 boots that are not
+   a power-on after a power-on with a cold journal give the DC/DC gate the reset sources 2, 3, 4 and 5
+   (VDDS, VDD, VDDR, clock loss) instead of the real one, which the boot banner and the HELLO report
+   as well; it never resets by itself. It uses the journal's test words, hence alone. */
+#if BOARD_TEST_RESET_REASON && !BOARD_UART_LOG
+#error "BOARD_TEST_RESET_REASON needs the event log"
+#endif
+#if BOARD_DCDC_RUNTIME && (BOARD_TEST_RESETS || BOARD_TEST_CLOCKP_DROP)
+#error "BOARD_DCDC_RUNTIME: one bench test variant per image (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP)"
+#endif
+/* One transition at a time: the DC/DC enable (BOARD_DCDC_AT_S) at least 10 s away from the end of the
+   debug window (power modes 1 and 2), the end of the boot HELLO phase and a deferred trial's
+   confirmation, and 10 s before the planned end of a never-confirm trial. */
+#define BOARD_DCDC_APART(t)    (BOARD_DCDC_AT_S + 10 <= (t) || (t) + 10 <= BOARD_DCDC_AT_S)
+#if BOARD_DCDC_RUNTIME && BOARD_BOOT_AWAKE_MS && BOARD_POWER_MODE >= 1 && !BOARD_DCDC_APART(BOARD_BOOT_AWAKE_MS / 1000u)
+#error "BOARD_DCDC_AT_S: at least 10 s away from the end of the debug window (BOARD_BOOT_AWAKE_MS)"
+#endif
+#if BOARD_DCDC_RUNTIME && BOARD_BOOT_HELLO_S && !BOARD_DCDC_APART(BOARD_BOOT_HELLO_S)
+#error "BOARD_DCDC_AT_S: at least 10 s away from the end of the boot HELLO phase (BOARD_BOOT_HELLO_S)"
+#endif
+#if BOARD_DCDC_RUNTIME && BOARD_TRIAL_DEFER_S && !BOARD_DCDC_APART(BOARD_TRIAL_DEFER_S)
+#error "BOARD_DCDC_AT_S: at least 10 s away from the deferred trial confirmation (BOARD_TRIAL_CONFIRM_S)"
+#endif
+#if BOARD_DCDC_RUNTIME && BOARD_TRIAL_NEVER && BOARD_DCDC_AT_S + 10 > BOARD_TRIAL_NEVER_S
+#error "BOARD_DCDC_AT_S: at least 10 s before the planned end of a never-confirm trial (BOARD_TRIAL_EXPIRE_S)"
 #endif
 
 /* ---- Timing constants ------------------------------------------------------------------ */

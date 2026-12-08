@@ -27,6 +27,13 @@ uncapped debug window, deferred and never-confirm trials (BOARD_TRIAL_CONFIRM_S:
 resets, journal causes, a closure cut 60 s after the expiry), the bootloader's trial cap end to end,
 the boot HELLO phase of the default build (BOARD_BOOT_HELLO_S; also a station's SLEEP ending it) and of
 the plan's bench option sets (power modes 0 and 1, 120 s), and the options record of every build.
+
+Section 11 checks version 17, the DC/DC converter switched on the fly (BOARD_DCDC_RUNTIME 1 dry run, 2 real):
+the boot gate (every reset source, lost and other-layout journals, an open attempt, DC/DC bits found set, the
+failure record and its reflash rule, RUNTIME=0 images passing the journal words on), the enable conditions, every
+revert trigger with the model's PWRCTL watch and DC/DC / radio faults (no inductor, a converter that does not switch
+off or on), the dry run (no PWRCTL change, the schedule of the RUNTIME=0 build), BOARD_TEST_RESET_REASON, the log
+lines, the stats line, the ring records, the power modes, the field build and the bootloader's trial cap end to end.
 """
 from pathlib import Path
 import hashlib
@@ -2345,3 +2352,759 @@ print('PASS: boot HELLO phase with the bench option sets: power mode 0 (P10: bot
       '"debug window closed"), power mode 1 (S1: idle allowed from 120 s, standby never, the phase sleeps chunked and fed '
       'in TI idle) and 120 s (S9: the check-in with the window end, then standby); the same HELLO timing, lines and sniff '
       'in each.' % m0_unfed)
+
+
+# ---- 11. F8: the DC/DC converter switched on the fly (BOARD_DCDC_RUNTIME) --------------------------------------
+# The controller of app/main.c on the host model: the boot gate (default deny, the failure record, the reflash
+# rule), the enable conditions, every revert trigger, the dry run (PWRCTL never changes), the bench variant
+# BOARD_TEST_RESET_REASON, the log lines, the stats line and the ring records, the power modes, the field build,
+# the RUNTIME=0 builds passing the journal words on, and the bootloader's trial cap end to end. The model watches
+# PWRCTL (every change: at an AON sync or not, while a radio command ran or not) and injects DC/DC faults (no
+# inductor: a VDDR loss reset; a converter that does not switch off, or on) and radio faults.
+HOST_DC = (('probe_host_dc1', ['BOARD_DCDC_RUNTIME=1', 'BOARD_POWER_MODE=0', 'BOARD_BOOT_HELLO_S=130']),  # D0a
+           ('probe_host_dc1_tr', ['BOARD_DCDC_RUNTIME=1', 'BOARD_POWER_MODE=0', 'BOARD_BOOT_HELLO_S=130',
+                                  'BOARD_TEST_RESET_REASON=1']),  # D0a, the reset reason variant
+           ('probe_host_dc1_m2', ['BOARD_DCDC_RUNTIME=1', 'BOARD_POWER_MODE=2', 'BOARD_BOOT_HELLO_S=120']),  # D0b
+           ('probe_host_dc2', ['BOARD_DCDC_RUNTIME=2', 'BOARD_POWER_MODE=0', NO_HELLO]),  # D1b/c
+           ('probe_host_dc2_l10n', ['BOARD_DCDC_RUNTIME=2', 'BOARD_DCDC_LEASE_S=10', 'BOARD_TRIAL_CONFIRM_S=NEVER',
+                                    'BOARD_TRIAL_EXPIRE_S=600', 'BOARD_POWER_MODE=0', NO_HELLO]),  # D1a
+           ('probe_host_dc2_never', ['BOARD_DCDC_RUNTIME=2', 'BOARD_TRIAL_CONFIRM_S=NEVER', 'BOARD_TRIAL_EXPIRE_S=600',
+                                     'BOARD_POWER_MODE=0', NO_HELLO]),
+           ('probe_host_dc2_m1', ['BOARD_DCDC_RUNTIME=2', 'BOARD_POWER_MODE=1', NO_HELLO]),  # D2
+           ('probe_host_dc2_m2', ['BOARD_DCDC_RUNTIME=2', 'BOARD_POWER_MODE=2', 'BOARD_BOOT_HELLO_S=120']),  # D3
+           ('probe_host_dc2_keep', ['BOARD_DCDC_RUNTIME=2', 'BOARD_POWER_MODE=2', 'BOARD_BOOT_HELLO_S=120',
+                                    'BOARD_DCDC_KEEP_IN_SNIFF=1']),  # D4
+           ('probe_host_dc2_t300', ['BOARD_DCDC_RUNTIME=2', 'BOARD_TRIAL_CONFIRM_S=300', NO_HELLO]),
+           ('probe_host_dc2_prod', ['BOARD_DCDC_RUNTIME=2', 'BOARD_BRINGUP=0', NO_HELLO]))
+HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_DC})
+HALT['vddr_loss'] = 9
+PM_KIND['dcdc'] = 8
+CAUSE['dcdc_stuck'] = 10
+DC_ATT = dict(none=0, open=1, closed=2, broken=3)  # journal dcdc0 bits 0-1
+DC_OFF = dict(lease=1, link=2, sniff=3, vdds=4, rf=5, ota=6, flash=7, reboot=8, trial=9, readback=10, unexpected=11,
+              lost=12, stuck=13)  # dcdc0 bits 4-7, ring "off" reason
+DC_REF = dict(src=1, lost=2, open=3, pwrctl=4, vdds=5, rf=6, readback=7, unexpected=8, stuck=9)  # dcdc1 bits 0-3
+DC_ST = dict(refused=1, armed=2, on=3, done=4)  # dcdc_state(0)
+DC_EV = dict(on=1, off=2, refused=3, refused_rec=4, unexpected=5)  # ring record a & 0xFF
+DC_REFUSED = b'): LDO until a power-on or a reflash'
+DC_STATS_KEYS = STATS_KEYS + (b'stats pwr=',)
+DC_NAMES = {0: b'power-on', 1: b'pin or watchdog', 2: b'VDDS loss', 3: b'VDD loss', 4: b'VDDR loss', 5: b'clock loss',
+            6: b'system reset', 7: b'warm reset', 8: b'wake-up from shutdown'}
+DC_GARBAGE = bytes(random.Random(11).getrandbits(8) for _ in range(JNL_SIZE))
+
+
+def dc_att(w):
+    """The journal's dcdc0, the attempt record."""
+    return dict(att=w & 3, dry=w >> 2 & 1, why=w >> 4 & 15, boot=w >> 8 & 255, at_s=w >> 16)
+
+
+def dc_rec(w):
+    """The journal's dcdc1, the failure record."""
+    return dict(ref=w & 15, src=w >> 4 & 15, boot=w >> 8 & 255, fp=w >> 16)
+
+
+def dc_words(b):
+    hd = jnl_header(b)
+    return hd['dcdc0'], hd['dcdc1']
+
+
+def dc_fp(h):
+    """The slot fingerprint of the flash in h (dcdc_fp() of main.c in Python)."""
+    a, b = (u32(h.flash(mk.SLOT_BASE[s] + 0x2C, 4), 0) for s in (0, 1))
+    x = a ^ ((b << 13 | b >> 19) & 0xFFFFFFFF)
+    return (x ^ x >> 16) & 0xFFFF
+
+
+def dc_boot(module='probe_host_dc2', noinit=None, src=0, image=None, slot_b=None, regs=(), vdds=None, jtag=None):
+    """boot_host() with an optional image in slot B."""
+    h = Host(module, flash=[(mk.SLOT_BASE[0], image or factory_a)] + ([(mk.SLOT_BASE[1], slot_b)] if slot_b else []),
+             noinit=noinit)
+    h.set_reg(RESETCTL, src << 1)
+    for addr, v in regs:
+        h.set_reg(addr, v)
+    if vdds is not None:
+        h.set_vdds(*vdds)
+    if jtag is not None:
+        h.set_jtag_pd(jtag)
+    h.app_init()
+    return h
+
+
+def pwr_changes(h):
+    """The model's PWRCTL changes (the first 32)."""
+    keys = ('t_ms', 'old', 'new', 'synced', 'busy', 'erases', 't_us')
+    return [dict(zip(keys, (h.pwr_log(i, k) for k in range(7)))) for i in range(min(h.stat(41), 32))]
+
+
+def dc_rises(h):
+    return [c['t_us'] / 1e6 for c in pwr_changes(h) if not c['old'] & 4 and c['new'] & 4]
+
+
+def dc_falls(h):
+    return [c for c in pwr_changes(h) if c['old'] & 4 and not c['new'] & 4]
+
+
+def dc_model_ok(h, wdt=True):
+    """The model invariants of every run of the real controller: each PWRCTL change at an AON sync, none while a
+    radio command ran, DCDC_EN never set; no watchdog reset (power modes 0/1: never more than 1.1 s unfed)."""
+    assert h.stat(42) == 0 and h.stat(43) == 0 and h.stat(45) == 0, (h.stat(41), pwr_changes(h))
+    assert h.wdt(8) == 0 and (not wdt or h.wdt(12) <= 1100), (h.wdt(8), h.wdt(12))
+
+
+def stamp(l):
+    return float(l[1:l.index(b']')])
+
+
+def dc_line(log, key):
+    """(time stamp, text) of the one line containing key."""
+    m = lines_of(log, key)
+    assert len(m) == 1, (key, m, log[-3000:])
+    return stamp(m[0]), m[0][m[0].index(b'] ') + 2:]
+
+
+def dc_texts(log, key):
+    return [l[l.index(b'] ') + 2:] for l in lines_of(log, key)]
+
+
+def dc_snapshots(log):
+    """[(time, {name: value})] of the stats snapshots of a controller build: 18 lines, the last pwr=..."""
+    groups = {}
+    for l in lines_of(log, b'] stats '):
+        groups.setdefault(l[1:l.index(b']')], []).append(l)
+    out = []
+    for t, ls in sorted(groups.items(), key=lambda kv: float(kv[0])):
+        assert [l[l.index(b'] ') + 2:].split(b'=')[0] + b'=' for l in ls] == list(DC_STATS_KEYS), ls
+        assert all(len(l) <= STATS_MAX for l in ls), ls
+        out.append((float(t), {k.decode(): v.decode() for k, v in re.findall(rb'(\w+)=(\S+)', b' '.join(ls))}))
+    return out
+
+
+def dc_ring(h, kind='dcdc'):
+    return [r for r in pm_records(h.journal()) if r['kind'] == PM_KIND[kind]]
+
+
+def queue(h, f):
+    h.ex['memory'].write(h.store, f, h.frame_buf())
+    h.queue_frame(len(f))
+
+
+def ota_offer(h):
+    """An OTA offer of img[1] (slot B, version 43) in the next reply window; its body CRC is wrong, so a transfer
+    that ran to its end would fail (no reboot)."""
+    answer_once(h, pl.offer(PROBE_ID, 1, 43, len(img[1]), zlib.crc32(img[1][256:]) & 0xFFFFFFFF ^ 1))
+
+
+def snap_at(sn, t0):
+    """The stats snapshot taken within 2 s after t0 s."""
+    m = [x for t, x in sn if t0 <= t < t0 + 2]
+    assert len(m) == 1, (t0, [t for t, _ in sn])
+    return m[0]
+
+
+def ota_feed(h, until_us):
+    """While the probe is in OTA mode, each of its windows gets the next 48 bytes of img[1], until until_us."""
+    off = 0
+    while h.time_us() < until_us and h.mode() == 4:
+        if not h.stat(22):
+            queue(h, pl.data(PROBE_ID, off, img[1][off:off + 48]))
+            off += 48
+        h.app_step()
+
+
+def allowed_line(src, last=b'none'):
+    return (b'dcdc: allowed (reset src %d ' % src + DC_NAMES[src] + b', journal valid, no open attempt, no failure '
+            b'record; last attempt: ' + last + b')')
+
+
+# -- DC-C2: the options record and the controller's boot lines --
+for module, opts, cfg in (
+        ('probe_host_dc1', b'window=120000 mode=0 sim=0 dcdc=0/1 trial=0 hello=130 test_resets=0',
+         b'dcdc: runtime=1 dry run (PWRCTL never written), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV'),
+        ('probe_host_dc2', b'window=120000 mode=0 sim=0 dcdc=0/2 trial=0 test_resets=0',
+         b'dcdc: runtime=2, enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV'),
+        ('probe_host_dc2_l10n', b'window=120000 mode=0 sim=0 dcdc=0/2 trial=never/600 test_resets=0',
+         b'dcdc: runtime=2, enable at 180 s, lease 10 s, keep_in_sniff=0, vdds_min=2400 mV'),
+        ('probe_host_dc2_keep', b'window=120000 mode=2 sim=0 dcdc=0/2 trial=0 hello=120 test_resets=0',
+         b'dcdc: runtime=2, enable at 180 s, lease none, keep_in_sniff=1, vdds_min=2400 mV')):
+    log = dc_boot(module).log()
+    assert line_of(log, b'opts: ') == b'opts: ' + opts + b' clockp_drop=0 jtag_pd_off=1 guard_ms=1037', (module, log)
+    assert line_of(log, b'dcdc: runtime=') == cfg, (module, log)
+    ls = [l[l.index(b'] ') + 2:] for l in log.split(b'\r\n') if l]
+    i = [k for k, l in enumerate(ls) if l.startswith(b'opts: ')][0]
+    assert ls[i + 1] == cfg and ls[i + 2] == b'dcdc: allowed (power-on, cold journal)', (module, ls)
+assert Host('probe_host_dc2').dcdc_state(0) == 0 and Host('probe_host').dcdc_state(0) == 0xFFFFFFFF
+print('PASS: DC/DC options record (dcdc=0/1, 0/2) and the controller\'s boot lines (runtime, dry run, enable time, lease, '
+      'keep_in_sniff, vdds minimum; the gate) right after it.')
+
+# -- DC-G1..G13: the boot gate --
+h = dc_boot()  # G1: a power-on with a cold journal
+FP = dc_fp(h)
+assert line_of(h.log(), b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
+assert h.dcdc_state(0) == DC_ST['armed'] and dc_words(h.journal()) == (0, 0) and h.dcdc_state(6) == FP
+j0 = h.journal()  # valid, boot 1, both words 0
+h = dc_boot(noinit=j0, src=1)  # G2
+assert line_of(h.log(), b'dcdc: allowed') == allowed_line(1) and h.dcdc_state(0) == DC_ST['armed'] and h.dcdc_state(7) == 1
+CLOSED_LEASE = DC_ATT['closed'] | DC_OFF['lease'] << 4 | 1 << 8 | 180 << 16
+h = dc_boot(noinit=jnl_with(j0, dcdc0=CLOSED_LEASE), src=6)  # G3
+assert line_of(h.log(), b'dcdc: allowed') == allowed_line(6, b'boot 1 at 180 s, closed: lease')
+assert dc_words(h.journal()) == (CLOSED_LEASE, 0) and h.dcdc_state(0) == DC_ST['armed']
+for src in (2, 3, 4, 5, 7):  # G4, G5: every other reset source refuses (default deny; the model has no source 8)
+    h = dc_boot(noinit=j0, src=src)
+    assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (reset src %d ' % src + DC_NAMES[src] + DC_REFUSED, src
+    d0, d1 = dc_words(h.journal())
+    assert d0 == 0 and dc_rec(d1) == dict(ref=DC_REF['src'], src=src, boot=2, fp=FP) and h.dcdc_state(0) == DC_ST['refused']
+    r = dc_ring(h)
+    assert len(r) == 1 and r[0]['a'] == DC_EV['refused'] | DC_REF['src'] << 8 | src << 16 and r[0]['c'] == 0, r
+    assert jnl_valid(h.journal()) and h.dcdc_state(1) == DC_REF['src']
+h = dc_boot(noinit=DC_GARBAGE, src=1)  # G6: the journal lost (SRAM not kept), or of another layout
+assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (journal lost, reset src 1' + DC_REFUSED
+assert dc_rec(dc_words(h.journal())[1]) == dict(ref=DC_REF['lost'], src=1, boot=1, fp=FP)
+other = bytearray(j0)
+struct.pack_into('<H', other, 8, 2)
+struct.pack_into('<I', other, 68, zlib.crc32(bytes(other[:68])) & 0xFFFFFFFF)
+h = dc_boot(noinit=bytes(other), src=6)
+assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (journal lost: other layout 2, reset src 6' + DC_REFUSED
+OPEN_180 = DC_ATT['open'] | 1 << 8 | 180 << 16
+h = dc_boot(noinit=jnl_with(j0, dcdc0=OPEN_180), src=1)  # G7: an attempt left open (a reset while on)
+assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (open attempt from boot 1 at 180 s: reset while on' + DC_REFUSED
+d0, d1 = dc_words(h.journal())
+assert dc_att(d0) == dict(att=DC_ATT['broken'], dry=0, why=0, boot=1, at_s=180)
+assert dc_rec(d1) == dict(ref=DC_REF['open'], src=1, boot=2, fp=FP)
+h = dc_boot(noinit=j0, src=4)  # G8: the record refuses every later boot that keeps SRAM, unchanged
+j, rec = h.journal(), dc_words(h.journal())[1]
+for k in range(3):
+    h = dc_boot(noinit=j, src=1)
+    assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 2: reset src 4 VDDR loss' + DC_REFUSED
+    j = h.journal()
+    r = dc_ring(h)
+    assert dc_words(j)[1] == rec and h.dcdc_state(1) == 0x10 | DC_REF['src'] and h.dcdc_state(0) == DC_ST['refused']
+    assert len(r) == 2 + k and r[-1]['a'] == DC_EV['refused_rec'] | DC_REF['src'] << 8 | 1 << 16, r  # (older boots' too)
+j_rec = j
+h = dc_boot(noinit=j_rec, src=1, slot_b=img[1])  # G9: other flash content in a slot (a reflash) clears the record
+log = h.log()
+assert dc_fp(h) != FP and h.dcdc_state(6) == dc_fp(h)
+assert line_of(log, b'dcdc: failure record cleared') == b'dcdc: failure record cleared (slots changed since boot 2: reflash)'
+assert line_of(log, b'dcdc: allowed') == allowed_line(1) and dc_words(h.journal())[1] == 0 and h.dcdc_state(0) == DC_ST['armed']
+h = dc_boot(noinit=j_rec, src=0)  # G10: a power-on that kept SRAM keeps the record; one that lost it starts clean
+assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 2: reset src 4 VDDR loss' + DC_REFUSED
+h = dc_boot(noinit=DC_GARBAGE, src=0)
+assert line_of(h.log(), b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
+for v, after in ((4, 0), (7, 2)):  # G11: DC/DC bits found set (cleared by F2b)
+    h = dc_boot(noinit=j0, src=1, regs=((PWRCTL, v),))
+    assert h.reg(PWRCTL) == after and jnl_header(h.journal())['pwrctl_boot'] == v
+    assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (DC/DC bits set at start: pwrctl_boot=0x%08x' % v + DC_REFUSED
+    assert dc_rec(dc_words(h.journal())[1]) == dict(ref=DC_REF['pwrctl'], src=1, boot=2, fp=FP)
+h = dc_boot(noinit=jnl_with(j0, dcdc0=OPEN_180), src=4)  # G12: the first reason is primary, an open attempt is added
+assert line_of(h.log(), b'dcdc: refused') == (b'dcdc: refused (reset src 4 VDDR loss; open attempt from boot 1 at 180 s' +
+                                               DC_REFUSED)
+assert dc_att(dc_words(h.journal())[0])['att'] == DC_ATT['broken'] and dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['src']
+jx = jnl_with(j0, dcdc0=OPEN_180, dcdc1=rec)  # G13: a RUNTIME=0 image passes both words on untouched
+g = boot_host('probe_host', noinit=jx, src=1)
+assert dc_words(g.journal()) == (OPEN_180, rec) and not lines_of(g.log(), b'dcdc:')
+assert g.run_to(70000) == HALT['none'] and dc_words(g.journal()) == (OPEN_180, rec) and jnl_valid(g.journal())
+h = dc_boot(noinit=g.journal(), src=1)
+assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (open attempt from boot 1 at 180 s: reset while on' + DC_REFUSED
+print('PASS: DC/DC gate: allowed after a power-on with a cold journal, after src 1 or 6 with a valid clean journal (last '
+      'attempt named); refused for src 2, 3, 4, 5, 7, a lost or other-layout journal, an open attempt (then broken), '
+      'DC/DC bits found set (0x4, 0x7: F2b clears them), and by the failure record of the same flash content through '
+      'every later boot that keeps SRAM, also a power-on that kept it; a reflash of a slot clears it; a RUNTIME=0 image '
+      'passes the words on, and the next controller boot refuses.')
+
+# -- DC-E1..E9: the enable --
+h = dc_boot()  # E1
+ack_loop(h, 179900000)
+assert h.dcdc_state(0) == DC_ST['armed'] and h.stat(41) == 0 and not lines_of(h.log(), b'dcdc: waiting')
+ring = {}
+ack_loop(h, 181000000, every=lambda g: ring.update((r['seq'], r) for r in dc_ring(g)) if g.dcdc_state(0) == DC_ST['on'] and not ring else None)
+t_on = dc_rises(h)[0]
+assert 180.0 <= t_on <= 180.6 and h.reg(PWRCTL) == 4 and h.dcdc_state(0) == DC_ST['on'] and h.dcdc_state(8) > 300, t_on
+t, l = dc_line(h.log(), b'dcdc: on ')
+assert l == b'dcdc: on pwrctl=0x00000004 at 180 s: reply 0 ms ago, vdds 3000 mV, image confirmed' and abs(t - t_on) < 0.002, (t, l)
+assert dc_att(dc_words(h.journal())[0]) == dict(att=DC_ATT['open'], dry=0, why=0, boot=1, at_s=180)
+ch = pwr_changes(h)
+assert len(ch) == 1 and (ch[0]['old'], ch[0]['new'], ch[0]['synced'], ch[0]['busy']) == (0, 4, 1, 0), ch
+nxt = min(h.tx_time(i) for i in range(h.stat(2)) if h.tx_time(i) > ch[0]['t_us'])
+assert nxt - ch[0]['t_us'] >= 20000, nxt - ch[0]['t_us']  # the radio sleeps right after the switch
+r = list(ring.values())
+assert len(r) == 1 and (r[0]['a'], r[0]['b'], r[0]['c']) == (DC_EV['on'], 4, 180) and r[0]['pwr'] & 7 == 4, r
+dc_model_ok(h)
+h = dc_boot()  # E2: no station
+assert h.run_to(300000) == HALT['none']
+log = h.log()
+assert dc_texts(log, b'dcdc: waiting') == [b'dcdc: waiting: no station reply for 2 s'] and h.stat(41) == 0
+sn = dc_snapshots(log)
+assert [x['st'] for _, x in sn[:2]] == ['arm', 'arm'] and sn[-1][1]['st'] == 'wait' and {x['pwr'] for _, x in sn} == {'LDO'}
+assert stamp(lines_of(log, b'dcdc: waiting')[0]) >= 180.0
+h = dc_boot()  # E3: a station from 300 s (the WAKE in the sniff window after it)
+assert h.run_to(300000) == HALT['none']
+wake_up(h)
+t_w = h.time_us() / 1e6
+ack_loop(h, h.time_us() + 3000000)
+assert dc_rises(h) and t_w <= dc_rises(h)[0] <= t_w + 0.6 and h.dcdc_state(0) == DC_ST['on'], (t_w, dc_rises(h))
+dc_model_ok(h)
+mv = lambda v: ((v << 8) // 1000 * 1000) >> 8  # BATMON's 3.8 fixed point (the model rounds down)
+h = dc_boot(vdds=(2390, 2390))  # E4: VDDS low (idle and under TX load)
+ack_loop(h, 250000000)
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: vdds %d mV < 2400 mV' % mv(2390)] and h.stat(44) == 0
+h.set_vdds(3000, 3000)
+ack_loop(h, 251000000)
+assert 250.0 <= dc_rises(h)[0] <= 250.6, dc_rises(h)
+h = dc_boot(vdds=(3000, 2350))  # a sag under TX load only
+ack_loop(h, 250000000)
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: vdds %d mV < 2400 mV' % mv(2350)] and h.stat(44) == 0
+h = dc_boot('probe_host_dc2_t300', image=trial_a)  # E5: trial images; T = 300 s: on once confirmed
+ack_loop(h, 299900000)
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: trial image, confirmation pending'] and h.stat(44) == 0
+ack_loop(h, 302000000)
+t_c = stamp(lines_of(h.log(), b'trial: confirmed at 300 s')[0])
+assert 300.0 <= dc_rises(h)[0] <= 300.6 and abs(dc_rises(h)[0] - t_c) < 0.005, (dc_rises(h), t_c)
+assert line_of(h.log(), b'dcdc: on ').endswith(b' mV, image confirmed')
+for module, how in (('probe_host_dc2', b'image confirmed'), ('probe_host_dc2_l10n', b'never-confirm trial')):
+    h = dc_boot(module, image=trial_a)  # T = 0: confirmed at the first reply; NEVER: never confirmed
+    ack_loop(h, 182000000)
+    assert 180.0 <= dc_rises(h)[0] <= 180.6 and line_of(h.log(), b'dcdc: on ').endswith(b' mV, ' + how), module
+h = dc_boot()  # E6: an OTA from 175 s; on at the next reply after its abort
+ack_loop(h, 175000000)
+ota_offer(h)
+assert h.mode() == 4
+ota_feed(h, 181000000)
+assert h.mode() == 4 and h.stat(44) == 0 and h.stat(4) > 0
+t_ab = h.time_us()
+answer_once(h, pl.abort(PROBE_ID))  # the abort is a station reply too: on in its step
+assert h.mode() != 4
+ack_loop(h, t_ab + 1500000)
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: mode OTA'] and t_ab / 1e6 < dc_rises(h)[0] <= t_ab / 1e6 + 0.7, (
+    dc_texts(h.log(), b'dcdc'), t_ab, dc_rises(h))
+h = dc_boot()  # E7: a closure from 179.5 s to 181 s: on at a reply in mode ACTIVE
+ack_loop(h, 185000000, closures=((179500000, 1500000),))
+assert 181.0 <= dc_rises(h)[0] <= 182.0 and dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: mode TRIGGERED'], dc_rises(h)
+dc_model_ok(h)
+h = dc_boot()  # E8: the station's RESET while a closure delays the reboot: never on
+ack_loop(h, 178000000, closures=((176000000, 30000000),))
+deliver(h, 1, pl.D_RESET)
+assert expect_reset(h, ack_loop, h, 230000000) == HALT['sysreset'] and 206.0 <= h.time_us() / 1e6 <= 207.0
+assert h.stat(44) == 0 and dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: reboot pending'] and dc_words(h.journal())[0] == 0
+h = dc_boot()  # E9: one attempt per boot
+ack_loop(h, 200000000)
+assert h.run_to(210000) == HALT['none']
+ack_loop(h, 300000000)
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert re.fullmatch(rb'dcdc: off reason=link pwrctl=0x00000000 after 2[45] s, LDO until the next boot', l) and 204.5 <= t <= 205.6, (t, l)
+assert h.stat(44) == 1 and h.dcdc_state(0) == DC_ST['done'] and dc_snapshots(h.log())[-1][1]['st'] == 'done'
+dc_model_ok(h)
+print('PASS: DC/DC enable at the first station reply from 180 s (%.3f s; PWRCTL 0x4 at an AON sync with the radio idle and '
+      'sleeping, journal open first, ring record, exact line), not without a station ("waiting: no station reply"), at '
+      'the first reply after a WAKE, not with VDDS low idle or under TX load, not before a deferred trial is confirmed '
+      '(then at once), with T = 0 and a never-confirm trial, not in OTA mode (on after the abort), not in a closure, not '
+      'with a reboot pending; one attempt per boot.' % t_on)
+
+# -- DC-R1..R15: the revert triggers --
+h = dc_boot('probe_host_dc2_l10n')  # R1: the lease
+ack_loop(h, 195000000)
+t_on, off = dc_rises(h)[0], dc_falls(h)
+assert len(off) == 1 and abs(off[0]['t_us'] / 1e6 - t_on - 10.0) <= 0.2, (t_on, off)
+assert dc_line(h.log(), b'dcdc: off ')[1] == b'dcdc: off reason=lease pwrctl=0x00000000 after 10 s, LDO until the next boot'
+d0, d1 = dc_words(h.journal())
+assert dc_att(d0) == dict(att=DC_ATT['closed'], dry=0, why=DC_OFF['lease'], boot=1, at_s=180) and d1 == 0
+dc_model_ok(h)
+g = dc_boot('probe_host_dc2_l10n', noinit=h.journal(), src=1)
+assert line_of(g.log(), b'dcdc: allowed') == allowed_line(1, b'boot 1 at 180 s, closed: lease')
+h = dc_boot()  # R2: the station stops at 200 s: link
+ack_loop(h, 200000000)
+assert h.run_to(300000) == HALT['none']
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert re.fullmatch(rb'dcdc: off reason=link pwrctl=0x00000000 after 2[45] s, LDO until the next boot', l) and 204.5 <= t <= 205.6
+assert h.reg(PWRCTL) == 0 and h.mode() == 0 and dc_words(h.journal())[1] == 0
+dc_model_ok(h)
+h = dc_boot()  # R3: the station's SLEEP: back to the LDO before the first sniff sleep
+ack_loop(h, 200000000)
+answer_once(h, pl.sleep(PROBE_ID))
+recs = pm_records(h.journal())
+offs = [r for r in recs if r['kind'] == PM_KIND['dcdc'] and r['a'] == DC_EV['off'] | DC_OFF['sniff'] << 8]
+sniff = [r for r in recs if r['kind'] == PM_KIND['sleep'] and r['a'] >= 59000000]
+assert len(offs) == 1 and offs[0]['b'] == 0 and sniff and offs[0]['seq'] < sniff[0]['seq'] and sniff[0]['pwr'] & 7 == 0, recs[-4:]
+assert re.fullmatch(rb'dcdc: off reason=sniff pwrctl=0x00000000 after (19|20) s, LDO until the next boot',
+                    dc_line(h.log(), b'dcdc: off ')[1])
+dc_model_ok(h)
+h = dc_boot('probe_host_dc2_keep', jtag=0)  # R4: KEEP_IN_SNIFF: on through sniff
+ack_loop(h, 200000000)
+answer_once(h, pl.sleep(PROBE_ID))
+recs, _ = run_collect(h, 390000, (PM_KIND['stby'],), step_ms=5000)
+stby = [r for r in recs if r['rtc'] > 181 * SEC and r['evf'] & 0x80]
+assert len(stby) >= 2 and all(r['pwr'] & 7 == 4 for r in stby), stby
+assert h.reg(PWRCTL) == 4 and h.stat(41) == 1 and h.dcdc_state(0) == DC_ST['on'] and not lines_of(h.log(), b'dcdc: off ')
+wake_up(h)  # a WAKE with replies: stays on
+ack_loop(h, h.time_us() + 10000000)
+assert h.dcdc_state(0) == DC_ST['on']
+answer_once(h, pl.sleep(PROBE_ID))
+wake_up(h)  # a WAKE nobody answers: sniff again after the first-link timeout, still on
+assert h.run_to(h.time_us() // 1000 + 8000) == HALT['none'] and h.mode() == 0 and h.dcdc_state(0) == DC_ST['on']
+wake_up(h)  # answered once, then silent: link, 5 s after the sniff exit
+t_w = h.time_us() / 1e6
+answer_once(h, ACK)
+assert h.run_to(h.time_us() // 1000 + 8000) == HALT['none']
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert l.startswith(b'dcdc: off reason=link pwrctl=0x00000000 after ') and t_w + 4.8 <= t <= t_w + 5.4, (t_w, t, l)
+assert h.stat(41) == 2
+dc_model_ok(h, wdt=False)
+for vdds in ((2350, 2350), (3000, 2350)):  # R5: VDDS low, idle or under TX load: a failure
+    h = dc_boot()
+    ack_loop(h, 200000000)
+    h.set_vdds(*vdds)
+    ack_loop(h, 201000000)
+    t, l = dc_line(h.log(), b'dcdc: off ')
+    assert re.fullmatch(rb'dcdc: off reason=vdds pwrctl=0x00000000 after (19|20) s, failure record written', l) and 200.0 <= t <= 200.2
+    assert dc_rec(dc_words(h.journal())[1]) == dict(ref=DC_REF['vdds'], src=0, boot=1, fp=FP)
+    g = dc_boot(noinit=h.journal(), src=1)
+    assert line_of(g.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 1: vdds' + DC_REFUSED
+h = dc_boot()  # R6: 3 rf errors within 60 s: a failure
+ack_loop(h, 200000000)
+h.set_rf_fault(2, 3)  # the next 3 CMD_FS fail: one "rf fs" each
+ack_loop(h, 202000000)
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert l.startswith(b'dcdc: off reason=rf ') and l.endswith(b', failure record written') and 200.0 <= t <= 200.6 and h.app_stat(17) == 3
+assert dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['rf']
+h = dc_boot()
+ack_loop(h, 200000000)
+h.set_rf_fault(2, 2)  # 2 errors: stays on
+ack_loop(h, 230000000)
+h.set_rf_fault(2, 1)  # the third 30 s later: within 60 s of the first two
+ack_loop(h, 231000000)
+assert h.app_stat(17) == 3 and dc_line(h.log(), b'dcdc: off ')[1].startswith(b'dcdc: off reason=rf ')
+h = dc_boot()
+ack_loop(h, 200000000)
+for t_f in (200, 230, 261.5):  # 3 errors spread over 61.5 s: stays on; a fourth 0.5 s later: off
+    ack_loop(h, int(t_f * 1e6))
+    h.set_rf_fault(2, 1)
+ack_loop(h, 261900000)
+assert h.app_stat(17) == 3 and h.dcdc_state(0) == DC_ST['on']
+h.set_rf_fault(2, 1)
+ack_loop(h, 263000000)
+assert h.app_stat(17) == 4 and dc_line(h.log(), b'dcdc: off ')[1].startswith(b'dcdc: off reason=rf ')
+h = dc_boot()
+ack_loop(h, 200000000)
+h.set_rf_fault(1, 2)  # posts that fail ("rf post" and "rf fs" or "rf guard" each)
+ack_loop(h, 202000000)
+assert dc_line(h.log(), b'dcdc: off ')[1].startswith(b'dcdc: off reason=rf ')
+h = dc_boot()  # R7: an OTA offer accepted at 200 s: off in its step, before the first erase
+ack_loop(h, 200000000)
+e0 = h.stat(4)
+ota_offer(h)
+t_ota = h.time_us() / 1e6
+ota_feed(h, 203000000)
+answer_once(h, pl.abort(PROBE_ID))
+ack_loop(h, h.time_us() + 2000000)
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert re.fullmatch(rb'dcdc: off reason=ota pwrctl=0x00000000 after (19|20) s, LDO until the next boot', l) and t <= t_ota, (t, t_ota)
+off = dc_falls(h)
+assert len(off) == 1 and off[0]['erases'] == e0 and h.stat(4) > e0 and h.stat(44) == 1, off
+dc_model_ok(h)
+h = dc_boot()  # R8: a flash erase while on: off before it
+ack_loop(h, 190000000)
+e0 = h.stat(4)
+assert h.flash_erase(mk.SLOT_BASE[1]) == 0 and h.stat(4) == e0 + 1
+off = dc_falls(h)
+assert len(off) == 1 and off[0]['erases'] == e0 and h.dcdc_state(2) == DC_OFF['flash'], off
+ack_loop(h, 191000000)
+assert re.fullmatch(rb'dcdc: off reason=flash pwrctl=0x00000000 after (9|10) s, LDO until the next boot', dc_line(h.log(), b'dcdc: off ')[1])
+h = dc_boot()  # R9: the station's RESET: off before the reset
+ack_loop(h, 200000000)
+assert expect_reset(h, deliver, h, 1, pl.D_RESET) == HALT['sysreset']
+assert re.fullmatch(rb'dcdc: off reason=reboot pwrctl=0x00000000 after (19|20) s, LDO until the next boot', dc_line(h.log(), b'dcdc: off ')[1])
+hd = jnl_header(h.journal())
+assert hd['cause'] == CAUSE['station_reset'] and dc_att(hd['dcdc0'])['why'] == DC_OFF['reboot'] and hd['dcdc1'] == 0
+recs = pm_records(h.journal())
+assert [(r['kind'], r['a']) for r in recs[-2:]] == [(PM_KIND['dcdc'], DC_EV['off'] | DC_OFF['reboot'] << 8),
+                                                     (PM_KIND['reset'], CAUSE['station_reset'])], recs[-2:]
+g = dc_boot(noinit=h.journal(), src=6)
+assert line_of(g.log(), b'dcdc: allowed') == allowed_line(6, b'boot 1 at 180 s, closed: reboot')
+assert re.search(rb'\] pm \d+ dcdc t=200\.\d{3} off reason=reboot pwrctl=0x00000000 up=200\r\n', g.log()), g.log()[-2500:]
+h = dc_boot('probe_host_dc2_never', image=trial_a)  # R10: the planned end of a never-confirm trial
+assert expect_reset(h, ack_loop, h, 700000000) == HALT['sysreset'] and h.time_us() // 1000000 == 600
+log = h.log()
+assert re.fullmatch(rb'dcdc: off reason=trial pwrctl=0x00000000 after 4[12]\d s, LDO until the next boot', dc_line(log, b'dcdc: off ')[1])
+assert log.index(b'dcdc: off reason=trial') < log.index(b'trial: end at 600 s, never confirmed')
+hd = jnl_header(h.journal())
+assert hd['cause'] == CAUSE['trial_end'] and dc_att(hd['dcdc0'])['why'] == DC_OFF['trial'] and hd['dcdc1'] == 0
+dc_model_ok(h)
+h = dc_boot()  # R11: the set does not take: readback, a failure
+h.set_dcdc_fault(3, 0)
+ack_loop(h, 182000000)
+assert dc_texts(h.log(), b'dcdc: o') == [b'dcdc: on pwrctl=0x00000000 at 180 s: reply 0 ms ago, vdds 3000 mV, image confirmed',
+                                        b'dcdc: off reason=readback pwrctl=0x00000000 after 0 s, failure record written']
+assert h.stat(41) == 0 and dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['readback'] and h.dcdc_state(0) == DC_ST['done']
+for module, how in (('probe_host_dc2_l10n', None), ('probe_host_dc2', pl.sleep(PROBE_ID))):  # R12: the clear does not take
+    h = dc_boot(module)
+    h.set_dcdc_fault(2, 0)
+    if how:
+        ack_loop(h, 200000000)
+        assert expect_reset(h, answer_once, h, how) == HALT['sysreset']
+    else:
+        assert expect_reset(h, ack_loop, h, 200000000) == HALT['sysreset'] and 190.0 <= h.time_us() / 1e6 <= 190.3
+    log = h.log()
+    assert line_of(log, b'dcdc: off failed') == b'dcdc: off failed: pwrctl=0x00000004 after a retry, failure record written, system reset'
+    hd = jnl_header(h.journal())
+    assert (hd['cause'], hd['detail'], dc_rec(hd['dcdc1'])['ref']) == (CAUSE['dcdc_stuck'], 4, DC_REF['stuck']), hd
+    assert dc_att(hd['dcdc0'])['att'] == DC_ATT['closed'] and dc_att(hd['dcdc0'])['why'] == DC_OFF['stuck']
+    assert h.stat(41) == 1 and h.reg(PWRCTL) == 4 and lines_of(log, b'] reboot with the JTAG power domain on')
+    g = dc_boot(module, noinit=h.journal(), src=6, regs=((PWRCTL, 4),))
+    assert g.reg(PWRCTL) == 0 and line_of(g.log(), b'dcdc: refused') == (b'dcdc: refused (DC/DC bits set at start: '
+                                                                        b'pwrctl_boot=0x00000004' + DC_REFUSED)
+    assert re.fullmatch(rb'journal: valid boot=2 prev_cause=dcdc-stuck prev_up=\d+', line_of(g.log(), b'journal: '))
+    g = dc_boot(module, noinit=h.journal(), src=6)
+    assert line_of(g.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 1: stuck' + DC_REFUSED
+h = dc_boot()  # R13: DCDC_EN found set while on: unexpected, cleared, a failure
+ack_loop(h, 190000000)
+h.set_reg(PWRCTL, 5)
+ack_loop(h, 191000000)
+assert line_of(h.log(), b'dcdc: unexpected') == b'dcdc: unexpected pwrctl=0x00000005 (state on): cleared, failure record written'
+assert h.reg(PWRCTL) == 0 and not lines_of(h.log(), b'dcdc: off ') and h.dcdc_state(2) == DC_OFF['unexpected']
+assert dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['unexpected']
+dc_model_ok(h)
+h = dc_boot()  # R14: DCDC_ACTIVE cleared by something else: lost, benign
+ack_loop(h, 190000000)
+h.set_reg(PWRCTL, 0)
+ack_loop(h, 191000000)
+assert re.fullmatch(rb'dcdc: off reason=lost pwrctl=0x00000000 after (9|10) s \(DCDC_ACTIVE cleared outside the controller\)',
+                    dc_line(h.log(), b'dcdc: off ')[1])
+assert dc_words(h.journal())[1] == 0 and h.dcdc_state(2) == DC_OFF['lost']
+h = dc_boot()  # R15: no inductor: the enable resets (VDDR loss) with the attempt open and sealed
+h.set_dcdc_fault(1, 0)
+assert expect_reset(h, ack_loop, h, 200000000) == HALT['vddr_loss'] and 180.0 <= h.time_us() / 1e6 <= 180.6
+j = h.journal()
+assert jnl_valid(j) and dc_att(dc_words(j)[0]) == dict(att=DC_ATT['open'], dry=0, why=0, boot=1, at_s=180)
+for noinit, src, want in ((j, 4, b'reset src 4 VDDR loss; open attempt from boot 1 at 180 s'),
+                          (j, 1, b'open attempt from boot 1 at 180 s: reset while on'), (DC_GARBAGE, 4, b'reset src 4 VDDR loss')):
+    assert line_of(dc_boot(noinit=noinit, src=src).log(), b'dcdc: refused') == b'dcdc: refused (' + want + DC_REFUSED, src
+assert line_of(dc_boot(noinit=DC_GARBAGE, src=0).log(), b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
+h = dc_boot()  # DC-PM1: the ring records in the post-mortem (2 ms to the VDDR loss: the on record is written)
+h.set_dcdc_fault(1, 2000)
+assert expect_reset(h, ack_loop, h, 200000000) == HALT['vddr_loss']
+g = dc_boot(noinit=h.journal(), src=4)
+assert re.search(rb'\] pm \d+ dcdc t=180\.\d{3} on pwrctl=0x00000004 up=180\r\n', g.log()), g.log()[-2500:]
+g2 = dc_boot(noinit=g.journal(), src=1)
+assert re.search(rb'\] pm \d+ dcdc t=0\.\d{3} refused reason=src src=4 up=0\r\n', g2.log()), g2.log()[-2500:]
+g3 = dc_boot(noinit=g2.journal(), src=1)
+assert re.search(rb'\] pm \d+ dcdc t=0\.\d{3} refused record=src src=1 up=0\r\n', g3.log()), g3.log()[-2500:]
+print('PASS: DC/DC revert: lease (10 s), link (no reply 5 s), sniff (before the first sniff sleep, ring order), kept '
+      'through 3 sniff periods with KEEP_IN_SNIFF (STBY pwr 0x4) and a WAKE, link 5 s after a sniff exit; vdds idle and '
+      'under TX load, 3 rf errors within 60 s (not 2, not spread over 61.5 s) as failures refused at the next boot; OTA '
+      'and a flash erase before the first erase; the station\'s RESET and a trial end before the reset; readback, a '
+      'converter that does not switch off (one retry, planned reset dcdc-stuck, refused after it), DCDC_EN set '
+      '(unexpected), DCDC_ACTIVE lost (benign); no inductor: the reset finds the attempt open; ring records decoded.')
+
+# -- DC-D1..D4: the dry run --
+h = dc_boot('probe_host_dc1')  # D1
+ack_loop(h, 250000000)
+assert h.run_to(600000) == HALT['none']
+log = h.log()
+t, l = dc_line(log, b'dcdc: would enable')
+assert l == (b'dcdc: would enable at 180 s (dry run): up 180 >= 180 s, reply 0 ms ago, vdds 3000 mV, image confirmed, no OTA, '
+             b'no reboot pending, radio idle') and 180.0 <= t <= 180.6, (t, l)
+t, l = dc_line(log, b'dcdc: would revert')
+assert re.fullmatch(rb'dcdc: would revert reason=link after 7[45] s \(dry run\)', l) and 254.5 <= t <= 255.6, (t, l)
+assert h.stat(41) == 0 and h.stat(44) == 0 and h.reg(PWRCTL) == 0 and h.dcdc_state(0) == DC_ST['done']
+assert dc_att(dc_words(h.journal())[0]) == dict(att=DC_ATT['closed'], dry=1, why=DC_OFF['link'], boot=1, at_s=180)
+sn = dc_snapshots(log)
+v1, v4, vz = snap_at(sn, 60), snap_at(sn, 240), sn[-1][1]
+assert (v1['pwr'], v1['st'], v4['pwr'], v4['st'], vz['pwr'], vz['st']) == ('LDO', 'arm', 'DRY', 'on', 'LDO', 'done'), sn
+assert 59000 <= int(v4['on_ms']) <= 61000 and all(x['pwr'] in ('LDO', 'DRY') for _, x in sn)
+h = dc_boot('probe_host_dc1')  # D2: a pin reset while virtually on
+ack_loop(h, 190000000)
+assert line_of(dc_boot('probe_host_dc1', noinit=h.journal(), src=1).log(), b'dcdc: refused') == (
+    b'dcdc: refused (open attempt from boot 1 at 180 s: reset while on' + DC_REFUSED)
+assert line_of(dc_boot('probe_host_dc1', noinit=DC_GARBAGE, src=0).log(), b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
+h = dc_boot('probe_host_dc1')  # D3: a DC/DC bit set in a dry run: unexpected
+ack_loop(h, 190000000)
+h.set_reg(PWRCTL, 4)
+ack_loop(h, 191000000)
+assert line_of(h.log(), b'dcdc: unexpected') == b'dcdc: unexpected pwrctl=0x00000004 (state dry): cleared, failure record written'
+assert h.reg(PWRCTL) == 0 and dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['unexpected'] and h.dcdc_state(0) == DC_ST['done']
+h = dc_boot('probe_host_dc1')
+ack_loop(h, 100000000)
+h.set_reg(PWRCTL, 4)
+ack_loop(h, 200000000)
+assert line_of(h.log(), b'dcdc: unexpected') == b'dcdc: unexpected pwrctl=0x00000004 (state off): cleared, failure record written'
+assert h.dcdc_state(0) == DC_ST['refused'] and not lines_of(h.log(), b'would enable') and h.reg(PWRCTL) == 0
+
+
+def dc_sched(h):
+    return ([(h.tx_time(i), h.tx_type(i)) for i in range(h.stat(2))], [(h.rx_time(i), h.rx_window(i)) for i in range(h.stat(26))])
+
+
+for linked in (False, True):  # D4: power mode 2 as the RUNTIME=0 build: no station, and linked with a SLEEP at 200 s
+    runs = []
+    for module in ('probe_host_hello120', 'probe_host_dc1_m2'):
+        h = dc_boot(module, jtag=0)
+        if linked:
+            ack_loop(h, 200000000)
+            answer_once(h, pl.sleep(PROBE_ID))
+        assert h.run_to(600000) == HALT['none']
+        runs.append((dc_sched(h), h.app_stat(0), h))
+    (tx0, rx0), n0, _ = runs[0]
+    (tx1, rx1), n1, h = runs[1]
+    assert [k for _, k in tx0] == [k for _, k in tx1] and [w for _, w in rx0] == [w for _, w in rx1], linked
+    # The controller's two boot lines (about 14.6 ms of UART at the start) move the whole schedule: compared from the
+    # first frame on.
+    o0, o1 = tx0[0][0], tx1[0][0]
+    dt = [(a, b - o1 - a + o0) for (a, _), (b, _) in zip(tx0 + rx0, tx1 + rx1) if abs(b - o1 - a + o0) > 200]
+    assert 10000 <= o1 - o0 <= 20000 and not dt and abs(n0 - n1) <= 1, (linked, o1 - o0, n0, n1, dt[:10], len(dt))
+    assert h.stat(41) == 0 and (lines_of(h.log(), b'would revert reason=sniff') if linked else lines_of(h.log(), b'waiting'))
+print('PASS: DC/DC dry run: every line of the real controller ("would enable" naming every condition, "would revert"), '
+      'the journal (dry bit), stats pwr=DRY while virtually on, and not one PWRCTL change; a pin reset while virtually on '
+      'refuses, a DC/DC bit set while virtually on or off is unexpected (cleared, recorded); in power mode 2 the same TX '
+      'and RX schedule and standbys as the RUNTIME=0 build, with and without a station.')
+
+# -- DC-T1..T3: the bench variant BOARD_TEST_RESET_REASON --
+h = dc_boot('probe_host_dc1_tr')
+log = h.log()
+assert line_of(log, b'dcdc test:') == (b'dcdc test: armed (power-on, cold journal): reset reasons 2, 3, 4, 5 injected at the '
+                                       b'next 4 boots that are not a power-on')
+assert line_of(log, b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
+assert h.run_to(600000) == HALT['none'] and h.stat(1) == 0
+j = h.journal()
+for k in range(4):  # T1
+    n = 2 + k
+    g = dc_boot('probe_host_dc1_tr', noinit=j, src=1)
+    log = g.log()
+    assert line_of(log, b'dcdc test:') == b'dcdc test: reset src %d %s injected (real src 1), %d of 4' % (n, DC_NAMES[n], k + 1)
+    assert line_of(log, b'dcdc: refused') == b'dcdc: refused (reset src %d ' % n + DC_NAMES[n] + DC_REFUSED
+    assert line_of(log, b'mh20 probe boot').endswith(b', reset: ' + DC_NAMES[n] + b' (injected), id 12345678')
+    assert line_of(log, b'reset: src=').startswith(b'reset: src=1 ') and g.dcdc_state(7) == n
+    g.app_step()  # the HELLO
+    assert g.hello_reset_reason() == n
+    assert g.run_to(600000) == HALT['none'] and g.stat(1) == 0
+    j = g.journal()
+g = dc_boot('probe_host_dc1_tr', noinit=j, src=1)  # T2
+log = g.log()
+assert line_of(log, b'dcdc test:') == b'dcdc test: done (4 reasons injected since the power-on)'
+assert line_of(log, b'dcdc: refused') == b'dcdc: refused (failure record from boot 5: reset src 5 clock loss' + DC_REFUSED
+assert line_of(log, b'mh20 probe boot').endswith(b', reset: pin or watchdog, id 12345678')
+g.app_step()
+assert g.hello_reset_reason() == 1
+g = dc_boot('probe_host_dc1_tr', noinit=j, src=0)  # T3
+assert line_of(g.log(), b'dcdc test:') == b'dcdc test: disarmed (power-on with a valid journal)'
+assert g.run_to(600000) == HALT['none'] and g.stat(1) == 0
+g = dc_boot('probe_host_dc1_tr', noinit=DC_GARBAGE, src=1)
+assert line_of(g.log(), b'dcdc test:') == b'dcdc test: disarmed (journal lost on reset source 1) until the next power-on'
+assert line_of(g.log(), b'dcdc: refused') == b'dcdc: refused (journal lost, reset src 1' + DC_REFUSED
+assert g.run_to(600000) == HALT['none'] and g.stat(1) == 0
+print('PASS: BOARD_TEST_RESET_REASON: armed by a power-on with a cold journal (allowed), then 4 pin resets refused with the '
+      'injected reset sources 2, 3, 4, 5 (gate, banner "(injected)", HELLO reset_reason; the raw src stays 1), the fifth '
+      'refused by the failure record of boot 5 (clock loss); disarmed by a power-on with a valid journal and a lost '
+      'journal; never a reset of its own.')
+
+# -- DC-L1, DC-S1: the stats line --
+h = dc_boot()
+ack_loop(h, 300000000)
+assert h.run_to(420000) == HALT['none']
+sn = dc_snapshots(h.log())
+v1, v2, v4, v5, vz = snap_at(sn, 60), snap_at(sn, 120), snap_at(sn, 240), snap_at(sn, 300), sn[-1][1]
+assert (v1['st'], v2['st'], v1['pwr'], v2['pwr']) == ('arm', 'arm', 'LDO', 'LDO'), sn
+assert (v4['st'], v4['pwr'], v5['st'], v5['pwr'], vz['st'], vz['pwr']) == ('on', 'DCA', 'on', 'DCA', 'done', 'LDO'), sn
+assert 59000 <= int(v4['on_ms']) <= 61000 and v1['on_ms'] == '0' and v1['on_s'] == '0'
+total = h.dcdc_state(3)
+assert 124000 <= total <= 126000 and abs(sum(int(x['on_ms']) for _, x in sn) - total) <= 1000, (total, sn)
+assert int(sn[-1][1]['on_s']) == total // 1000
+h = dc_boot()  # the widest line: 999999 s on before
+ack_loop(h, 250000000)
+h.dcdc_preload(999999)
+ack_loop(h, 310000000)
+x = dc_snapshots(h.log())[-1][1]
+assert int(x['on_s']) >= 999999 and 59000 <= int(x['on_ms']) <= 61000 and x['st'] == 'on', x
+print('PASS: DC/DC stats line (the 18th, at most %d characters also with 999999 s on): pwr=LDO/DCA, on_ms per minute adding '
+      'up to the time on (%d ms) within 1 s, on_s, st=arm, on, done.' % (STATS_MAX, total))
+
+# -- DC-P1..P4: power modes and the field build --
+h = dc_boot()  # P1: mode 0
+ack_loop(h, 200000000)
+assert held_by(h) == (1, 1) and h.cons_log_n() == 2 and h.reg(PWRCTL) == 4 and h.dcdc_state(0) == DC_ST['on']
+dc_model_ok(h)
+h = dc_boot('probe_host_dc2_m1', jtag=0)  # P2: mode 1, TI idle with the DC/DC on
+ack_loop(h, 181000000)
+i0 = h.app_stat(1)
+ack_loop(h, 200000000)
+assert h.reg(PWRCTL) == 4 and h.app_stat(1) > i0 and h.stat(19) == 0 and held_by(h) == (1, 0)
+dc_model_ok(h)
+h = dc_boot('probe_host_dc2_m2', jtag=0)  # P3: mode 2, linked standby with PWRCTL kept, until the sniff revert
+ack_loop(h, 181000000)
+stby = {}
+for t in range(182, 200):
+    ack_loop(h, t * 1000000)
+    stby.update((r['seq'], r) for r in pm_records(h.journal()) if r['kind'] == PM_KIND['stby'] and r['evf'] & 0x80)
+stby = {s: r for s, r in stby.items() if r['rtc'] > 181 * SEC}  # (the enable is at 180.0..180.6 s)
+assert len(stby) >= 100 and all(r['pwr'] & 7 == 4 for r in stby.values()), len(stby)
+answer_once(h, pl.sleep(PROBE_ID))
+assert h.reg(PWRCTL) == 0 and h.dcdc_state(2) == DC_OFF['sniff']
+assert h.run_to(h.time_us() // 1000 + 1000) == HALT['none']
+last = [r for r in pm_records(h.journal()) if r['kind'] == PM_KIND['stby']][-1]
+assert last['pwr'] & 7 == 0, last
+dc_model_ok(h, wdt=False)
+h = dc_boot('probe_host_dc2_prod')  # P4: the field build: no log, the journal words
+ack_loop(h, 200000000)
+assert h.stat(14) == 0 and dc_att(dc_words(h.journal())[0]) == dict(att=DC_ATT['open'], dry=0, why=0, boot=1, at_s=180)
+assert h.reg(PWRCTL) == 4 and h.run_to(260000) == HALT['none']
+assert dc_att(dc_words(h.journal())[0])['why'] == DC_OFF['link'] and h.stat(14) == 0 and h.reg(PWRCTL) == 0
+dc_model_ok(h, wdt=False)
+print('PASS: DC/DC with the power modes: mode 0 (window held, no constraint change), mode 1 (TI idle with PWRCTL 0x4, fed), '
+      'mode 2 (%d linked standbys with PWRCTL 0x4 kept, LDO again at the sniff); the field build: no UART byte, the '
+      'journal words open, then closed by link.' % len(stby))
+
+# -- DC-X1: end to end with the bootloader's trial cap (every app runs as slot A, as in F5) --
+
+
+def dc_trial_cap(fault, src_vddr=None, module='probe_host_dc2_l10n'):
+    """A never-confirm trial image with the controller (lease 10 s, E = 600 s) in slot A, the confirmed image in slot B:
+    bootloader, then the application, up to 4 boots, an ACK in every window. fault: no inductor; src_vddr: the reset
+    source the VDDR loss reads (None: SRAM lost and src 0). Returns (bit-2 rises, gate lines, journal, flash)."""
+    flash = bytearray(0x20000)
+    flash[mk.SLOT_BASE[0]:mk.SLOT_BASE[0] + len(img[0])] = with_state(img[0], seq=2, pending=0)
+    flash[mk.SLOT_BASE[1]:mk.SLOT_BASE[1] + len(img[1])] = with_state(img[1], seq=1, confirmed=0)
+    jnl, src, rises, gates = None, 0, 0, []
+    for k in range(4):
+        bl = Host(module, flash=[(0, flash)])
+        assert bl.halts('boot_main') == HALT['handoff']
+        flash = bytearray(bl.flash(0, 0x20000))
+        if k == 3:
+            assert bl.stat(13) == mk.SLOT_BASE[1] + 0x100, hex(bl.stat(13))
+            break
+        assert bl.stat(13) == mk.SLOT_BASE[0] + 0x100
+        a = Host(module, flash=[(0, flash)], noinit=jnl)
+        a.set_reg(RESETCTL, src << 1)
+        a.set_jtag_pd(0)
+        if fault:
+            a.set_dcdc_fault(1, 0)
+        a.app_init()
+        halt = expect_reset(a, ack_loop, a, 700000000)
+        rises += a.stat(44)
+        gates.append(lines_of(a.log(), b'dcdc: allowed') + lines_of(a.log(), b'dcdc: refused'))
+        if halt == HALT['vddr_loss']:
+            assert 180.0 <= a.time_us() / 1e6 <= 180.6
+            src, jnl = (src_vddr, a.journal()) if src_vddr is not None else (0, None)
+        else:
+            assert halt == HALT['sysreset'] and a.time_us() // 1000000 == 600 and jnl_header(a.journal())['cause'] == CAUSE['trial_end']
+            src, jnl = 6, a.journal()
+        flash = bytearray(a.flash(0, 0x20000))
+    return rises, [g[0][g[0].index(b'] ') + 2:] for g in gates], jnl, flash
+
+
+rises, gates, _, _ = dc_trial_cap(False)  # (A) healthy: on at 180 s, off at 190 s, the trial end at 600 s, 3 times
+assert rises == 3 and gates == [b'dcdc: allowed (power-on, cold journal)'] + [allowed_line(6, b'boot %d at 180 s, closed: lease' % b)
+                                                                              for b in (1, 2)], gates
+for src_vddr, why in ((4, b'reset src 4 VDDR loss; open attempt from boot 1 at 180 s'),  # (B) no inductor, reads src 4
+                      (1, b'open attempt from boot 1 at 180 s: reset while on')):  # (C) reads src 1
+    rises, gates, jnl, flash = dc_trial_cap(True, src_vddr)
+    assert rises == 1 and gates == [b'dcdc: allowed (power-on, cold journal)', b'dcdc: refused (' + why + DC_REFUSED,
+                                    b'dcdc: refused (failure record from boot 2: ' +
+                                    (b'reset src 4 VDDR loss' if src_vddr == 4 else b'open attempt') + DC_REFUSED], gates
+    h = Host('probe_host_dc1', flash=[(0, flash)], noinit=jnl)  # the final journal and flash, a dry-run image
+    h.set_reg(RESETCTL, 6 << 1)
+    h.app_init()
+    assert h.dcdc_state(0) == DC_ST['refused'] and h.dcdc_state(1) & 0x10, h.log()[-1500:]
+rises, gates, _, _ = dc_trial_cap(True, None)  # (D) worst case: every reset reads a power-on with SRAM lost
+assert rises == 3 and gates == [b'dcdc: allowed (power-on, cold journal)'] * 3, gates
+print('PASS: DC/DC end to end with the trial cap (bootloader + application, a never-confirm image with the controller in '
+      'slot A): healthy, 3 trial boots each on at 180 s and off by the lease, then the confirmed image; no inductor read as '
+      'src 4 or 1 with SRAM kept: one VDDR loss, then refused (src 4 / open attempt, then the record) until the cap returns '
+      'to slot B, and a dry-run image on that journal refuses too; every reset a power-on with SRAM lost: 3 VDDR losses, '
+      'bounded by the trial cap (the residual risk).')

@@ -18,6 +18,8 @@
 // standbys and guard events, printed at the next boot; statistics printed every 60 s inside a
 // sleep (the bring-up log); a guard on RTC channel 2 that rescues a ClockP tick that never
 // came. See "Journal and post-mortem ring" and "ClockP guard" below.
+// Optionally (BOARD_DCDC_RUNTIME, default off) the DC/DC converter is switched on at run time
+// behind a default-deny boot gate and switched back at the first trigger: "DC/DC on the fly".
 // The wait loops check their flags with interrupts masked and call the power policy, which
 // executes WFI (or enters standby) with the mask still set, so a flag set just before the
 // sleep cannot be missed: the pending interrupt ends the WFI immediately.
@@ -408,7 +410,7 @@ static const char *mode_name(probe_mode_t m) {
    minute (log_stats_line()). */
 enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
        LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF, LOG_K_RXDUMP,
-       LOG_K_LINK };
+       LOG_K_LINK, LOG_K_DCDC };
 /* LOG_K_HELLO values: the boot HELLO phase started, or how it ended. */
 enum { HELLO_LOG_START, HELLO_LOG_LINKED, HELLO_LOG_SLEEP, HELLO_LOG_OVER };
 typedef struct {
@@ -422,6 +424,9 @@ static log_rec_t log_ring[LOG_RING];
 #if BOARD_RX_DIAG
 static void log_rx_dump(const log_rec_t *r);  /* LOG_K_RXDUMP, with the radio code */
 static void log_link(const log_rec_t *r);     /* LOG_K_LINK, with the bring-up event log */
+#endif
+#if BOARD_DCDC_RUNTIME
+static void log_dcdc_rec(const log_rec_t *r); /* LOG_K_DCDC, with the bring-up event log */
 #endif
 static volatile uint8_t log_head, log_count;
 static volatile uint16_t log_dropped;
@@ -511,6 +516,9 @@ static void log_rec(const log_rec_t *r) {
     case LOG_K_LINK: log_link(r); break;
     case LOG_K_RXDUMP: log_rx_dump(r); break;
 #endif
+#if BOARD_DCDC_RUNTIME
+    case LOG_K_DCDC: log_dcdc_rec(r); break;
+#endif
     case LOG_K_DROP:
       log_kd("clockp drop (test): CH0 event of this sleep dropped, tick in ", r->value); log_str(" ms");
       break;
@@ -591,6 +599,9 @@ static volatile uint32_t rf_tx_end_us;
 #define VDDS_NONE 0xFFFFu
 static volatile uint16_t tx_vdds_min = VDDS_NONE;
 static volatile uint16_t st_vdds_min = VDDS_NONE;  /* the same since the last stats snapshot */
+#if BOARD_DCDC_RUNTIME
+static volatile uint16_t dcdc_vdds_min = VDDS_NONE;  /* the same since the last DC/DC poll (dcdc_vdds_take()) */
+#endif
 static uint32_t last_tx_start_us;
 static uint32_t probe_id;
 
@@ -698,6 +709,9 @@ static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
     const uint32_t v = AONBatMonBatteryVoltageGet();
     if (v < tx_vdds_min) tx_vdds_min = (uint16_t)v;
     if (v < st_vdds_min) st_vdds_min = (uint16_t)v;
+#if BOARD_DCDC_RUNTIME
+    if (v < dcdc_vdds_min) dcdc_vdds_min = (uint16_t)v;
+#endif
   }
   if (e & (RF_EventLastCmdDone | RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled)) rf_done = true;
 }
@@ -1117,16 +1131,17 @@ static void boot_awake_poll(void) {
 /* Planned reset causes (jnl_hdr_t.cause). The reset source each produces: SRC_PIN for the
    watchdog test (a watchdog reset reads as a pin reset), SRC_SYSRESET for the others. TRIAL: a
    trial image still unconfirmed at its expiry (120 s, or T + 120 s); TRIAL_END: the planned end
-   of a never-confirm trial; TRIAL_CUT: either, a closure cut after BOARD_TRIAL_HOLD_S. New causes
+   of a never-confirm trial; TRIAL_CUT: either, a closure cut after BOARD_TRIAL_HOLD_S; DCDC_STUCK:
+   the DC/DC controller could not switch the converter off (detail: the PWRCTL readback). New causes
    are appended (the bench tools decode the numbers); the struct, and so JNL_LAYOUT, is unchanged. */
 enum { JNL_CAUSE_NONE, JNL_CAUSE_OTA, JNL_CAUSE_STATION_RESET, JNL_CAUSE_TRIAL, JNL_CAUSE_INIT_FAIL,
        JNL_CAUSE_WDT_TEST, JNL_CAUSE_TEST, JNL_CAUSE_REBOOT, JNL_CAUSE_TRIAL_END, JNL_CAUSE_TRIAL_CUT,
-       JNL_CAUSE_COUNT };
+       JNL_CAUSE_DCDC_STUCK, JNL_CAUSE_COUNT };
 #define SRC_POWER_ON 0u  /* SysCtrlResetSourceGet() values used here */
 #define SRC_PIN      1u
 #define SRC_SYSRESET 6u
 enum { JNL_COLD, JNL_LOST, JNL_VALID, JNL_VALID_POR };  /* journal state found at the start */
-enum { PM_K_BOOT = 1, PM_K_SLEEP, PM_K_STBY, PM_K_RESCUE, PM_K_DUE, PM_K_RESET, PM_K_DROP };
+enum { PM_K_BOOT = 1, PM_K_SLEEP, PM_K_STBY, PM_K_RESCUE, PM_K_DUE, PM_K_RESET, PM_K_DROP, PM_K_DCDC };
 #define PM_EVF_CLOSED 0x80u
 #define PM_ABORTED    0xFFFFFFFFu  /* STBY out: the next standby entry found the record still open */
 
@@ -1160,9 +1175,29 @@ typedef struct {
   uint32_t rtc_boot;           /* AON RTC (16.16 s) before the power driver restarts it: the previous
                                   boot's uptime if the RTC kept running */
   uint32_t evflags_boot;       /* AON RTC event flags at the start */
-  uint32_t dcdc[2];            /* reserved for the DC/DC attempt and failure record, 0 in layout 1 */
+  uint32_t dcdc[2];            /* DC/DC attempt record and failure record (see "DC/DC on the fly"), 0 = none */
   uint32_t crc;                /* pimg_crc32(0, header bytes before crc), the same as zlib.crc32 */
 } jnl_hdr_t;
+/* The DC/DC words of layout 1 (reserved and 0 in the images before version 17, so every older journal
+   reads "no attempt, no failure record"; giving meaning to reserved zeros needs no new layout, a field
+   that moves or a non-zero value that changes meaning does). jnl_boot() keeps them across every boot
+   with a valid journal, and images without the controller pass them on untouched.
+   dcdc[0], the attempt: bits 0-1 state (DCDC_ATT_*), 2 a dry run, 4-7 the close reason (DCDC_OFF_*,
+   0 while open), 8-15 boot & 0xFF at the open, 16-31 uptime s at the open (saturating).
+   dcdc[1], the failure record: bits 0-3 reason (DCDC_REF_*), 4-7 the reset source of a refusal (0 for
+   a failure while on), 8-15 boot & 0xFF when written, 16-31 the slot fingerprint (dcdc_fp()) then. */
+#define DCDC_ATT_M   3u
+#define DCDC_ATT_DRY 4u
+enum { DCDC_ATT_NONE, DCDC_ATT_OPEN, DCDC_ATT_CLOSED, DCDC_ATT_BROKEN };
+enum { DCDC_OFF_LEASE = 1, DCDC_OFF_LINK, DCDC_OFF_SNIFF, DCDC_OFF_VDDS, DCDC_OFF_RF, DCDC_OFF_OTA, DCDC_OFF_FLASH,
+       DCDC_OFF_REBOOT, DCDC_OFF_TRIAL, DCDC_OFF_READBACK, DCDC_OFF_UNEXPECTED, DCDC_OFF_LOST, DCDC_OFF_STUCK };
+enum { DCDC_REF_SRC = 1, DCDC_REF_LOST, DCDC_REF_OPEN, DCDC_REF_PWRCTL, DCDC_REF_VDDS, DCDC_REF_RF, DCDC_REF_READBACK,
+       DCDC_REF_UNEXPECTED, DCDC_REF_STUCK };
+/* PM_K_DCDC ring records: a = event | reason << 8 | reset source << 16, b = PWRCTL (after the switch;
+   the value found for DCE_UNEXPECTED), c = uptime s | DCE_DRY. REFUSED_REC: refused by the failure
+   record (reason: the record's). */
+enum { DCE_ON = 1, DCE_OFF, DCE_REFUSED, DCE_REFUSED_REC, DCE_UNEXPECTED };
+#define DCE_DRY 0x80000000u
 typedef struct {
   jnl_hdr_t h;
   pm_rec_t ring[PM_RING];
@@ -1294,15 +1329,412 @@ static int_fast16_t pm_notify(uint_fast16_t event, uintptr_t arg, uintptr_t clie
    DCDC_ACTIVE (bit 2) and DCDC_EN (bit 0) of PWRCTL cleared, EXT_REG_MODE (bit 1, read-only)
    written back unchanged. With the global LDO of this board's CCFG it changes nothing; it is
    the guard for any later DC/DC use. (The power policy's SysCtrl_DCDC_VoltageConditionalControl()
-   leaves PWRCTL alone while the CCFG has the DC/DC off.) The first statement of app_init(). */
-static void dcdc_off_at_start(void) {
-  const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
-  pwrctl_at_start = v;
-  if (v & (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN)) {
-    HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) = v & ~(AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN);
+   leaves PWRCTL alone while the CCFG has the DC/DC off, SDK 4.20 sys_ctrl.c, and the CC13x0 power
+   driver never writes PWRCTL.) The first statement of app_init().
+   pwrctl_clear_dcdc() is the only store to PWRCTL in builds without the real DC/DC controller
+   (BOARD_DCDC_RUNTIME 0 and 1): it can only clear bits 0 and 2 (`make check` proves it on the compiled
+   code, check/pwrctl_check.py). v: PWRCTL as just read. */
+#define PWRCTL_DCDC_BITS (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN)
+static void pwrctl_clear_dcdc(uint32_t v) {
+  if (v & PWRCTL_DCDC_BITS) {
+    HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) = v & ~PWRCTL_DCDC_BITS;
     (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);  /* the write reaches AON */
   }
 }
+static void dcdc_off_at_start(void) {
+  const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  pwrctl_at_start = v;
+  pwrctl_clear_dcdc(v);
+}
+
+/* ---- DC/DC on the fly (BOARD_DCDC_RUNTIME; README.md, "DC/DC on the fly") ----------------------------
+   Every boot runs on the global LDO of the CCFG. With the controller, one attempt per boot switches the
+   DC/DC converter on in active mode (PWRCTL DCDC_ACTIVE, bit 2; never DCDC_EN, bit 0) and back to the
+   LDO at the first trigger; RUNTIME 1 does all of it without writing PWRCTL (dry run).
+   Gate (dcdc_boot(), at the start, default deny): allowed after a power-on with a cold journal, or with a
+   valid journal after a pin/watchdog or system reset without an open attempt, DC/DC bits found set or a
+   failure record of the same flash content; anything else refuses for the whole boot and writes the
+   failure record, which every later boot that keeps SRAM honours (only a power-on that loses SRAM, or
+   new flash content in a slot, clears it).
+   Enable (dcdc_poll()): from BOARD_DCDC_AT_S, in the step that accepted a station reply, with the
+   radio about to sleep for at least DCDC_ROOM_US, mode ACTIVE, no reboot pending, the image confirmed
+   (or a never-confirm trial) and VDDS (idle and under TX load) at least DCDC_VDDS_MIN_MV. The journal
+   records the attempt as open before PWRCTL is written, so a reset while on is found at the next boot.
+   Revert (dcdc_poll(), and before a flash write or a reboot): PWRCTL not as set, VDDS low, rf errors,
+   OTA, a pending reboot, sniff (unless BOARD_DCDC_KEEP_IN_SNIFF), no station reply for 5 s, the lease.
+   VDDS, rf, readback, unexpected and stuck are failures: they write the failure record too.
+   Time: a 64-bit step clock (dcdc_clock(): the step's event time, extended), no RTC read per step. */
+#define DCDC_VDDS_MIN_MV      2400u      /* LINK_LOWBAT_MV */
+#define DCDC_REPLY_MAX_US     2000000u   /* a station reply within 2 s */
+#define DCDC_LINK_LOST_US     5000000u   /* no reply for 5 s while on: back to the LDO */
+#define DCDC_RF_ERR_N         3u         /* rf errors that revert ... */
+#define DCDC_RF_ERR_WINDOW_US 60000000u  /* ... within this time */
+#define DCDC_ROOM_US          20000      /* the sleep after the reply window must be at least this long */
+typedef char dcdc_errn_check[DCDC_RF_ERR_N >= 1u && DCDC_RF_ERR_N <= 8u ? 1 : -1];
+/* The log line before a system reset when the JTAG power domain is on (plat_reboot()). */
+#define REBOOT_JTAG_TEXT "reboot with the JTAG power domain on (debugger session since the last pin reset: " \
+                         "the ROM may wait for the debugger; pin reset to recover)"
+#if BOARD_DCDC_RUNTIME
+enum { DCDC_ST_REFUSED = 1, DCDC_ST_ARMED, DCDC_ST_ON, DCDC_ST_DONE };
+/* Blocking reasons of the "waiting" line (persistent ones only), DL_* sub-kinds of LOG_K_DCDC. */
+enum { DW_NONE, DW_REBOOT, DW_TRIAL, DW_REPLY, DW_MODE, DW_VDDS };
+enum { DL_WAIT, DL_ON, DL_OFF, DL_UNEXP };
+static uint8_t dcdc_st;            /* DCDC_ST_*: 0 before the gate */
+static uint8_t dcdc_ref;           /* the primary refusal reason (DCDC_REF_*) of this boot, 0 = none */
+static bool dcdc_by_rec;           /* refused by the failure record */
+static bool dcdc_rec_cleared;      /* the failure record was cleared at the start: other flash content */
+static uint32_t dcdc_src;          /* the reset source the gate used (injected in the test variant) */
+static uint32_t dcdc_att0, dcdc_rec0;  /* the journal's dcdc[0] / dcdc[1] as found at the start */
+static uint64_t dcdc_t64;          /* step clock: 64-bit microsecond uptime of the step (now_us64() base) */
+static uint32_t dcdc_t32;          /* its low 32 bits (the step's event time) */
+static uint64_t dcdc_on64, dcdc_reply64, dcdc_wake64;  /* on, the last station reply, the last sniff exit */
+static uint64_t dcdc_on_total_us;  /* time on in this boot, closed intervals */
+static uint32_t dcdc_rf_seen;      /* rf errors counted so far */
+static uint64_t dcdc_rf_t[DCDC_RF_ERR_N];  /* step times of the last rf errors while on, newest first */
+static uint8_t dcdc_rf_n;
+static uint8_t dcdc_wait_noted;    /* DW_* of the last "waiting" line */
+static uint8_t dcdc_mode_prev;
+static uint32_t dcdc_on_mv, dcdc_on_reply_ms;  /* the enable, for its log line */
+static bool dcdc_on_never;
+#if BOARD_UART_LOG
+#define DCDC_LOG(sub, v, v2) log_push2(LOG_K_DCDC, NULL, (v), (v2), (sub))
+#else
+#define DCDC_LOG(sub, v, v2) ((void)0)
+#endif
+
+/* Slot fingerprint: the header CRCs of both slots (an erased slot reads 0xFFFFFFFF). It changes when
+   a slot receives other content (an OTA, a debugger flash, which also erases slot B), not on a trial
+   count, a confirmation, a rejection or a rollback (state words outside the CRC span). */
+static uint16_t dcdc_fp(void) {
+  const uint32_t a = pimg_rd32((const uint8_t *)(uintptr_t)(PIMG_SLOT_A_BASE + PIMG_OFF_HEADER_CRC));
+  const uint32_t b = pimg_rd32((const uint8_t *)(uintptr_t)(PIMG_SLOT_B_BASE + PIMG_OFF_HEADER_CRC));
+  const uint32_t x = a ^ (b << 13 | b >> 19);
+  return (uint16_t)(x ^ x >> 16);
+}
+static uint32_t dcdc_up(void) { return (uint32_t)(dcdc_t64 / 1000000u); }
+static void dcdc_record(uint8_t ref, uint32_t src) {
+  jnl.h.dcdc[1] = ref | (src & 0xFu) << 4 | (jnl.h.boot & 0xFFu) << 8 | (uint32_t)dcdc_fp() << 16;
+}
+static void dcdc_ring(uint32_t a, uint32_t pwrctl) {
+  pm_event(PM_K_DCDC, a, pwrctl, dcdc_up() | (BOARD_DCDC_RUNTIME == 1 ? DCE_DRY : 0u));
+}
+/* The failure record a close reason writes (0: a benign close). */
+static uint8_t dcdc_fail_ref(uint8_t why) {
+  switch (why) {
+    case DCDC_OFF_VDDS: return DCDC_REF_VDDS;
+    case DCDC_OFF_RF: return DCDC_REF_RF;
+    case DCDC_OFF_READBACK: return DCDC_REF_READBACK;
+    case DCDC_OFF_UNEXPECTED: return DCDC_REF_UNEXPECTED;
+    case DCDC_OFF_STUCK: return DCDC_REF_STUCK;
+    default: return 0u;
+  }
+}
+
+/* Gate, in jnl_boot() before the journal is sealed (two flash reads, no peripheral): src is the reset
+   source (injected in the test variant), valid the journal's state found; an invalid journal is
+   already zeroed. Default deny, the first match decides:
+     power-on (src 0) with a cold journal               allowed
+     src other than 0, 1 (pin, watchdog), 6 (system)    refused, DCDC_REF_SRC
+     journal lost (src 1 or 6)                          refused, DCDC_REF_LOST
+     attempt open (a reset while on)                    refused, DCDC_REF_OPEN (the attempt: BROKEN)
+     DC/DC bits found set (cleared by F2b)              refused, DCDC_REF_PWRCTL
+     failure record, same fingerprint                   refused by the record (kept unchanged)
+     failure record, other fingerprint                  cleared (reflash), then allowed
+     otherwise                                          allowed
+   A refusal writes the failure record (the newest one wins) and closes an open attempt as BROKEN. */
+static void dcdc_boot(uint32_t src, bool valid) {
+  dcdc_src = src;
+  dcdc_att0 = jnl.h.dcdc[0];
+  dcdc_rec0 = jnl.h.dcdc[1];
+  dcdc_st = DCDC_ST_ARMED;
+  if (!valid && src == SRC_POWER_ON) return;
+  const bool open = (dcdc_att0 & DCDC_ATT_M) == DCDC_ATT_OPEN;
+  uint8_t ref = 0;
+  if (src != SRC_POWER_ON && src != SRC_PIN && src != SRC_SYSRESET) ref = DCDC_REF_SRC;
+  else if (!valid) ref = DCDC_REF_LOST;
+  else if (open) ref = DCDC_REF_OPEN;
+  else if (pwrctl_at_start & PWRCTL_DCDC_BITS) ref = DCDC_REF_PWRCTL;
+  if (ref) {
+    dcdc_ref = ref;
+    dcdc_st = DCDC_ST_REFUSED;
+    dcdc_record(ref, src);
+    if (open) jnl.h.dcdc[0] = (dcdc_att0 & ~DCDC_ATT_M) | DCDC_ATT_BROKEN;
+  } else if (dcdc_rec0) {
+    if ((dcdc_rec0 >> 16) == dcdc_fp()) {
+      dcdc_by_rec = true;
+      dcdc_st = DCDC_ST_REFUSED;
+    } else {
+      jnl.h.dcdc[1] = 0;
+      dcdc_rec_cleared = true;
+    }
+  }
+}
+/* The refusal in the ring, after the boot record. */
+static void dcdc_boot_ring(void) {
+  if (dcdc_st != DCDC_ST_REFUSED) return;
+  dcdc_ring(dcdc_by_rec ? DCE_REFUSED_REC | (dcdc_rec0 & 0xFu) << 8 | dcdc_src << 16
+                        : DCE_REFUSED | (uint32_t)dcdc_ref << 8 | dcdc_src << 16, pwrctl_at_start);
+}
+
+#if BOARD_TEST_RESET_REASON
+/* Bench variant (board.h): the reset source the gate, the banner and the HELLO see. A power-on with a
+   cold journal arms (test_state 1, count 0); each later boot that is not a power-on and finds a valid,
+   armed journal injects the next of the sources 2..5 (count 1..4, then done: test_state 3); a lost
+   journal or a valid one at a power-on disarms. It never resets by itself. */
+enum { DT_OFF, DT_ARMED, DT_DISARMED_POR, DT_LOST, DT_INJECTED, DT_DONE };
+static uint8_t dt_msg;
+static uint32_t dt_real;
+static uint32_t dcdc_test_boot(uint32_t src, bool valid) {
+  dt_real = src;
+  if (src == SRC_POWER_ON) {
+    if (!valid) { jnl.h.test_state = 1; jnl.h.test_count = 0; dt_msg = DT_ARMED; }
+    else { jnl.h.test_state = 0; dt_msg = DT_DISARMED_POR; }
+    return src;
+  }
+  if (!valid) { jnl.h.test_state = 0; dt_msg = DT_LOST; return src; }
+  if (jnl.h.test_state == 1u && jnl.h.test_count < 4u) {
+    const uint32_t inj = 2u + jnl.h.test_count;
+    if (++jnl.h.test_count == 4u) jnl.h.test_state = 3;
+    dt_msg = DT_INJECTED;
+    return inj;
+  }
+  dt_msg = jnl.h.test_state == 3u ? DT_DONE : DT_OFF;
+  return src;
+}
+#define DCDC_GATE_SRC(src, valid) dcdc_test_boot((src), (valid))
+#else
+#define DCDC_GATE_SRC(src, valid) (src)
+#endif
+
+#if BOARD_DCDC_RUNTIME == 2
+/* The only code that sets a PWRCTL bit (`make check`: check/pwrctl_check.py). Bit 2 (DCDC_ACTIVE)
+   only; bit 0 (DCDC_EN, recharge on the DC/DC) is cleared on every write; bit 1 (EXT_REG_MODE) is
+   read-only and written back as read. Called only between radio commands; interrupts are masked for
+   the read-modify-write and the AON sync (about 30-60 us). Returns PWRCTL after the sync. */
+static __attribute__((noinline)) uint32_t dcdc_hw_set(bool on) {
+  const uintptr_t key = HwiP_disable();
+  const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) =
+      on ? (v | AON_SYSCTL_PWRCTL_DCDC_ACTIVE) & ~AON_SYSCTL_PWRCTL_DCDC_EN : v & ~PWRCTL_DCDC_BITS;
+  SysCtrlAonSync();
+  const uint32_t rb = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  HwiP_restore(key);
+  return rb;
+}
+/* The converter does not switch off: failure record, planned reset (cause dcdc-stuck), and the next
+   boot starts on the LDO of the CCFG, clears the bits (F2b) and refuses. The only reset the
+   controller can cause, at most one: the record refuses every later attempt. */
+static void dcdc_stuck(uint32_t rb) {
+  dcdc_record(DCDC_REF_STUCK, 0u);
+  if ((jnl.h.dcdc[0] & DCDC_ATT_M) == DCDC_ATT_OPEN)
+    jnl.h.dcdc[0] = (jnl.h.dcdc[0] & ~(DCDC_ATT_M | 0xF0u)) | DCDC_ATT_CLOSED | (uint32_t)DCDC_OFF_STUCK << 4;
+  dcdc_ring(DCE_OFF | (uint32_t)DCDC_OFF_STUCK << 8, rb);
+  jnl_planned_reset(JNL_CAUSE_DCDC_STUCK, rb);
+#if BOARD_UART_LOG
+  log_flush(false, NULL);
+  EVLOG(log_kv("dcdc: off failed: pwrctl=0x", rb, 8); log_str(" after a retry, failure record written, system reset"));
+#endif
+  LOG_MSG(jtag_pd_on() ? REBOOT_JTAG_TEXT : "reboot", 0);
+  SysCtrlSystemReset();
+  for (;;) {}
+}
+/* Both DC/DC bits cleared, once more if bit 2 stays set; still set: the stuck path. */
+static uint32_t dcdc_hw_off(void) {
+  uint32_t rb = dcdc_hw_set(false);
+  if (rb & AON_SYSCTL_PWRCTL_DCDC_ACTIVE) rb = dcdc_hw_set(false);
+  if (rb & AON_SYSCTL_PWRCTL_DCDC_ACTIVE) dcdc_stuck(rb);
+  return rb;
+}
+#endif
+
+/* Clears both DC/DC bits (RUNTIME 2 with the retry and the stuck path; RUNTIME 1 the F2b store);
+   returns PWRCTL after it. p: PWRCTL as just read. */
+static uint32_t dcdc_clear(uint32_t p) {
+#if BOARD_DCDC_RUNTIME == 2
+  (void)p;
+  return dcdc_hw_off();
+#else
+  pwrctl_clear_dcdc(p);
+  return HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+#endif
+}
+
+/* Closes the attempt: journal (a failure also writes the record), ring, time on, log line (none for
+   UNEXPECTED: dcdc_unexpected() logged it). No re-enable in this boot. */
+static void dcdc_close(uint8_t why, uint32_t rb) {
+  jnl.h.dcdc[0] = (jnl.h.dcdc[0] & ~(DCDC_ATT_M | 0xF0u)) | DCDC_ATT_CLOSED | (uint32_t)why << 4;
+  const uint8_t ref = dcdc_fail_ref(why);
+  if (ref) dcdc_record(ref, 0u);
+  jnl_seal();
+  dcdc_ring(DCE_OFF | (uint32_t)why << 8, rb);
+  const uint64_t on = dcdc_t64 > dcdc_on64 ? dcdc_t64 - dcdc_on64 : 0u;
+  dcdc_on_total_us += on;
+  dcdc_st = DCDC_ST_DONE;
+  const uint32_t s = (uint32_t)(on / 1000000u);
+  if (why != DCDC_OFF_UNEXPECTED) DCDC_LOG(DL_OFF, rb, (s > 0xFFFFFFu ? 0xFFFFFFu : s) | (uint32_t)why << 24);
+  (void)s;
+}
+static void dcdc_off(uint8_t why) {
+#if BOARD_DCDC_RUNTIME == 2
+  const uint32_t rb = dcdc_hw_off();
+#else
+  const uint32_t rb = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+#endif
+  dcdc_close(why, rb);
+}
+/* A DC/DC bit set that the controller did not set (any bit in a dry run or while off, bit 0 while
+   on): cleared, failure record; an attempt in progress closes with UNEXPECTED, an armed gate refuses
+   for the rest of the boot. */
+static void dcdc_unexpected(uint32_t p) {
+  DCDC_LOG(DL_UNEXP, p, dcdc_st == DCDC_ST_ON ? (BOARD_DCDC_RUNTIME == 1 ? 2u : 1u) : 0u);
+  const uint32_t rb = dcdc_clear(p);
+  if (dcdc_st == DCDC_ST_ON) {
+    dcdc_close(DCDC_OFF_UNEXPECTED, rb);
+    return;
+  }
+  dcdc_record(DCDC_REF_UNEXPECTED, 0u);
+  jnl_seal();
+  dcdc_ring(DCE_UNEXPECTED, p);
+  if (dcdc_st == DCDC_ST_ARMED) dcdc_st = DCDC_ST_REFUSED;
+}
+
+/* Switches on: the journal first (a reset during the write leaves an open attempt), then PWRCTL
+   (RUNTIME 2) with the readback checked, the ring record and the log line. */
+static void dcdc_on(uint32_t mv) {
+  const uint32_t up = dcdc_up();
+  jnl.h.dcdc[0] = DCDC_ATT_OPEN | (BOARD_DCDC_RUNTIME == 1 ? DCDC_ATT_DRY : 0u) | (jnl.h.boot & 0xFFu) << 8 |
+                  (up > 0xFFFFu ? 0xFFFFu : up) << 16;
+  jnl.h.up_s = up;
+  jnl_seal();
+  dcdc_st = DCDC_ST_ON;
+  dcdc_on64 = dcdc_t64;
+  dcdc_rf_seen = st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
+  dcdc_rf_n = 0;
+  dcdc_on_mv = mv;
+  dcdc_on_reply_ms = (uint32_t)((dcdc_t64 - dcdc_reply64) / 1000u);
+  dcdc_on_never = probe_trial(&core);
+#if BOARD_DCDC_RUNTIME == 2
+  const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  if (v & AON_SYSCTL_PWRCTL_DCDC_EN) { dcdc_unexpected(v); return; }  /* never set while bit 0 is on */
+  const uint32_t rb = dcdc_hw_set(true);
+  dcdc_ring(DCE_ON, rb);
+  DCDC_LOG(DL_ON, rb, up);
+  if ((rb & PWRCTL_DCDC_BITS) != AON_SYSCTL_PWRCTL_DCDC_ACTIVE) dcdc_off(DCDC_OFF_READBACK);
+#else
+  const uint32_t rb = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  dcdc_ring(DCE_ON, rb);
+  DCDC_LOG(DL_ON, rb, up);
+#endif
+}
+
+/* The step's lowest VDDS in mV: the idle reading now and the lowest TX-end reading since the last poll. */
+static uint32_t dcdc_vdds_take(void) {
+  const uintptr_t key = HwiP_disable();
+  const uint32_t tx = dcdc_vdds_min;
+  dcdc_vdds_min = VDDS_NONE;
+  HwiP_restore(key);
+  const uint32_t idle = AONBatMonBatteryVoltageGet();
+  return ((tx < idle ? tx : idle) * 1000u) >> 8;
+}
+
+/* The step clock, before the core step (so the hooks inside it see this step's time). Steps are at
+   most a sniff period (60 s) apart, far below the 71-minute wrap of the 32-bit time. */
+static void dcdc_clock(uint32_t now) {
+  dcdc_t64 += (uint32_t)(now - dcdc_t32);
+  dcdc_t32 = now;
+}
+
+static uint8_t dcdc_wait_reason(probe_mode_t m, uint32_t mv) {
+  if (probe_reboot_cause(&core) != PROBE_REBOOT_NONE) return DW_REBOOT;
+  if (probe_trial(&core) && !BOARD_TRIAL_NEVER) return DW_TRIAL;  /* the confirmation is a flash write */
+  if (dcdc_t64 - dcdc_reply64 > DCDC_REPLY_MAX_US) return DW_REPLY;
+  if (m != PROBE_MODE_ACTIVE) return DW_MODE;
+  if (mv < DCDC_VDDS_MIN_MV) return DW_VDDS;
+  return DW_NONE;
+}
+
+/* Once per main-loop step, after the core step: a the action it returned, reply: the step accepted
+   a station reply. */
+static void dcdc_poll(const probe_action_t *a, bool reply) {
+  const uint32_t p = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  const uint32_t mv = dcdc_vdds_take();
+  const probe_mode_t m = probe_mode(&core);
+  if (reply) dcdc_reply64 = dcdc_t64;
+  if (dcdc_mode_prev == (uint8_t)PROBE_MODE_SNIFF && m != PROBE_MODE_SNIFF) dcdc_wake64 = dcdc_t64;
+  dcdc_mode_prev = (uint8_t)m;
+  /* PWRCTL as the controller left it: while on (RUNTIME 2) bit 2 alone; otherwise no DC/DC bit. */
+  bool unexpected = (p & PWRCTL_DCDC_BITS) != 0;
+#if BOARD_DCDC_RUNTIME == 2
+  if (dcdc_st == DCDC_ST_ON) {
+    unexpected = (p & AON_SYSCTL_PWRCTL_DCDC_EN) != 0;
+    if (!unexpected && !(p & AON_SYSCTL_PWRCTL_DCDC_ACTIVE)) { dcdc_close(DCDC_OFF_LOST, p); return; }
+  }
+#endif
+  if (unexpected) { dcdc_unexpected(p); return; }
+  if (dcdc_st == DCDC_ST_ON) {
+    const uint32_t errs = st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
+    if (errs - dcdc_rf_seen > DCDC_RF_ERR_N) dcdc_rf_seen = errs - DCDC_RF_ERR_N;
+    while (dcdc_rf_seen != errs) {  /* each new error enters with this step's time */
+      dcdc_rf_seen++;
+      for (unsigned i = DCDC_RF_ERR_N - 1u; i; --i) dcdc_rf_t[i] = dcdc_rf_t[i - 1u];
+      dcdc_rf_t[0] = dcdc_t64;
+      if (dcdc_rf_n < DCDC_RF_ERR_N) dcdc_rf_n++;
+    }
+    const uint8_t rc = probe_reboot_cause(&core);
+    uint8_t why = 0;
+    if (mv < DCDC_VDDS_MIN_MV) why = DCDC_OFF_VDDS;
+    else if (dcdc_rf_n == DCDC_RF_ERR_N && dcdc_rf_t[0] - dcdc_rf_t[DCDC_RF_ERR_N - 1u] <= DCDC_RF_ERR_WINDOW_US)
+      why = DCDC_OFF_RF;
+    else if (m == PROBE_MODE_OTA) why = DCDC_OFF_OTA;
+    else if (rc != PROBE_REBOOT_NONE)
+      why = rc == PROBE_REBOOT_TRIAL || rc == PROBE_REBOOT_TRIAL_END || rc == PROBE_REBOOT_TRIAL_CUT ? DCDC_OFF_TRIAL
+                                                                                                 : DCDC_OFF_REBOOT;
+    else if (m == PROBE_MODE_SNIFF && !BOARD_DCDC_KEEP_IN_SNIFF) why = DCDC_OFF_SNIFF;
+    else if (!((m == PROBE_MODE_TRIGGERED || m == PROBE_MODE_RELEASING) && a->kind == PROBE_ACT_TX)) {
+      /* Not while the next action is a frame of a closure (at most one burst, about 20 ms). */
+      uint64_t from = dcdc_reply64 > dcdc_on64 ? dcdc_reply64 : dcdc_on64;
+      if (dcdc_wake64 > from) from = dcdc_wake64;
+      if (m != PROBE_MODE_SNIFF && dcdc_t64 - from >= DCDC_LINK_LOST_US) why = DCDC_OFF_LINK;
+#if BOARD_DCDC_LEASE_S
+      else if (dcdc_t64 - dcdc_on64 >= (uint64_t)BOARD_DCDC_LEASE_S * 1000000u) why = DCDC_OFF_LEASE;
+#endif
+    }
+    if (why) dcdc_off(why);
+    return;
+  }
+  if (dcdc_st != DCDC_ST_ARMED || dcdc_t64 < (uint64_t)BOARD_DCDC_AT_S * 1000000u) return;
+  const uint8_t w = dcdc_wait_reason(m, mv);
+  if (w) {
+    if (w != dcdc_wait_noted) {
+      dcdc_wait_noted = w;
+      DCDC_LOG(DL_WAIT, w, w == DW_VDDS ? mv : (uint32_t)m);
+    }
+    return;
+  }
+  /* The step of the reply, the radio about to sleep with room to spare, no contact edge waiting. */
+  if (!reply || a->kind != PROBE_ACT_SLEEP || (int32_t)(a->wake_at_us - dcdc_t32) < DCDC_ROOM_US ||
+      (contact_armed && edge_pending)) return;
+  rf_sleep();
+  dcdc_on(mv);
+}
+
+/* Before a flash erase or program (inside the core step, no radio command running): an OTA (or a
+   flash write of any other kind, which the enable conditions rule out) runs on the LDO. */
+static void dcdc_before_flash(void) {
+  if (dcdc_st == DCDC_ST_ON) dcdc_off(probe_mode(&core) == PROBE_MODE_OTA ? DCDC_OFF_OTA : DCDC_OFF_FLASH);
+}
+/* Before a planned reboot (OTA, the station's RESET, a trial expiry). */
+static void dcdc_before_reboot(uint8_t why) {
+  if (dcdc_st == DCDC_ST_ON)
+    dcdc_off(why == PROBE_REBOOT_TRIAL || why == PROBE_REBOOT_TRIAL_END || why == PROBE_REBOOT_TRIAL_CUT ? DCDC_OFF_TRIAL
+                                                                                                         : DCDC_OFF_REBOOT);
+}
+#define DCDC_BEFORE_FLASH() dcdc_before_flash()
+#define DCDC_BEFORE_REBOOT(why) dcdc_before_reboot(why)
+#else
+#define DCDC_BEFORE_FLASH() ((void)0)
+#define DCDC_BEFORE_REBOOT(why) ((void)0)
+#endif
 
 /* Stack high-water mark: the lower 0x600 bytes of the 2 KiB stack window are painted at the
    start, before any interrupt runs (app_init() itself runs about 0xB0 bytes below the top);
@@ -1316,7 +1748,8 @@ static void stack_paint(void) {
   if ((uintptr_t)&mark < (uintptr_t)__stack_limit__ + STACK_PAINT_BYTES + 0x40u) return;  /* never paint the live stack */
   for (uint32_t i = 0; i < STACK_PAINT_BYTES / 4u; ++i) __stack_limit__[i] = STACK_PAINT_WORD;
 }
-static uint32_t stack_used(void) {
+/* Read by the stats lines (bring-up log) and a debugger; unused in builds without the log. */
+static __attribute__((unused)) uint32_t stack_used(void) {
   uint32_t i = 0;
   while (i < STACK_PAINT_BYTES / 4u && __stack_limit__[i] == STACK_PAINT_WORD) ++i;
   return STACK_BYTES - 4u * i;
@@ -1433,8 +1866,14 @@ static void jnl_boot(const uint8_t *hdr) {
 #if BOARD_TEST_CLOCKP_DROP
   drop_test_boot(src, valid);
 #endif
+#if BOARD_DCDC_RUNTIME
+  dcdc_boot(DCDC_GATE_SRC(src, valid), valid);
+#endif
   jnl_seal();
   pm_event(PM_K_BOOT, resetctl, rtc, jnl.h.boot | (uint32_t)jnl_state << 24);
+#if BOARD_DCDC_RUNTIME
+  dcdc_boot_ring();
+#endif
 }
 
 /* ---- Contact simulator (BOARD_CONTACT_SIM, bench only) --------------------------------------
@@ -1722,6 +2161,7 @@ static bool in_range(uint32_t addr, uint32_t len, uint32_t base, uint32_t size) 
    longest single operation in a step, and an OTA_DATA step may erase a sector and program:
    the watchdog is fed around it. */
 static int plat_flash_erase(void *ctx, uint32_t addr) {
+  DCDC_BEFORE_FLASH();
   (void)ctx;
   const uint32_t other = pimg_slot_base(pimg_other_slot(running_slot));
   if ((addr & (PIMG_SECTOR_SIZE - 1u)) || !in_range(addr, PIMG_SECTOR_SIZE, other, PIMG_SLOT_SIZE)) return -1;
@@ -1733,6 +2173,7 @@ static int plat_flash_erase(void *ctx, uint32_t addr) {
 
 /* The inactive slot, and the state words of the running image's own header (confirmed). */
 static int plat_flash_program(void *ctx, uint32_t addr, const uint8_t *data, uint32_t len) {
+  DCDC_BEFORE_FLASH();
   (void)ctx;
   if (len == 0) return 0;
   const uint32_t own = pimg_slot_base(running_slot);
@@ -1782,6 +2223,7 @@ static uint8_t jnl_cause_of(uint8_t why) {
 static void plat_reboot(void *ctx) {
   (void)ctx;
   const uint8_t why = probe_reboot_cause(&core);
+  DCDC_BEFORE_REBOOT(why);  /* back to the LDO first (DC/DC controller) */
   jnl_planned_reset(jnl_cause_of(why), why);
 #if BOARD_UART_LOG
   log_flush(false, NULL);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
@@ -1793,8 +2235,7 @@ static void plat_reboot(void *ctx) {
           log_kd(" s (now ", jnl.h.up_s); log_str(" s)"));
 #endif
 #endif
-  LOG_MSG(jtag_pd_on() ? "reboot with the JTAG power domain on (debugger session since the last pin reset: "
-                         "the ROM may wait for the debugger; pin reset to recover)" : "reboot", 0);
+  LOG_MSG(jtag_pd_on() ? REBOOT_JTAG_TEXT : "reboot", 0);
   SysCtrlSystemReset();
   for (;;) {}
 }
@@ -1972,6 +2413,7 @@ static void log_boot(uint32_t reset_reason) {
         log_str(running_slot == PIMG_SLOT_B ? ", slot B" : ", slot A");
         log_str(probe_trial(&core) ? " (trial)" : "");
         log_str(", reset: "); log_str(reset_name(reset_reason));
+        if (BOARD_TEST_RESET_REASON && reset_reason != SysCtrlResetSourceGet()) log_str(" (injected)");
         log_str(", id "); log_hex(probe_id, 8));
   EVLOG(log_str("vdds "); log_dec(plat_battery_mv(NULL)); log_str(" mV, chip id ");
         log_hex(HWREG(FCFG1_BASE + FCFG1_O_ICEPICK_DEVICE_ID), 8);
@@ -2107,8 +2549,20 @@ static const char *jnl_state_name(uint32_t s) {
 }
 static const char *jnl_cause_name(uint32_t c) {
   static const char *const names[JNL_CAUSE_COUNT] = {"none", "ota", "station-reset", "trial-expiry", "init-fail",
-                                                     "wdt-test", "test", "reboot", "trial-end", "trial-cut"};
+                                                     "wdt-test", "test", "reboot", "trial-end", "trial-cut",
+                                                     "dcdc-stuck"};
   return c < JNL_CAUSE_COUNT ? names[c] : "?";
+}
+/* DC/DC close reasons (DCDC_OFF_*) and failure reasons (DCDC_REF_*), also for the ring records an image
+   with the controller left in the journal. */
+static const char *dcdc_why_name(uint32_t w) {
+  static const char *const names[] = {"?", "lease", "link", "sniff", "vdds", "rf", "ota", "flash", "reboot", "trial",
+                                      "readback", "unexpected", "lost", "stuck"};
+  return w < sizeof names / sizeof names[0] ? names[w] : "?";
+}
+static const char *dcdc_ref_name(uint32_t r) {
+  static const char *const names[] = {"?", "src", "lost", "open", "pwrctl", "vdds", "rf", "readback", "unexpected", "stuck"};
+  return r < sizeof names / sizeof names[0] ? names[r] : "?";
 }
 /* State and boot count; for a valid journal the previous boot's planned cause and uptime (the
    last minute written if no planned reset recorded it), and what the reset source says. */
@@ -2174,6 +2628,23 @@ static void log_pm(const pm_rec_t *r) {
     case PM_K_DROP:
       log_str(" drop t="); log_t16(r->rtc); log_str(" tick="); log_t16(r->a); log_str(" cmp="); log_t16(r->b);
       break;
+    case PM_K_DCDC: {  /* DC/DC controller: see DCE_* */
+      const uint32_t ev = r->a & 0xFFu, why = (r->a >> 8) & 0xFFu;
+      log_str(" dcdc t="); log_t16(r->rtc);
+      if (ev == DCE_REFUSED || ev == DCE_REFUSED_REC) {
+        log_str(ev == DCE_REFUSED ? " refused reason=" : " refused record="); log_str(dcdc_ref_name(why));
+        log_kd(" src=", (r->a >> 16) & 0xFFu);
+      } else {
+        if (ev == DCE_ON) log_str(" on");
+        else if (ev == DCE_OFF) { log_str(" off reason="); log_str(dcdc_why_name(why)); }
+        else if (ev == DCE_UNEXPECTED) log_str(" unexpected");
+        else log_kd(" event ", ev);
+        log_kv(" pwrctl=0x", r->b, 8);
+      }
+      log_kd(" up=", r->c & ~DCE_DRY);
+      if (r->c & DCE_DRY) log_str(" dry");
+      break;
+    }
     default: log_kd(" kind ", r->kind); break;
   }
 }
@@ -2229,6 +2700,135 @@ static void log_drop_test(void) {
   }
 }
 #endif
+#if BOARD_DCDC_RUNTIME
+/* DC/DC controller lines: at the start (log_dcdc_boot(), printed at once after "opts:") and at run time
+   (LOG_K_DCDC records, printed at the next sleeps with the time of the event). */
+static void log_dcdc_attempt(uint32_t d0) {  /* "boot 7 at 180 s" of an attempt record */
+  log_kd("boot ", (d0 >> 8) & 0xFFu); log_kd(" at ", d0 >> 16); log_str(" s");
+}
+static void log_dcdc_src(uint32_t src) { log_kd("reset src ", src); log_str(" "); log_str(reset_name(src)); }
+/* The reason of a failure record, as the refusal line names it. */
+static void log_dcdc_ref(uint32_t rec) {
+  switch (rec & 0xFu) {
+    case DCDC_REF_SRC: log_dcdc_src((rec >> 4) & 0xFu); break;
+    case DCDC_REF_LOST: log_str("journal lost"); break;
+    case DCDC_REF_OPEN: log_str("open attempt"); break;
+    case DCDC_REF_PWRCTL: log_str("DC/DC bits set at start"); break;
+    default: log_str(dcdc_ref_name(rec & 0xFu)); break;
+  }
+}
+static void log_dcdc_gate(void) {
+  const uint32_t a = dcdc_att0;
+  if (dcdc_st != DCDC_ST_REFUSED) {
+    if (jnl_state == JNL_COLD) { log_str("dcdc: allowed (power-on, cold journal)"); return; }
+    log_str("dcdc: allowed ("); log_dcdc_src(dcdc_src);
+    log_str(", journal valid, no open attempt, no failure record; last attempt: ");
+    if ((a & DCDC_ATT_M) == DCDC_ATT_NONE) {
+      log_str("none");
+    } else {
+      log_dcdc_attempt(a);
+      if ((a & DCDC_ATT_M) == DCDC_ATT_CLOSED) { log_str(", closed: "); log_str(dcdc_why_name((a >> 4) & 0xFu)); }
+      else log_str(", broken (reset while on)");
+      if (a & DCDC_ATT_DRY) log_str(" (dry run)");
+    }
+    log_str(")");
+    return;
+  }
+  log_str("dcdc: refused (");
+  switch (dcdc_ref) {
+    case DCDC_REF_SRC: log_dcdc_src(dcdc_src); break;
+    case DCDC_REF_LOST:
+      log_str("journal lost");
+      if (jnl_other) log_kd(": other layout ", jnl_other_layout);
+      log_kd(", reset src ", dcdc_src);
+      break;
+    case DCDC_REF_OPEN: log_str("open attempt from "); log_dcdc_attempt(a); log_str(": reset while on"); break;
+    case DCDC_REF_PWRCTL: log_kv("DC/DC bits set at start: pwrctl_boot=0x", pwrctl_at_start, 8); break;
+    default: log_kd("failure record from boot ", (dcdc_rec0 >> 8) & 0xFFu); log_str(": "); log_dcdc_ref(dcdc_rec0); break;
+  }
+  if ((dcdc_ref == DCDC_REF_SRC || dcdc_ref == DCDC_REF_LOST) && (a & DCDC_ATT_M) == DCDC_ATT_OPEN) {
+    log_str("; open attempt from "); log_dcdc_attempt(a);
+  }
+  log_str("): LDO until a power-on or a reflash");
+}
+#if BOARD_TEST_RESET_REASON
+static void log_dcdc_test(void) {
+  switch (dt_msg) {
+    case DT_ARMED:
+      log_str("dcdc test: armed (power-on, cold journal): reset reasons 2, 3, 4, 5 injected at the next 4 boots that are "
+              "not a power-on");
+      break;
+    case DT_DISARMED_POR: log_str("dcdc test: disarmed (power-on with a valid journal)"); break;
+    case DT_LOST: log_kd("dcdc test: disarmed (journal lost on reset source ", dt_real); log_str(") until the next power-on"); break;
+    case DT_INJECTED:
+      log_str("dcdc test: "); log_dcdc_src(dcdc_src); log_kd(" injected (real src ", dt_real);
+      log_kd("), ", jnl.h.test_count); log_str(" of 4");
+      break;
+    case DT_DONE: log_str("dcdc test: done (4 reasons injected since the power-on)"); break;
+    default: log_str("dcdc test: disarmed until a power-on with a cold journal"); break;
+  }
+}
+#endif
+static void log_dcdc_boot(void) {
+  EVLOG(log_kd("dcdc: runtime=", BOARD_DCDC_RUNTIME); log_str(BOARD_DCDC_RUNTIME == 1 ? " dry run (PWRCTL never written)" : "");
+        log_kd(", enable at ", (uint32_t)BOARD_DCDC_AT_S); log_str(" s, lease ");
+        if (BOARD_DCDC_LEASE_S) { log_dec((uint32_t)BOARD_DCDC_LEASE_S); log_str(" s"); } else log_str("none");
+        log_kd(", keep_in_sniff=", BOARD_DCDC_KEEP_IN_SNIFF); log_kd(", vdds_min=", DCDC_VDDS_MIN_MV); log_str(" mV"));
+#if BOARD_TEST_RESET_REASON
+  EVLOG(log_dcdc_test());
+#endif
+  if (dcdc_rec_cleared) {
+    EVLOG(log_kd("dcdc: failure record cleared (slots changed since boot ", (dcdc_rec0 >> 8) & 0xFFu); log_str(": reflash)"));
+  }
+  EVLOG(log_dcdc_gate());
+}
+/* "dcdc: waiting: ...", "dcdc: on ..." / "dcdc: would enable ...", "dcdc: off ..." / "dcdc: would revert ...",
+   "dcdc: unexpected ...". */
+static void log_dcdc_rec(const log_rec_t *r) {
+  switch (r->aux) {
+    case DL_WAIT:
+      log_str("dcdc: waiting: ");
+      switch (r->value) {
+        case DW_REPLY: log_kd("no station reply for ", DCDC_REPLY_MAX_US / 1000000u); log_str(" s"); break;
+        case DW_VDDS: log_kd("vdds ", r->value2); log_kd(" mV < ", DCDC_VDDS_MIN_MV); log_str(" mV"); break;
+        case DW_TRIAL: log_str("trial image, confirmation pending"); break;
+        case DW_MODE: log_str("mode "); log_str(mode_name((probe_mode_t)r->value2)); break;
+        default: log_str("reboot pending"); break;
+      }
+      break;
+    case DL_ON:
+#if BOARD_DCDC_RUNTIME == 1
+      log_kd("dcdc: would enable at ", r->value2); log_kd(" s (dry run): up ", r->value2);
+      log_kd(" >= ", (uint32_t)BOARD_DCDC_AT_S); log_kd(" s, reply ", dcdc_on_reply_ms); log_kd(" ms ago, vdds ", dcdc_on_mv);
+      log_str(dcdc_on_never ? " mV, never-confirm trial" : " mV, image confirmed");
+      log_str(", no OTA, no reboot pending, radio idle");
+#else
+      log_kv("dcdc: on pwrctl=0x", r->value, 8); log_kd(" at ", r->value2); log_kd(" s: reply ", dcdc_on_reply_ms);
+      log_kd(" ms ago, vdds ", dcdc_on_mv); log_str(dcdc_on_never ? " mV, never-confirm trial" : " mV, image confirmed");
+#endif
+      break;
+    case DL_OFF: {
+      const uint8_t why = (uint8_t)(r->value2 >> 24);
+#if BOARD_DCDC_RUNTIME == 1
+      log_str("dcdc: would revert reason="); log_str(dcdc_why_name(why)); log_kd(" after ", r->value2 & 0xFFFFFFu);
+      log_str(" s (dry run)");
+      if (dcdc_fail_ref(why)) log_str(", failure record written");
+#else
+      log_str("dcdc: off reason="); log_str(dcdc_why_name(why)); log_kv(" pwrctl=0x", r->value, 8);
+      log_kd(" after ", r->value2 & 0xFFFFFFu); log_str(" s");
+      log_str(why == DCDC_OFF_LOST ? " (DCDC_ACTIVE cleared outside the controller)"
+              : dcdc_fail_ref(why) ? ", failure record written" : ", LDO until the next boot");
+#endif
+      break;
+    }
+    default:
+      log_kv("dcdc: unexpected pwrctl=0x", r->value, 8);
+      log_str(r->value2 == 1u ? " (state on" : r->value2 == 2u ? " (state dry" : " (state off");
+      log_str("): cleared, failure record written");
+      break;
+  }
+}
+#endif
 /* After the existing banner lines: the raw reset registers, PWRCTL and the JTAG power domain,
    the journal, the build options that matter on the bench, then the post-mortem ring. "mode" is
    the power mode after the window (BOARD_POWER_MODE), "trial" the trial confirmation (0 = at the
@@ -2246,13 +2846,16 @@ static void log_boot_diag(void) {
         log_str(jnl.h.pwrctl_boot & (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN) ? " (DC/DC bits cleared)" : ""));
   EVLOG(log_journal(src));
   EVLOG(log_kd("opts: window=", (uint32_t)BOARD_BOOT_AWAKE_MS); log_kd(" mode=", BOARD_POWER_MODE);
-        log_kd(" sim=", BOARD_CONTACT_SIM); log_kd(" dcdc=", BOARD_DCDC);
-        if (BOARD_TRIAL_NEVER) log_kd("/0 trial=never/", (uint32_t)BOARD_TRIAL_NEVER_S);
-        else log_kd("/0 trial=", (uint32_t)BOARD_TRIAL_DEFER_S);
+        log_kd(" sim=", BOARD_CONTACT_SIM); log_kd(" dcdc=", BOARD_DCDC); log_kd("/", BOARD_DCDC_RUNTIME);
+        if (BOARD_TRIAL_NEVER) log_kd(" trial=never/", (uint32_t)BOARD_TRIAL_NEVER_S);
+        else log_kd(" trial=", (uint32_t)BOARD_TRIAL_DEFER_S);
         if (BOARD_BOOT_HELLO_S) log_kd(" hello=", (uint32_t)BOARD_BOOT_HELLO_S);
         log_kd(" test_resets=", BOARD_TEST_RESETS);
         log_kd(" clockp_drop=", BOARD_TEST_CLOCKP_DROP); log_kd(" jtag_pd_off=", BOARD_JTAG_PD_OFF);
         log_kd(" guard_ms=", CLOCKP_GUARD_PERIOD * 1000u >> 16));
+#if BOARD_DCDC_RUNTIME
+  log_dcdc_boot();
+#endif
 #if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
   noted_trial = probe_trial(&core);
   if (noted_trial) {
@@ -2290,7 +2893,11 @@ static void log_boot_diag(void) {
    reply, with rejected entries, silent; unanswered check-ins and check-ins; the RSSI of the valid
    replies and the highest of the rejected entries; the longest gap without a valid reply in the
    interval and since boot, links), all per interval except gap_ms's second value. */
-#define LOG_STATS_LINES (BOARD_RX_DIAG ? 17u : 9u)
+/* With the DC/DC controller one more line, the last: "stats pwr=<LDO|DCA|DRY|ERR> on_ms=<n> on_s=<n>
+   st=<ref|arm|wait|on|done>": the converter as PWRCTL and the controller say (DCA: bit 2 set while on;
+   DRY: virtually on in a dry run; ERR: a DC/DC bit set that the controller did not set), the time on in
+   the interval (ms) and in this boot (s), the controller's state (wait: armed, past BOARD_DCDC_AT_S). */
+#define LOG_STATS_LINES ((BOARD_RX_DIAG ? 17u : 9u) + (BOARD_DCDC_RUNTIME ? 1u : 0u))
 static struct {
   stats_t s;  /* per interval */
   uint32_t up, skip, rescues, due, guard, pwrctl, stack;
@@ -2303,7 +2910,29 @@ static struct {
   uint16_t rq_win, rq_ok, rq_bad, rq_sil;
   uint8_t rq_loss, rq_chk, rq_link;
 #endif
+#if BOARD_DCDC_RUNTIME
+  const char *dcdc_pwr, *dcdc_st;
+  uint32_t dcdc_on_ms, dcdc_on_s;
+#endif
 } snap;
+#if BOARD_DCDC_RUNTIME
+static uint64_t dcdc_on_snap_us;  /* time on at the last snapshot */
+/* The stats line's fields at the snapshot; rtc: the snapshot's RTC reading. */
+static void dcdc_snapshot(uint64_t rtc, uint32_t pwrctl) {
+  const uint64_t t = (uint64_t)(uint32_t)(rtc >> 32) * 1000000u + (((uint64_t)(uint32_t)rtc * 1000000u) >> 32);
+  const bool on = dcdc_st == DCDC_ST_ON;
+  const uint64_t total = dcdc_on_total_us + (on && t > dcdc_on64 ? t - dcdc_on64 : 0u);
+  snap.dcdc_on_ms = (uint32_t)((total - dcdc_on_snap_us) / 1000u);
+  snap.dcdc_on_s = (uint32_t)(total / 1000000u);
+  dcdc_on_snap_us = total;
+  const uint32_t bits = pwrctl & PWRCTL_DCDC_BITS;
+  if ((bits & AON_SYSCTL_PWRCTL_DCDC_EN) || (bits && !(BOARD_DCDC_RUNTIME == 2 && on))) snap.dcdc_pwr = "ERR";
+  else if (BOARD_DCDC_RUNTIME == 2) snap.dcdc_pwr = bits ? "DCA" : "LDO";
+  else snap.dcdc_pwr = on ? "DRY" : "LDO";
+  snap.dcdc_st = dcdc_st == DCDC_ST_REFUSED ? "ref" : on ? "on" : dcdc_st == DCDC_ST_DONE ? "done"
+               : dcdc_t64 >= (uint64_t)BOARD_DCDC_AT_S * 1000000u ? "wait" : "arm";
+}
+#endif
 static stats_t st_last;               /* the totals at the last snapshot */
 static uint32_t due_last, guard_last;
 static uint32_t stats_skip;
@@ -2355,6 +2984,9 @@ static void stats_snapshot(uint32_t up) {
   rq_last.win = q->win; rq_last.ok = q->ok; rq_last.bad = q->bad; rq_last.silent = q->silent;
   rq_last.losses = q->losses; rq_last.checkins = q->checkins; rq_last.links = q->links;
 #endif
+#if BOARD_DCDC_RUNTIME
+  dcdc_snapshot(rtc, snap.pwrctl);
+#endif
   stats_pending = LOG_STATS_LINES;
   for (uint8_t i = 0; i < LOG_STATS_LINES; ++i) log_push_at(rtc, LOG_K_STATS, NULL, 0u, 0u, i);
 }
@@ -2400,6 +3032,12 @@ static void log_stats_line(uint8_t line) {
       break;
     default:  /* the longest time without a valid reply: this interval / since boot (an ongoing gap included) */
       log_kd("gap_ms=", snap.rq.gap_us / 1000u); log_kd("/", snap.rq.gap_boot_us / 1000u); log_kd(" link=", snap.rq_link);
+      break;
+#endif
+#if BOARD_DCDC_RUNTIME
+    case LOG_STATS_LINES - 1u:
+      log_str("pwr="); log_str(snap.dcdc_pwr); log_kd(" on_ms=", snap.dcdc_on_ms); log_kd(" on_s=", snap.dcdc_on_s);
+      log_str(" st="); log_str(snap.dcdc_st);
       break;
 #endif
   }
@@ -2483,6 +3121,12 @@ static void app_init(probe_event_t *ev) {
   if (PIN_init(board_pin_init_table()) != PIN_SUCCESS) fail_reset(1u);
   NoRTOS_start();
   platform_init();
+#if BOARD_DCDC_RUNTIME
+  /* The DC/DC step clock starts here (one RTC read); every "since" starts at the boot. */
+  dcdc_t64 = dcdc_reply64 = dcdc_wake64 = now_us64();
+  dcdc_t32 = (uint32_t)dcdc_t64;
+  dcdc_mode_prev = (uint8_t)PROBE_MODE_ACTIVE;
+#endif
 
   probe_id = read_probe_id();
   const probe_platform_t plat = {
@@ -2502,7 +3146,11 @@ static void app_init(probe_event_t *ev) {
   const probe_identity_t id = {
     .probe_id = probe_id,
     .running_slot = running_slot,
+#if BOARD_TEST_RESET_REASON
+    .reset_reason = (uint8_t)dcdc_src,  /* the injected reset source, so the station shows it */
+#else
     .reset_reason = (uint8_t)SysCtrlResetSourceGet(),
+#endif
   };
   probe_default_config(&core_cfg);
   /* Trial confirmation (board.h): the expiry and the confirmation span, the bounded closure wait. */
@@ -2536,9 +3184,16 @@ static void app_init(probe_event_t *ev) {
 static void app_step(probe_event_t *ev) {
   wdt_kick();
   boot_awake_poll();
+#if BOARD_DCDC_RUNTIME
+  dcdc_clock(ev->now_us);
+  const uint16_t replies = probe_rxq(&core)->ok;  /* station replies so far (the core's RX quality count) */
+#endif
   const probe_action_t *a = probe_step(&core, ev);
   LOG_STEP(ev, a, &core);
   LOG_NOTE_MODE(ev->now_us);
+#if BOARD_DCDC_RUNTIME
+  dcdc_poll(a, probe_rxq(&core)->ok != replies);  /* before the minute's work and the log lines below */
+#endif
   /* The minute's journal and stats work (minute_poll()) and the recorded event lines run only
      at the start of a sleep the core has already scheduled, with room to spare and no contact
      edge waiting: the wake time is absolute, so the sleep absorbs them. Anywhere else a line

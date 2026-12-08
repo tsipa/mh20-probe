@@ -74,6 +74,23 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      `BOARD_RX_DIAG=1` with `BOARD_BRINGUP=0` (no log) must fail;
    - the bench option sets of the plan: power mode 0 with the boot HELLO phase of 130 s, power
      mode 1 with it and the contact simulator, power mode 0 with a never-confirm trial;
+   - the DC/DC controller (version 17): `BOARD_DCDC_RUNTIME=1` and `=2` compiled to objects, also
+     with `BOARD_BRINGUP=0`, `BOARD_RX_DIAG=0`, the test variant `BOARD_TEST_RESET_REASON=1` and
+     `BOARD_DCDC_KEEP_IN_SNIFF=1` with a lease (so an unused function fails per option set), and
+     `=2` with `BOARD_DEBUG_UART=1`; the bench option sets D0a (dry run, power mode 0, boot HELLO
+     130 s, also with the test variant), D0b (power mode 2, 120 s), D0c (with a never-confirm
+     trial), D1a (lease 10 s, never-confirm trial E = 600 s, power mode 0), D1b (E = 1900 s),
+     power mode 1, D3 (power mode 2, 120 s); the limits `BOARD_DCDC_AT_S=30` and `=86400` and
+     `BOARD_DCDC_LEASE_S=65535`. These must fail: `BOARD_DCDC_RUNTIME=3`, `=2` with `BOARD_DCDC=1`,
+     `BOARD_DCDC_RECHARGE=1` (with and without the controller), `BOARD_DCDC_AT_S=29` and `=86401`,
+     `BOARD_DCDC_LEASE_S=65536`, `BOARD_DCDC_KEEP_IN_SNIFF=2`, any `BOARD_DCDC_*` option or
+     `BOARD_TEST_RESET_REASON=1` without the controller, the test variant with `=2` or without
+     the log, the controller with `BOARD_TEST_RESETS` or `BOARD_TEST_CLOCKP_DROP`, and an enable
+     time within 10 s of the window end (125 s), the boot HELLO phase end (135 s with 130 s), a
+     deferred trial's confirmation (300 s with T = 300 s) or later than 10 s before a
+     never-confirm trial's end (595 s with E = 600 s);
+   - the stores to PWRCTL of the compiled code, for `BOARD_DCDC_RUNTIME` 0, 1 (also without the log
+     and with the test variant) and 2: see "PWRCTL stores" below;
    - `BOARD_TX_POWER_DBM=14` and `=0`;
    - `BOARD_RF_FRONTEND_MODE=1 BOARD_RF_BIAS_MODE=0`: `app/smartrf_settings.c` is compiled
      to an object, and `mkimage.py dump --rf-frontend 1 --rf-bias 0` must find the setup
@@ -171,6 +188,33 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
 - **RF settings, timing, power consumption, flash programming from the application and
   the bootloader hand-off are not tested.** They need hardware.
 
+## PWRCTL stores
+
+The DC/DC dry run (`BOARD_DCDC_RUNTIME=1`) must not contain any code that can switch the
+converter on. Every build keeps one store to AON_SYSCTL PWRCTL on purpose: F2b's
+`pwrctl_clear_dcdc()` at the start, which can only clear `DCDC_ACTIVE` (bit 2) and `DCDC_EN`
+(bit 0). `make check` proves the rest on what the compiler produced, not on the source text:
+
+- `check/pwrctl_check.py` reads GCC's optimized GIMPLE dump of `app/main.c`
+  (`-fdump-tree-optimized`), the code after every inlining and constant folding. There every
+  access to PWRCTL, whatever macro, helper or inline driverlib function made it, is a
+  `MEM[...]` of the constant address 0x40090000. Each store is classified: it clears when its
+  value has bits 0 and 2 zero by construction (a constant without them, an AND with such a
+  constant or such a value, a cast, a copy or a PHI of values that clear). With `--clear-only`
+  (RUNTIME 0, 1, 1 without the log, 1 with the test variant) every store must clear; with
+  `--set-in=dcdc_hw_set` (RUNTIME 2) a store that does not clear may only be in `dcdc_hw_set`,
+  and there must be one (the positive control: the check finds a real set). It also fails on a
+  partial or offset store to PWRCTL, on any other use of its address (an address taken into a
+  pointer could be stored through unseen) or of its bit-band alias (0x43200000..0x4320007F),
+  and when it finds no clearing store at all (the dump format changed: the check would prove
+  nothing).
+- `nm`: the RUNTIME=1 object has no `dcdc_hw_set` symbol, the RUNTIME=2 object has one (a naming
+  convention, kept as the cheap second line).
+
+Both run on the `make check` compile (CC13x2 headers); the release build uses the same source and
+the same `HWREG` definition. The host model adds the run-time view: in every RUNTIME=1 test run
+PWRCTL never changes (`tests/verify_mkimage.py`, section 11).
+
 ## Files
 
 | File | Purpose |
@@ -179,6 +223,7 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
 | `include/check_compat.h` | CC13x0 names missing from the CC13x2 headers, force-included |
 | `sdk_stubs.c` | Empty link stubs for the TI driver libraries and RF patches |
 | `size_report.py` | Flash and SRAM report for the ELF files (also used by `make sizes`) |
+| `pwrctl_check.py` | The PWRCTL store check on GCC's GIMPLE dump (see "PWRCTL stores") |
 | `host/` | Host model of the CC13x0 SDK for the platform tests (marked HOST TEST ONLY, see below) |
 
 ## Host model for the platform tests (`host/`)
@@ -193,7 +238,7 @@ No ARM toolchain and no TI sources are needed.
 | `host/host_sdk.h` | The driverlib, RF, Power and DPL names the firmware uses (CC13x0 names, model values) |
 | `host/include/` | Redirects `DeviceFamily_constructPath(...)` and `ti/drivers/...` includes to `host_sdk.h` |
 | `host/host_model.c` | Behaviour: time, interrupt mask, watchdog, AON RTC with channel 1 capture and channel 2 (guard model), BATMON, flash (the low 128 KiB of the wasm memory), pins, UART, ClockP, power notifications, HwiP interrupts, radio |
-| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test (`host_app.c` also the journal's address and size, the firmware's statistics, preloaded stats totals and RX quality values, the core's RX quality counts and the event's receiver counts, a burst of recorded log lines and the core's reboot with a given reason) |
+| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test (`host_app.c` also the journal's address and size, the firmware's statistics, preloaded stats totals and RX quality values, the core's RX quality counts and the event's receiver counts, a burst of recorded log lines, the core's reboot with a given reason, and the DC/DC controller's state and a preloaded time on) |
 | `host/host_ccfg.c` | Includes `bootloader/ccfg.c` (TI's `ccfg.c` resolves to the model header) and exports the `SET_CCFG_` settings, the board options and pin masks of `board/board.h`, and the power driver configuration of `board/board.c` |
 | `host/host_fault.c` | Includes `linker/startup_gcc.c` (application variant) so the test can run the fault handler |
 
@@ -257,6 +302,16 @@ Further model features:
   previous instance into the next one (`noinit_addr`, `noinit_size`).
 - **Contact simulator.** `PIN_setOutputEnable` on the contact DIO is a touch (the simulator
   drives the pin through R1).
+- **PWRCTL watch and DC/DC faults.** Every register access, AON sync and time advance checks
+  AON_SYSCTL PWRCTL: each change is counted and logged (`pwr_log`: time, old and new value, at an
+  AON sync or not, while a radio command ran or not, flash erases before it; `stat(41..46)`:
+  changes, changes without a sync, changes while the radio was busy, rises of bit 2, changes to
+  a value with bit 0, time with bit 2 set). A test preset (`set_reg`) is no change; the model
+  never touches PWRCTL in standby (kept across standby). `set_dcdc_fault`: 1 no inductor (a VDDR
+  loss reset, new halt reason 9, at the rise of bit 2 or a delay after it), 2 a clear of bit 2
+  that does not take, 3 a set that does not take.
+- **Radio faults.** `set_rf_fault`: the next n posts fail, or the next n CMD_FS end with an error
+  status. `hello_reset_reason` is the reset reason of the last HELLO sent.
 
 The tests prove the platform logic against this model:
 
@@ -292,6 +347,18 @@ The tests prove the platform logic against this model:
 - the link metrics of version 16: the receiver counts in the core's events, the RX quality stats
   lines and their widths, the `link lost` / `link up` lines, the single-bit locator on the `rx bad:`
   dumps, the sniff RSSI without the receiver start, and the RX quality block in the field build;
+- the DC/DC controller of version 17 (`BOARD_DCDC_RUNTIME`, section 11): the boot gate with every
+  reset source, a lost or other-layout journal, an open attempt, DC/DC bits found set, the
+  failure record across resets that keep SRAM and its reflash rule; the enable conditions and
+  their "waiting" lines; every revert trigger (lease, link, sniff and `KEEP_IN_SNIFF`, VDDS, rf
+  errors, OTA, flash, reboot, trial end, readback, a converter that does not switch off,
+  unexpected and lost bits, no inductor); the dry run with no PWRCTL change and the same
+  schedule as the RUNTIME=0 build; the bench variant `BOARD_TEST_RESET_REASON`; the log lines,
+  the stats line and the ring records; power modes 0, 1, 2 and the field build; RUNTIME=0 images
+  passing the journal words on; and the bootloader's trial cap end to end (healthy, no inductor
+  with SRAM kept, every reset a power-on with SRAM lost). Every run of the real controller also
+  checks that each PWRCTL change came with an AON sync, none while a radio command ran, and bit 0
+  was never set;
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog
   fed);
 - the bootloader's trial boot and shutdown calls;
