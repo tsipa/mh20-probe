@@ -81,11 +81,14 @@ static struct {
   uint64_t count_h;   /* half WDT ticks left to the next time-out (1.5 ticks per us) */
   uint32_t clears, starts, locked_writes, resets;
   uint64_t last_clear_us, reset_us;
-} wdt = {false, false, false, false, false, 0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, 0};
+  uint64_t run_us, max_run_us;  /* time the WDT counted since its last clear, and the longest such run */
+} wdt = {false, false, false, false, false, 0xFFFFFFFFu, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 /* The WDT counts dt microseconds that started at t0. */
 static void wdt_count(uint64_t t0, uint64_t dt) {
   if (!wdt.inten) return;
+  wdt.run_us += dt;
+  if (wdt.run_us > wdt.max_run_us) wdt.max_run_us = wdt.run_us;
   uint64_t dec = 3u * dt, used = 0;
   while (dec >= wdt.count_h) {
     dec -= wdt.count_h;
@@ -136,6 +139,7 @@ void WatchdogIntClear(void) {
   wdt.count_h = 2u * (uint64_t)wdt.load;
   wdt.clears++;
   wdt.last_clear_us = t_us;
+  wdt.run_us = 0;
 }
 void WatchdogResetEnable(void) { if (wdt_writable()) wdt.resen = true; }
 void WatchdogStallEnable(void) { if (wdt_writable()) wdt.stall = true; }
@@ -144,6 +148,7 @@ void WatchdogEnable(void) {
   wdt.inten = true;
   wdt.count_h = 2u * (uint64_t)wdt.load;
   wdt.starts++;
+  wdt.run_us = 0;
 }
 
 /* ---- AON RTC (32.768 kHz) and channel 1 capture ---------------------------------------- */
@@ -336,10 +341,23 @@ static void notify(uint_fast16_t event) {
 }
 int Power_setDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0) uart_dep++; return Power_SOK; }
 int Power_releaseDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0 && uart_dep) uart_dep--; return Power_SOK; }
-int Power_setConstraint(unsigned c) { if (c < NCONSTRAINT) constraints[c]++; return Power_SOK; }
+/* Constraint event log (test infrastructure, no model time): every change of a constraint
+   between not held and held, (time, id, set or released), the first NCONS_LOG of them; the
+   count goes on past the end. The radio waits' DISALLOW_IDLE on top of a held one is no change. */
+#define NCONS_LOG 256u
+static struct { uint64_t t; uint8_t id, set; } cons_log[NCONS_LOG];
+static uint32_t ncons_log;
+static void cons_note(unsigned c, bool set) {
+  if (ncons_log < NCONS_LOG) { cons_log[ncons_log].t = t_us; cons_log[ncons_log].id = (uint8_t)c; cons_log[ncons_log].set = set; }
+  ncons_log++;
+}
+int Power_setConstraint(unsigned c) {
+  if (c < NCONSTRAINT && !constraints[c]++) cons_note(c, true);
+  return Power_SOK;
+}
 int Power_releaseConstraint(unsigned c) {
   if (c >= NCONSTRAINT || !constraints[c]) host_halt(HOST_HALT_MODEL);  /* the SDK asserts on this */
-  constraints[c]--;
+  if (!--constraints[c]) cons_note(c, false);
   return Power_SOK;
 }
 void PowerCC26XX_standbyPolicy(void) {}
@@ -887,6 +905,13 @@ HOST_EXPORT(set_vdds) void h_set_vdds(uint32_t idle_mv, uint32_t tx_mv) { vdds_i
 HOST_EXPORT(set_rf_powerup) void h_set_rf_powerup(uint32_t us) { rf_powerup_us = us; }
 HOST_EXPORT(set_standby_blocked) void h_set_standby_blocked(uint32_t b) { standby_blocked = b != 0; }
 HOST_EXPORT(constraint) uint32_t h_constraint(uint32_t id) { return id < NCONSTRAINT ? constraints[id] : 0xFFFFFFFFu; }
+/* Constraint event log: the number of events (may exceed the NCONS_LOG kept), and event i: k 0 time
+   (ms), 1 constraint id, 2 set (1) or released (0). */
+HOST_EXPORT(cons_log_n) uint32_t h_cons_log_n(void) { return ncons_log; }
+HOST_EXPORT(cons_log) uint32_t h_cons_log(uint32_t i, uint32_t k) {
+  if (i >= NCONS_LOG || i >= ncons_log) return 0xFFFFFFFFu;
+  return k == 0 ? (uint32_t)(cons_log[i].t / 1000u) : k == 1 ? cons_log[i].id : cons_log[i].set;
+}
 HOST_EXPORT(set_probe_id) void h_set_probe_id(uint32_t id) { HWREG(FCFG1_BASE + FCFG1_O_MAC_15_4_0) = id; }
 HOST_EXPORT(set_lf_ppm) void h_set_lf_ppm(int32_t ppm) { lf_ppm = ppm; }
 /* Guard model on (RTC channel 2 events, AON_PROG0) with the JTAG event at this level; the
@@ -915,6 +940,8 @@ HOST_EXPORT(tx_age) uint32_t h_tx_age(uint32_t i) { return i < ntx ? tx_age[i] :
 HOST_EXPORT(rx_time) uint64_t h_rx_time(uint32_t i) { return i < nrx ? rx_time[i] : 0u; }
 HOST_EXPORT(rx_window) uint32_t h_rx_window(uint32_t i) { return i < nrx ? rx_window[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(wdt_forget) void h_wdt_forget(void) { wdt.inten = wdt.resen = wdt.locked = false; }
+/* The longest WDT-counted run without a feed (wdt(12)) starts again from the current run. */
+HOST_EXPORT(wdt_max_clear) void h_wdt_max_clear(void) { wdt.max_run_us = wdt.run_us; }
 HOST_EXPORT(set_time_limit) void h_set_time_limit(uint32_t ms) { time_limit_us = (uint64_t)ms * 1000u; }
 HOST_EXPORT(reg) uint32_t h_reg(uint32_t addr) { return HWREG(addr); }
 HOST_EXPORT(set_reg) void h_set_reg(uint32_t addr, uint32_t v) { HWREG(addr) = v; }
@@ -939,7 +966,8 @@ HOST_EXPORT(op_at) uint32_t h_op_at(uint32_t i) { return i < nops ? ops[i] : 0u;
 HOST_EXPORT(uart_byte) uint32_t h_uart_byte(uint32_t i) { return i < uart_len ? uart_out[i] : 0u; }
 /* Watchdog state: 0 running, 1 reset enabled, 2 stall, 3 locked, 4 reload, 5 clears (feeds),
    6 starts, 7 writes while locked, 8 resets, 9 last feed time (ms), 10 reset time (ms),
-   11 half ticks to the next time-out. */
+   11 half ticks to the next time-out, 12 the longest WDT-counted time without a feed (ms, since
+   the start or wdt_max_clear). */
 HOST_EXPORT(wdt) uint32_t h_wdt(uint32_t i) {
   switch (i) {
     case 0: return wdt.inten;
@@ -953,6 +981,7 @@ HOST_EXPORT(wdt) uint32_t h_wdt(uint32_t i) {
     case 8: return wdt.resets;
     case 9: return (uint32_t)(wdt.last_clear_us / 1000u);
     case 10: return (uint32_t)(wdt.reset_us / 1000u);
+    case 12: return (uint32_t)(wdt.max_run_us / 1000u);
     default: return (uint32_t)wdt.count_h;
   }
 }
@@ -999,6 +1028,7 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
     case 37: return ch2_events;
     case 38: return (uint32_t)irq[INT_AON_PROG0].constructed | (uint32_t)irq[INT_AON_PROG0].enabled << 1 |
                     (uint32_t)irq[INT_AON_PROG0].pending << 2;
+    case 39: return jtag_pd;
     default: return 0;
   }
 }

@@ -7,7 +7,9 @@
 //   for (;;) { const probe_action_t *a = probe_step(&core, &ev); ev = platform_execute(a); }
 //
 // Time is a free-running 32-bit microsecond counter that wraps; all comparisons use
-// signed differences, so intervals must stay below 2^31 us (35 minutes).
+// signed differences, so intervals must stay below 2^31 us (35 minutes). The times measured
+// from the boot (trial_confirm_us, boot_hello_us) are latched before that reach: the
+// platform keeps them within 2140 s.
 #ifndef PROBE_CORE_H
 #define PROBE_CORE_H
 
@@ -77,9 +79,10 @@ typedef struct {
   uint32_t trigger_slow_us;        /* the edge (0: none), then heartbeats with CONTACT */
   uint32_t release_debounce_us;
   uint32_t released_repeats;
-  uint32_t trial_confirm_us;       /* trial still unconfirmed this long after boot -> reset;
-                                      waits while the contact is closed or RELEASED /
-                                      OTA_RESULT repeats are pending */
+  uint32_t trial_confirm_us;       /* trial still unconfirmed this long after boot -> reset (the
+                                      end of a never-confirm trial); waits while the contact is
+                                      closed or RELEASED / OTA_RESULT repeats are pending, at
+                                      most trial_hold_us for a closure (0 = no limit) */
   uint32_t led_period_us;          /* blink period while active and the contact is open */
   uint32_t led_period_closed_us;   /* blink period while the contact is closed */
   uint32_t battery_period_us;      /* how often to re-read the battery */
@@ -91,7 +94,21 @@ typedef struct {
                                       then the normal flashes return while it stays set (a
                                       forgotten service page keeps the station in service
                                       mode); 0 = as long as the flag is set */
+  /* Platform settings, never remote (not in the station's parameter table). */
+  uint32_t boot_hello_us;          /* boot HELLO phase: from the first-link timeout until this
+                                      long after boot, while no station has replied, a HELLO
+                                      about every boot_hello_period_us (+- boot_hello_jitter_us)
+                                      instead of the check-in and sniff; 0 = off */
+  uint32_t boot_hello_period_us;
+  uint32_t boot_hello_jitter_us;   /* at most half the period */
+  uint32_t trial_defer_us;         /* 0 = a trial is confirmed by the first station reply; else
+                                      only by one from this long after boot until
+                                      trial_confirm_us; PROBE_TRIAL_NEVER = never */
+  uint32_t trial_hold_us;          /* see trial_confirm_us; 0 = the reset waits without limit */
 } probe_config_t;
+
+/* trial_defer_us: never confirm this trial image (the bootloader's trial cap rolls it back). */
+#define PROBE_TRIAL_NEVER 0xFFFFFFFFu
 
 void probe_default_config(probe_config_t *cfg);
 
@@ -216,11 +233,18 @@ typedef struct {
   bool booted;             /* no station reply since reset */
   bool awake;              /* an AWAKE directive runs until awake_end_us */
   uint8_t reboot_cause;    /* PROBE_REBOOT_*: why reboot_pending / the trial expiry asked for the reset */
+  bool hello_on;           /* the boot HELLO phase may still start or run (latched off) */
+  bool hello_slow;         /* it runs: a HELLO about every boot_hello_period_us */
+  uint32_t rng;            /* xorshift32 state of the boot HELLO jitter */
+  uint32_t trial_exp_us;   /* when trial_expired latched (the closure wait starts) */
 } probe_core_t;
 
 /* Why the core calls probe_platform_t.reboot (probe_reboot_cause): the platform records it
-   before the reset (journal). The first reason that set reboot_pending stays. */
-enum { PROBE_REBOOT_NONE = 0, PROBE_REBOOT_OTA, PROBE_REBOOT_RESET, PROBE_REBOOT_TRIAL };
+   before the reset (journal). The first reason that set reboot_pending stays. TRIAL: a trial
+   still unconfirmed at trial_confirm_us; TRIAL_END: the planned end of a never-confirm trial;
+   TRIAL_CUT: either, after waiting trial_hold_us for a closure to end. */
+enum { PROBE_REBOOT_NONE = 0, PROBE_REBOOT_OTA, PROBE_REBOOT_RESET, PROBE_REBOOT_TRIAL, PROBE_REBOOT_TRIAL_END = 4,
+       PROBE_REBOOT_TRIAL_CUT = 5 };
 
 /* Initialises the core. Reads the running image header (through plat->flash and
    id->running_slot) for fw_version, seq and the trial state (pending && !confirmed). */
@@ -249,6 +273,9 @@ bool probe_awake(const probe_core_t *c, uint32_t *end_us);
    finished, the station's RESET directive or the expiry of a trial image. Read by the platform
    inside reboot(). */
 uint8_t probe_reboot_cause(const probe_core_t *c);
+/* The boot HELLO phase runs (probe_config_t.boot_hello_us): no station reply yet, a HELLO about
+   every second. */
+bool probe_boot_hello(const probe_core_t *c);
 
 #ifdef __cplusplus
 }

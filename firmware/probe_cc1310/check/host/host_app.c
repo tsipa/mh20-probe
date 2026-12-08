@@ -1,11 +1,14 @@
 /* HOST TEST ONLY. app/main.c compiled for the host model (host_model.c), with exports that
    drive it from tests/verify_mkimage.py: whole loop steps (app_init, app_step) and single
-   platform functions. Built several times by the test: with the default options (bring-up
-   mode), with BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0 (and more), with BOARD_BRINGUP=0
-   (the field configuration), with BOARD_BRINGUP=0 BOARD_BOOT_AWAKE_MS=0 (no debug window:
-   only the AWAKE directive holds the power constraints), with BOARD_CONTACT_SIM=1 (the
-   contact simulator and its SIM directive) and with the bench test variants
-   (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP).
+   platform functions. Built several times by the test: with the bring-up options and the boot
+   HELLO phase off (BOARD_BOOT_HELLO_S=0: the version 11 behaviour, golden digests), with the
+   real default options (boot HELLO phase 130 s), with BOARD_DEBUG_UART=1
+   BOARD_EDGE_RTC_CAPTURE=0 (and more), with BOARD_BRINGUP=0 (the field configuration), with
+   BOARD_BRINGUP=0 BOARD_BOOT_AWAKE_MS=0 (no debug window: only the AWAKE directive holds the
+   power constraints), with BOARD_CONTACT_SIM=1 (the contact simulator and its SIM directive),
+   with the bench test variants (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP), with power modes 0
+   and 1 (also without a window), an uncapped window, and deferred / never-confirm trials
+   (BOARD_TRIAL_CONFIRM_S, BOARD_TRIAL_EXPIRE_S).
    The journal (.noinit on the target) is an ordinary variable here; its address and size are
    exported, so the test models SRAM kept across a reset by writing the previous instance's
    bytes into the next one before app_init. The stack window the firmware paints is an array. */
@@ -43,9 +46,11 @@ HOST_EXPORT(ev) uint32_t h_ev_get(uint32_t i) {
   }
 }
 HOST_EXPORT(mode) uint32_t h_mode(void) { return (uint32_t)probe_mode(&core); }
-/* Stay-awake state: 0 an AWAKE runs (probe_awake), 1 the constraints are held (boot_awake),
-   2 the debug window after start is open, 3 the core's AWAKE end (us), 4 the last directive
-   (dir_id | dir_res << 8 | dir_det << 16), 5 linked. */
+/* Stay-awake state: 0 an AWAKE runs (probe_awake), 1 the window or an AWAKE holds the constraints
+   (boot_awake), 2 the debug window after start is open, 3 the core's AWAKE end (us), 4 the last
+   directive (dir_id | dir_res << 8 | dir_det << 16), 5 linked, 6 DISALLOW_STANDBY held by the
+   window, an AWAKE or the power mode (stby_held), 7 the same for DISALLOW_IDLE (idle_held), 8 the
+   boot HELLO phase runs (probe_boot_hello), 9 a trial image (probe_trial). */
 HOST_EXPORT(awake_state) uint32_t h_awake_state(uint32_t i) {
   uint32_t end = 0;
   const bool on = probe_awake(&core, &end);
@@ -55,6 +60,10 @@ HOST_EXPORT(awake_state) uint32_t h_awake_state(uint32_t i) {
     case 2: return boot_window;
     case 3: return end;
     case 4: return core.dir_id | (uint32_t)core.dir_res << 8 | (uint32_t)core.dir_det << 16;
+    case 6: return stby_held;
+    case 7: return idle_held;
+    case 8: return probe_boot_hello(&core);
+    case 9: return probe_trial(&core);
     default: return probe_linked(&core);
   }
 }

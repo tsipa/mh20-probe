@@ -23,7 +23,9 @@
 //    guards of main.c, and the bootloader (pimg_select_boot, rejected / trial bits) on
 //    every reset. An image whose build id starts with "deaf" (receiver broken), "mute"
 //    (radio broken) or "txbr" (transmitter broken, receiver working) models a bad update
-//    that must never confirm.
+//    that must never confirm. Build options of an image by its build id as well: "t060" a
+//    deferred trial confirmation (T = 60 s), "n150" a never-confirm trial (E = 150 s);
+//    probe_hello_default() sets the boot HELLO phase for every image.
 //  - Station platform, as station.ino and StationRadio (Cc1101Packet.h): sync() on a sync
 //    word, every packet fed with its own end time a processing delay after its end, a reply
 //    dropped (txDone()) if the radio task decides it after Action::replyBy and otherwise
@@ -239,6 +241,7 @@ struct ProbeSim {
   uint32_t dropped_dirs;    // P_PROBE_PROTO1/3: DIRECTIVE frames the old image dropped
 } P;
 uint8_t flash[PIMG_FLASH_SIZE];
+uint32_t hello_default_us;  // probe_config_t.boot_hello_us of every image (probe_hello_default)
 
 int f_erase(void *, uint32_t addr) {
   ++P.erases;
@@ -399,6 +402,15 @@ void probe_boot(T t) {
   P.ident.probe_id = param[P_PROBE_ID]; P.ident.running_slot = r.slot; P.ident.reset_reason = P.next_reason;
   P.cfg_seen = 0;
   probe_default_config(&P.cfg);
+  // Build options of the image (app/main.c app_init() mapping), chosen by its build id: "t060" a
+  // deferred trial (T = 60 s, expiry 180 s), "n150" a never-confirm trial (E = 150 s), both with the
+  // 60 s closure bound; the boot HELLO phase of every image from probe_hello_default().
+  P.cfg.boot_hello_us = hello_default_us;
+  if (id[0] == 't' && id[1] == '0' && id[2] == '6' && id[3] == '0') {
+    P.cfg.trial_defer_us = 60000000u; P.cfg.trial_confirm_us = 180000000u; P.cfg.trial_hold_us = 60000000u;
+  } else if (id[0] == 'n' && id[1] == '1' && id[2] == '5' && id[3] == '0') {
+    P.cfg.trial_defer_us = PROBE_TRIAL_NEVER; P.cfg.trial_confirm_us = 150000000u; P.cfg.trial_hold_us = 60000000u;
+  }
   P.plat.ctx = nullptr; P.plat.flash = flash; P.plat.flash_erase = f_erase; P.plat.flash_program = f_program;
   P.plat.battery_mv = f_battery; P.plat.reboot = f_reboot;
   probe_init(&P.core, &P.cfg, &P.plat, &P.ident);
@@ -852,6 +864,7 @@ void reset() {
   param[P_ST_LOOP] = 1000;  // loop(): a pass plus delay(1)
   memset(&P, 0, sizeof P);
   P.tx = P.rx_lock = -1;
+  hello_default_us = 0;
   S.powered = false; S.gen = S.poll_gen = 0; S.tx = S.rx_lock = -1; S.transmitting = false;
   S.nvs_paired = false; S.nvs_id = S.nvs_latency = 0; S.out_bits = 4; S.calibrations = 0;
   S.syncs = S.cal_scheduled = S.cal_skipped = S.flushes = S.late_replies = 0;
@@ -983,6 +996,11 @@ EXPORT(probe_cfg_word) unsigned probe_cfg_word(unsigned i) {
 EXPORT(station_nvs_cfg) void station_nvs_cfg(unsigned field, unsigned value) {
   if (field < LINK_CFG_N) S.nvs_cfg.set(field, (uint16_t)value);
 }
+// The boot HELLO phase (probe_config_t.boot_hello_us) of every image booted from now on (0 = off,
+// the default; see probe_boot()).
+EXPORT(probe_hello_default) void probe_hello_default(unsigned us) { hello_default_us = us; }
+// The boot HELLO phase runs.
+EXPORT(probe_boot_hello) unsigned probe_boot_hello_now() { return P.powered && P.alive && probe_boot_hello(&P.core); }
 // Commands to the second station (P_ST2).
 EXPORT(station2_cmd) unsigned station2_cmd(unsigned code, unsigned arg) {
   return param[P_ST2] ? S2.link.apply((StationLink::Command)code, arg) : 0xFFu;

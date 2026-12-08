@@ -60,6 +60,18 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      `BOARD_BOOT_AWAKE_MS=2147483u`); these must fail to compile: `BOARD_TEST_RESETS` without the
      event log (`BOARD_BRINGUP=0`) or with a window under 70 s, `BOARD_TEST_CLOCKP_DROP` with the
      default 120 s window, and both together;
+   - the debug window past the old 32-bit cap (`BOARD_BOOT_AWAKE_MS=2147484u` and
+     `=4294967295u`; `4294967296` must fail);
+   - `BOARD_POWER_MODE=0` and `=1`, each also without a window (`BOARD_BOOT_AWAKE_MS=0`) and with
+     `BOARD_BRINGUP=0`; `=3` must fail;
+   - `BOARD_TRIAL_CONFIRM_S=300`, `=1800`, `=2020` (also with `BOARD_BRINGUP=0`) and `=NEVER`
+     with `BOARD_TRIAL_EXPIRE_S=600` or `=2140` (also with `BOARD_BRINGUP=0`); these must fail:
+     `=2021`, `NEVER` without `BOARD_TRIAL_EXPIRE_S` or with `=0` or `=2141`,
+     `BOARD_TRIAL_EXPIRE_S` without `NEVER`, and a misspelt `NEVR` (with and without
+     `BOARD_TRIAL_EXPIRE_S`);
+   - `BOARD_BOOT_HELLO_S=0`, `=120` (also with `BOARD_BRINGUP=0`) and `=2000`; `=2001` must fail;
+   - the bench option sets of the plan: power mode 0 with the boot HELLO phase of 130 s, power
+     mode 1 with it and the contact simulator, power mode 0 with a never-confirm trial;
    - `BOARD_TX_POWER_DBM=14` and `=0`;
    - `BOARD_RF_FRONTEND_MODE=1 BOARD_RF_BIAS_MODE=0`: `app/smartrf_settings.c` is compiled
      to an object, and `mkimage.py dump --rf-frontend 1 --rf-bias 0` must find the setup
@@ -223,6 +235,10 @@ Further model features:
   interrupts masked, the exit after the event flag of the wake-up source is set (RTC channel 0
   for a ClockP timeout, 2 for the guard; a contact edge set channel 1 by its capture).
   `Power_getConstraintMask()` reports the constraints held.
+- **Test instruments (no model time).** A constraint event log (`cons_log_n`, `cons_log`): every
+  change of a constraint between not held and held, with its time, for the first 256 changes (the
+  radio waits' `DISALLOW_IDLE` on top of a held one is no change). The watchdog's longest counted
+  time without a feed (`wdt(12)`, restarted by `wdt_max_clear`). The JTAG power domain (`stat(39)`).
 - **Interrupts and the guard model.** `HwiP_construct` (with `enableInt`), `HwiP_post`,
   `HwiP_clearInterrupt` and `HwiP_enableInterrupt` keep an enabled and a pending bit per
   interrupt. With `set_guard_model` on, RTC channel 2 produces events in continuous mode (the
@@ -246,6 +262,23 @@ The tests prove the platform logic against this model:
 - the watchdog configuration, its feeding and reset timing, including the debug window after
   start (both power constraints held, sleeps fed in 1 s chunks, released after 120 s in the
   default bring-up build, 30 s with `BOARD_BRINGUP=0`);
+- version 11 equivalence: golden digests of seven scenarios recorded from the version 11
+  firmware (every TX and RX window, halt, standby and idle time, watchdog feeds, constraints and
+  their event log, statistics, UART log, journal), which the builds with power mode 2, the trial
+  confirmed at the first reply and no boot HELLO phase must reproduce;
+- power modes 0 and 1 (`BOARD_POWER_MODE`): the constraints held for good (or only standby),
+  no standby and no TI idle (or TI idle only), the watchdog fed in 1 s chunks (the longest
+  watchdog-counted time without a feed, `wdt(12)`), the JTAG domain left on, also without a
+  window; the uncapped window (2400 s, past the old 2147.5 s cap);
+- deferred and never-confirm trials (`BOARD_TRIAL_CONFIRM_S`, `BOARD_TRIAL_EXPIRE_S`): the boot
+  and confirmation lines, the planned resets and their journal causes (trial-expiry, trial-end,
+  trial-cut), and the bootloader's cap of 3 trial boots end to end (bootloader and application
+  instances in turn, flash and journal kept);
+- the boot HELLO phase (`BOARD_BOOT_HELLO_S`, the default build): the HELLO timing, its log
+  lines, WFI in the window and standby between the HELLOs after it, linking, a closure in it, a
+  station's SLEEP ending it; and with the plan's bench option sets: power modes 0 and 1 (every
+  sleep of the phase chunked to 1 s and fed, also after the window; the constraints and ring
+  `pwr` bits per mode) and 120 s (the phase ending with the window);
 - the station's stay-awake directive (both constraints held past the window until it ends,
   released once, also with `BOARD_BOOT_AWAKE_MS=0`) and the SIM directive with
   `BOARD_CONTACT_SIM=1` (stop, select, resume, unknown scenario);

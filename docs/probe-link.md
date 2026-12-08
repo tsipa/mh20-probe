@@ -22,8 +22,8 @@ If this text and the headers disagree, the headers win and this text must be fix
 | Active, contact open | HEARTBEAT with the contact state at 10 Hz. Every 5th one opens a 3 ms reply window. | Answers each reply window (ACK, SLEEP, OTA_OFFER or DIRECTIVE). READY is high, except under `probe hold`, `probe sleep`, during an update, after a late trip (see [Timing budget](#timing-budget)) or while the probe does not run the station's parameters (PROBE_SETUP). |
 | Contact closes | Sends TRIGGERED at once, 5 back to back (about 19 ms), then 10 Hz heartbeats with CONTACT set. | Trips on the first TRIGGERED (or on any frame with CONTACT set, or a new trig_count). |
 | Contact opens | After 2 ms of stable open, sends RELEASED 3 times, then 10 Hz heartbeats. | Clears the trip (after a late trip READY and the loop stay off until 2 minutes after the release). |
-| Off | SLEEP command, or no station reply for 30 s (3 s right after a wake), puts it back to sleep; on its own only after one check-in. Every sleep entry restores the compiled parameters. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
-| Check-in | Before it sleeps on its own (link timeout, first-link timeout, end of a stay-awake) it sends its normal frame with a reply window and its status ("anything for me?") and obeys the answer: ACK stays, SLEEP sleeps, a directive or OTA_OFFER is done. No answer: sleep as before. After every boot or wake the HELLO is the check-in. | Answers it like any reply window; pending directives first. |
+| Off | SLEEP command, or no station reply for 30 s (3 s right after a wake or boot; after a boot with the boot HELLO phase on, its end, 130 s by default), puts it back to sleep; on its own only after one check-in. Every sleep entry restores the compiled parameters. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
+| Check-in | Before it sleeps on its own (link timeout, first-link timeout or, after a boot with the boot HELLO phase on, the end of that phase, end of a stay-awake) it sends its normal frame with a reply window and its status ("anything for me?") and obeys the answer: ACK stays, SLEEP sleeps, a directive or OTA_OFFER is done. No answer: sleep as before. After every boot or wake the HELLO is the check-in. | Answers it like any reply window; pending directives first. |
 | Remote parameters | Runs the station's parameter set from RAM (never flash) after one CONFIG frame; any reset or sleep entry returns to the compiled defaults. A set that breaks the link is dropped within 30 s. | Keeps the operator's desired set in NVS (`probe config ...`) and sends it in one frame when the probe reports another set. READY is low until the probe reports it. |
 | Directives | `probe reset` (reboots when the contact is open), `probe awake <s>` (no sleep, no standby, up to 30 minutes), `probe sim` (rig images). Each result goes back in the probe's next status. | One-shot commands, resent at most 6 times, dropped after 2 minutes. |
 | Service mode | Contact held closed for 60 s (a long trip for the machine). From the next ACK on it blinks fast (100 ms on, 100 ms off) for 2 minutes, then flashes as usual again; everything else is unchanged. | Turns its Wi-Fi service mode on and sets LINK_R_SERVICE in its ACKs. READY, outputs and waking as usual. Wi-Fi off again after 10 minutes without a web request. |
@@ -302,13 +302,32 @@ therefore links at once. After an OTA reboot, this is also how the station sees 
 version. If the contact is closed at reset, or when a WAKE activates the probe, TRIGGERED
 goes first (see above) and HELLO takes the first CONTACT heartbeat slot, 100 ms later.
 
+**Boot HELLO phase.** After a reset only (not after a WAKE), while no station has replied, the
+first-link timeout does not end in a check-in and sniff: from it until `boot_hello_us` after the
+boot (the platform's `BOARD_BOOT_HELLO_S`, 130 s by default, 0 = off) the probe sends one HELLO
+with ACKWIN about every 1 s (+- 100 ms, a jitter seeded with the probe id, so its HELLOs do not
+keep meeting the WAKE cycle of a station that comes up later, or another probe's HELLOs), each
+with its normal 3 ms reply window, the BOOT flag in the tail and the 1 Hz flash; the contact
+stays armed between them. The first 3 s (a HELLO every 100 ms) are unchanged, and the slot at the
+first-link timeout is a plain HELLO; the slot at the end of the phase is the check-in, and
+unanswered the probe sniffs as before. A station switched on during the phase links within
+about a second (READY within 3.8 s in the co-simulation, worst of 24 power-up phases). The phase
+ends for good at the first station reply of any kind (the next HEARTBEAT follows within 100 ms of
+it, well inside the station's 350 ms READY timeout; SLEEP sniffs) or at its end, latched before
+the 2^31 us reach of a clock difference, so a link loss or a WAKE later never starts it again.
+Closures are handled exactly as at any other time (their CONTACT heartbeats are HELLOs on the
+slow cadence, and a closure across the end moves the check-in), a trial image still resets on
+time (the slots never pass its expiry), and the debug window is independent of it.
+
 **ACTIVE (contact open).**
 
 - HEARTBEAT every 100 ms. On every 5th heartbeat ACKWIN is set and the probe listens for
   3 ms after the frame ends.
 - A station reply refreshes the link (LINKED flag). The link timeout is 30 s, or 3 s before
   the first station reply after boot or WAKE. When it expires, the probe checks in (below),
-  then returns to SNIFF.
+  then returns to SNIFF. After a boot with the boot HELLO phase on (the default), the 3 s
+  timeout starts that phase instead, and the check-in comes at its end (see "Boot HELLO phase"
+  above).
 - In a reply window the probe accepts:
   - ACK: link refresh, the service flag (see below) and LINK_R_QUERY (report the status
     tail). A WAKE is ignored while active.
@@ -331,8 +350,10 @@ answers it and is handled as usual: ACK keeps the probe linked for another link 
 sniffs at once, a DIRECTIVE or OTA_OFFER is carried out. An RX timeout, a WAKE, a foreign or bad
 frame: the next step sniffs, exactly as before. A new closure clears the check-in (it moves the
 deadline) and takes the normal TRIGGERED path; a later deadline asks again. This covers the link
-timeout, the first-link timeout (the 31st HELLO after a boot or WAKE carries CHECKIN) and the
-end of a stay-awake; after every boot and wake the HELLO itself is the question (BOOT flag
+timeout, the first-link timeout (the 31st HELLO after a WAKE, or after a boot with the boot HELLO
+phase off, carries CHECKIN), the end of the boot HELLO phase (after a boot with it on, the
+first-link timeout starts the phase instead and the HELLO at `boot_hello_us` carries CHECKIN;
+see "Boot HELLO phase" above) and the end of a stay-awake; after every boot and wake the HELLO itself is the question (BOOT flag
 until the first reply). SLEEP is not followed by a second check-in: it only comes in a reply
 window opened by a probe frame, so that frame was the question, and the station puts pending
 one-shot directives before SLEEP. Cost: one frame and one 3 ms window per sleep entry the probe
@@ -395,6 +416,20 @@ TRIAL in its flags. On the first station reply (not a WAKE) it writes `confirmed
 own header. If it is still unconfirmed 120 s after boot, it resets, and the bootloader
 counts one trial. The reset waits while the contact is closed or RELEASED / OTA_RESULT
 repeats are pending, so it never hides a closure or its release from the station.
+Two bench variants (the platform's `BOARD_TRIAL_CONFIRM_S`, core `trial_defer_us`):
+
+- *Deferred*, T s: replies before T link and refresh the link but do not confirm (no flash
+  write, TRIAL stays); a reply from T s until T + 120 s confirms (it is 0 s old, so "a station
+  reply within the last 10 s" holds by construction); at T + 120 s the image resets.
+- *Never confirmed*, with an expiry E: no reply confirms, nothing is written, the image resets at
+  E s, so the bootloader's cap of 3 trial boots returns to the confirmed image after about
+  3 x E s (the rollback proof).
+
+In both the reset waits for a closure at most 60 s after the expiry (`trial_hold_us`), then cuts
+it: a broken NC wire reads as a permanent touch and must not keep an unconfirmed image running.
+The planned reboot causes (expiry, end, cut) are recorded in the probe's journal. The station
+sends no directive to a TRIAL frame, and the probe answers CONFIG, DEFAULTS, SIM and an OTA_OFFER
+with BUSY on a trial.
 
 **Watchdog.** The application runs the CC13x0 watchdog: reload 2 s, reset on the second
 time-out, so a hang resets the probe 4 s after the last feed. It is fed once per main-loop
@@ -405,8 +440,14 @@ a probe stuck in standby is not caught; for an unconfirmed image the 120 s trial
 covers that only while its timer still works. The bootloader starts the watchdog before it
 jumps to a trial image, so a trial image that hangs, even before its own `main()`, resets
 and uses up one trial per hang. This covers hangs before the image's first station reply:
-that reply confirms the image, and after it a hang only resets the probe, with no rollback.
-A confirmed image is started without it and arms it in `main()`. Details: [firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md).
+that reply confirms the image (with the default `BOARD_TRIAL_CONFIRM_S=0`), and after it a hang
+only resets the probe, with no rollback. A deferred trial confirms only at a reply from T s, so
+hangs until then are rolled back too; a never-confirm trial is always rolled back.
+A confirmed image is started without it and arms it in `main()`. The bench power modes
+(`BOARD_POWER_MODE` 0: WFI only, 1: TI idle, never standby; 2: standby, the default) keep standby
+off after the debug window as well; their sleeps are chunked to at most 1 s and fed for good, so
+the watchdog catches every hang there, and the JTAG power domain is switched off only where
+standby becomes allowed (mode 2). Details: [firmware/probe_cc1310/README.md](../firmware/probe_cc1310/README.md).
 
 **Reset reason.** HELLO carries `reset_reason` = `SysCtrlResetSourceGet()`:
 
@@ -563,6 +604,7 @@ from the CC1310 datasheet scaled to the Ebyte figures (RX 9 mA, TX 32 mA at 14 d
 | Check-in before a sleep the probe starts itself (one 4.8 ms frame and a 3 ms window) | about 0.13 mAs (0.036 uAh), about one minute of sniff; nothing on SLEEP |
 | Parameter push per wake with a desired set that is not the defaults (HELLO tail, CONFIG instead of an ACK, forced window, report tail, confirm tail) | about 0.14 mAs (0.04 uAh); the co-simulation measures 0.11 mAs per wake |
 | Stay-awake (`probe awake`), worst case 1800 s with the station gone (ACTIVE, WFI instead of standby, a HELLO every slot) | about 1.5 mAh per command (0.15 % of a CR2477) |
+| Boot HELLO phase (`BOARD_BOOT_HELLO_S`, 130 s), after a reset with no station reply: about 127 HELLOs, each 5.76 ms of TX with the status tail, radio start-up, a 3 ms window and the 1 Hz flash (about 0.17 mAs each), standby between them | about 22 mAs (0.006 mAh) per boot, against 0.13 mAs for the one check-in without it; continuous (about 0.17 mA) only in a reset loop whose boots all end within the phase |
 
 Steady ACTIVE costs nothing more with protocol 4: tails go out only with a report or a check-in.
 
@@ -973,8 +1015,9 @@ select or a reset; select and resume start touches after the usual 3 s pause.
 
 1. A sleeping probe always runs the compiled sniff timing (never remote, and the set reverts at
    every sniff entry): a WAKE reaches it within 60 s, unless the operator chose `probe sleep`.
-2. An active probe opens a reply window at least every 500 ms, and in every slot while unlinked.
-   None of that is remote, so DEFAULTS, RESET and AWAKE reach it while the station hears it.
+2. An active probe opens a reply window at least every 500 ms, and in every slot while unlinked
+   (about every 1 s during the boot HELLO phase). None of that is remote, so DEFAULTS, RESET and
+   AWAKE reach it while the station hears it.
 3. If the station cannot reach an active probe, the link times out within 300 s (30 s on
    probation, at most 1800 s under AWAKE); then one check-in, then sniff with the defaults:
    point 1.
@@ -990,12 +1033,12 @@ select or a reset; select and resume start touches after the usual 3 s pause.
 | F4 | Set that crashes or resets the probe | Defaults after the reset. A HELLO with BOOT (not power-on) within 10 minutes of the set taking effect is a strike; 2 strikes give FAILED(RESTART). |
 | F5 | Half-applied set | Impossible: the whole block is validated, then taken in one assignment; RAM only. |
 | F6 | Bad station NVS blob | Magic, layout, reserved bytes and ranges are checked: defaults and a message. NVS writes are atomic per key. |
-| F7 | Stuck awake, draining the battery | link_timeout at most 300 s; AWAKE at most 1800 s and ending on its own, also unlinked; first-link 3 s fixed; a check-in is one frame; OTA bounded by its retry limit; the trial reset. Station pushes are bounded. |
+| F7 | Stuck awake, draining the battery | link_timeout at most 300 s; AWAKE at most 1800 s and ending on its own, also unlinked; first-link 3 s fixed; the boot HELLO phase compiled (at most 2000 s, a HELLO about every second, after a reset only, latched off; about 22 mAs per boot at 130 s, see "Power estimate"); a check-in is one frame; OTA bounded by its retry limit; the trial reset (its closure wait bounded at 60 s for deferred and never-confirm trials). Station pushes are bounded. |
 | F8 | Stuck in sniff | Sniff timing is never remote; revert at every entry; WAKE within 60 s; `probe wake` ends `probe sleep`, `probe awake <s>` wakes the probe for that time. A stalled standby timer is caught by the ClockP guard (RTC channel 2). |
 | F9 | Missed check-in (frame or answer lost) | Sniff as before; the station wakes it within 60 s; that HELLO is the next check-in; pending one-shots wait (dropped after 120 s). |
-| F10 | Hung firmware (outside the protocol) | Busy hang: the watchdog (4 s), which counts in WFI; stay-awake and debug sleeps are chunked with feeds. Standby hang: the ClockP guard. A new image: bootloader watchdog, 3 trials, 120 s trial reset. After any reset: F4 / F22. |
+| F10 | Hung firmware (outside the protocol) | Busy hang: the watchdog (4 s), which counts in WFI and TI idle; stay-awake, debug and power mode 0/1 sleeps are chunked with feeds (modes 0 and 1 have no standby, so the watchdog catches every hang). Standby hang (mode 2): the ClockP guard. A new image: bootloader watchdog, 3 trials, 120 s trial reset (T + 120 s or E for deferred and never-confirm trials). After any reset: F4 / F22. |
 | F11 | Failed or interrupted OTA | Unchanged A/B slots, CRC, trial and rollback. No directive during OTA (OTA and TRIAL flags, transfer and verdict states at the station; BUSY at the probe). The reboot gives the defaults; the push follows the verdict; the station's own update reboot is no strike. |
-| F12 | Unconfirmed trial image | No directive to a TRIAL frame: the trial is confirmed by a plain ACK as before; trial confirmation is not remote; a trial that cannot answer rolls back. |
+| F12 | Unconfirmed trial image | No directive to a TRIAL frame: the trial is confirmed by a plain ACK as before; trial confirmation is not remote (a deferred or never-confirm trial is a build option); a trial that cannot answer rolls back. A deferred trial keeps the station in OTA_VERIFY (READY low) for T s; `probe update off` ends that wait. A never-confirm trial ends with the station reporting the update failed (old version) after the rollback: the expected result. |
 | F13 | Station restart | The probe keeps its RAM set (or sniffs and reverts if the restart outlasts its link timeout). The station reads the desired set from NVS, learns the probe's state with QUERY (about 1 s, READY held), seeds its ids. Match: nothing sent; mismatch: a push. A LINK_LOST it did not watch is ignored, so at most one more attempt per station boot. |
 | F14 | Two stations paired to one probe | Each one hears the other's replies to the probe whenever it missed the probe frame itself (we never hear our own transmissions), and may see its set replaced: two such pieces of evidence within 10 minutes give CONFLICT (READY low, no pushes, a message to pair one station), also with equal desired sets, because the other station's replies can clear the probe's pending report before this one hears the tail, so its view could be stale. The co-simulation shows CONFLICT on both stations and a handful of pushes per station, all within the first minute. |
 | F15 | Protocol mismatch | The matrix above: DIRECTIVE only after a tail, QUERY ignored by protocol 2/3 and never sent to protocol 1, older stations decode tolerantly and never send DIRECTIVE, another layout gets no CONFIG. |
@@ -1090,7 +1133,8 @@ OK it resets only once they and the release are out. READY is low
    cycle restarts it. Reprogram it over JTAG.
 
 Recovery from a bad image takes at most three trials, about 6 minutes, after which the
-previous image runs again. A trial image must hear a station reply to confirm, so this also
+previous image runs again (3 x (T + 120) s for a deferred trial, 3 x E s for a never-confirm
+one, plus at most 60 s per trial when a closure holds the reset). A trial image must hear a station reply to confirm, so this also
 covers an image whose transmitter does not work (the station never hears it, although the
 image still hears the station's WAKEs), one whose receiver does not work, and one that
 hangs before its first station reply (the watchdog resets it, one trial per hang). The
@@ -1153,6 +1197,17 @@ The host tests (`scripts/test.py`) cover the following:
   protocol 1 / 3 probes, a protocol 4 probe with an older station); the platform (`app/main.c` on the host model: the
   stay-awake holds both power constraints past the debug window and releases them once, also in
   the field build and without a debug window; the SIM directive drives the contact simulator).
+- version 12 (power modes, trial variants, boot HELLO phase): the probe core (deferred and
+  never-confirm trials, the 60 s closure bound, the bootloader's trial cap, the boot HELLO phase
+  with its jitter, linking, closures, latching and a trial expiry inside it, across the clock
+  wrap); the platform on the host model (golden digests that prove power mode 2 with the default
+  trial and no HELLO phase is version 11 exactly; modes 0 and 1 with the watchdog fed in 1 s
+  chunks; the uncapped window; the trial lines, resets and journal causes; the trial cap end to
+  end through the bootloader; the HELLO phase of the default build and of the bench option sets:
+  power modes 0 and 1, 120 s); the co-simulation (an update with a deferred image and `probe update
+  off`, rollbacks of deferred and never-confirm images with the station gone or linked and with a
+  stuck contact, the rollbacks of broken and never-confirm images also with the boot HELLO phase
+  in every trial, a station powered up during and after the HELLO phase).
 
 READY drops after 350 ms without a valid frame, which is 3 lost heartbeats in a row. At 10 %
 random frame loss the co-simulation shows such a dropout about once per 100 s. The real

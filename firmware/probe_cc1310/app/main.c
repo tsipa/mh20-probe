@@ -10,7 +10,9 @@
 //   - timer (ClockP callback): clk_fired.
 // The watchdog (board/wdt_ops.h) is fed once per loop step and around flash erases, so a
 // hang anywhere in a step (a driver spinning, a wait that never ends) resets the chip; an
-// unconfirmed image then uses up one bootloader trial.
+// unconfirmed image then uses up one bootloader trial. Whenever standby is not allowed (the
+// debug window, an AWAKE, power modes 0 and 1) the sleeps are chunked to at most 1 s and fed
+// as well, since WFI and TI's idle mode count for the watchdog (see "Sleep" below).
 // Diagnostics that cost no timing: a journal in SRAM that survives resets (boot count, raw
 // reset registers, the cause of a planned reset) with a post-mortem ring of the last sleeps,
 // standbys and guard events, printed at the next boot; statistics printed every 60 s inside a
@@ -21,7 +23,8 @@
 // sleep cannot be missed: the pending interrupt ends the WFI immediately.
 //
 // Time is a free-running 32-bit microsecond count derived from the AON RTC (resolution
-// 30.5 us), wrapping every 71.6 minutes; all comparisons use signed differences. The RTC runs
+// 30.5 us), wrapping every 71.6 minutes; all comparisons use signed differences (the end of
+// the debug window, which may lie further ahead, is a 64-bit uptime: now_us64()). The RTC runs
 // from SCLK_LF: on the E70 board the RC oscillator RCOSC_LF, whose rate the power driver
 // corrects at every radio start-up (board.c). Radio windows and air times are timed by the
 // radio timer (24 MHz crystal), not by the RTC. Error budget: README.md, "LF clock".
@@ -108,6 +111,21 @@ extern const uint8_t __slot_base[];
    in the measurement is normal). */
 #define TX_LATE_LOG_US     40u
 
+/* Trial confirmation (board.h, BOARD_TRIAL_CONFIRM_S): the expiry in s after boot (120 s, T + 120 s,
+   or E for a never-confirm trial) and the core settings (app_init()). Every time the core measures
+   from the boot stays within the 2^31 us reach of a clock difference (2140 s with margin). */
+#define APP_TRIAL_EXPIRE_S (BOARD_TRIAL_NEVER ? (uint32_t)BOARD_TRIAL_NEVER_S \
+                                              : (uint32_t)BOARD_TRIAL_DEFER_S + LINK_TRIAL_CONFIRM_US / 1000000u)
+typedef char trial_defer_check[BOARD_TRIAL_DEFER_S <= 2020 ? 1 : -1];  /* also: a misspelt NEVER does not compile */
+typedef char trial_reach_check[(BOARD_TRIAL_NEVER ? (uint64_t)BOARD_TRIAL_NEVER_S * 1000000u
+                                                  : (uint64_t)BOARD_TRIAL_DEFER_S * 1000000u + LINK_TRIAL_CONFIRM_US)
+                               <= 2140000000u ? 1 : -1];
+/* The boot HELLO phase and the sniff sleep that follows it stay within that reach as well. */
+typedef char boot_hello_reach_check[(uint64_t)BOARD_BOOT_HELLO_S * 1000000u + LINK_SNIFF_PERIOD_US < 0x80000000u ? 1 : -1];
+/* A sleep chunk while standby is not allowed is at most half the watchdog reset time (4 s). */
+typedef char chunk_check[(uint64_t)BOARD_BOOT_AWAKE_CHUNK_US * 2u <=
+                         (uint64_t)2u * BOARD_WDT_RELOAD / BOARD_WDT_HZ * 1000000u ? 1 : -1];
+
 /* Command status codes (rf_mailbox.h / rf_prop_mailbox.h): 0x08xx and 0x38xx are errors. */
 static inline bool rf_status_error(uint16_t st) {
   return (st & 0xFF00u) == 0x0800u || (st & 0xFF00u) == 0x3800u;
@@ -121,6 +139,13 @@ static inline uint32_t rtc_to_us(uint64_t v) {
   return (uint32_t)(v >> 32) * 1000000u + (uint32_t)(((uint64_t)(uint32_t)v * 1000000u) >> 32);
 }
 static uint32_t now_us(void) { return rtc_to_us(AONRTCCurrent64BitValueGet()); }
+/* The same instant as a 64-bit microsecond uptime (the seconds counter SEC does not wrap for
+   136 years): its low 32 bits are now_us(). For deadlines beyond the 2^31 us reach of a signed
+   32-bit difference (the debug window). */
+static uint64_t now_us64(void) {
+  const uint64_t v = AONRTCCurrent64BitValueGet();
+  return (uint64_t)(uint32_t)(v >> 32) * 1000000u + (((uint64_t)(uint32_t)v * 1000000u) >> 32);
+}
 /* Seconds since the start (the power driver restarts the RTC at every boot; no wrap). */
 static uint32_t uptime_s(void) { return (uint32_t)(AONRTCCurrent64BitValueGet() >> 32); }
 
@@ -366,7 +391,9 @@ static const char *mode_name(probe_mode_t m) {
    and counted. The stats lines (LOG_K_STATS, aux = line) print a snapshot taken at the
    minute (log_stats_line()). */
 enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
-       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT };
+       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO };
+/* LOG_K_HELLO values: the boot HELLO phase started, or how it ended. */
+enum { HELLO_LOG_START, HELLO_LOG_LINKED, HELLO_LOG_SLEEP, HELLO_LOG_OVER };
 typedef struct {
   uint64_t rtc;
   const char *text;
@@ -414,11 +441,28 @@ static void log_rec(const log_rec_t *r) {
       break;
     case LOG_K_WAKE: log_str("wake: "); log_str(r->text); break;
     case LOG_K_SLEEP: log_str("sleep "); log_dec(r->value); log_str(" ms"); break;
-    case LOG_K_WINDOW:
+    case LOG_K_WINDOW:  /* power mode 2 (standby allowed) or 1 (idle allowed); never in mode 0 */
+#if BOARD_POWER_MODE == 1
+      log_str("debug window closed: idle allowed, standby stays off (mode 1)");
+      log_str(r->value ? ", JTAG power domain on" : ", JTAG power domain off");  /* reported, not changed */
+#else
       log_str("debug window closed: standby allowed");
       log_str(!r->value ? ", JTAG power domain off"
               : BOARD_JTAG_PD_OFF ? ", JTAG power domain was on (debugger session since power-on): off"
                                   : ", JTAG power domain on (left on: BOARD_JTAG_PD_OFF=0)");
+#endif
+      break;
+    case LOG_K_TRIAL: log_kd("trial: confirmed at ", (uint32_t)(r->rtc >> 32)); log_str(" s"); break;
+    case LOG_K_HELLO:
+      switch (r->value) {
+        case HELLO_LOG_START:
+          log_kd("boot hello: no station reply yet, a HELLO about every 1 s until ", (uint32_t)BOARD_BOOT_HELLO_S);
+          log_str(" s");
+          break;
+        case HELLO_LOG_LINKED: log_str("boot hello: linked"); break;
+        case HELLO_LOG_SLEEP: log_str("boot hello: ended by the station's SLEEP"); break;
+        default: log_kd("boot hello: over at ", (uint32_t)(r->rtc >> 32)); log_str(" s, check-in"); break;
+      }
       break;
     case LOG_K_SIM: log_str("sim touch #"); log_dec(r->value); log_str(" "); log_str(r->text); break;
     case LOG_K_SIM_DONE: log_str("sim "); log_str(r->text); log_str(" done: "); log_dec(r->value); log_str(" touches"); break;
@@ -757,52 +801,88 @@ static void rf_sleep(void) {
    (only a power-on reset does), and while it is on standby is not the real one.
    AONWUCJtagPowerOff() only takes effect with no debugger attached; one that connects later
    powers the domain up again by itself, so debug access is not affected. The log line says
-   whether it was on. */
+   whether it was on.
+   Power mode (BOARD_POWER_MODE) after the hold: 2 releases both constraints and switches the
+   JTAG domain off as above; 1 releases only DISALLOW_IDLE (TI's idle mode, never standby) and
+   leaves the JTAG domain as it is (standby never comes); 0 releases nothing, so the window
+   never closes. With window 0, modes 0 and 1 take their constraints at the start. The window
+   end is a 64-bit uptime (now_us64()), so a window of any length up to BOARD_BOOT_AWAKE_MS's
+   49.7 days works. In mode 2 the decisions and RTC reads are those of version 11. */
 static bool jtag_pd_on(void) { return (AONWUCPowerStatusGet() & AONWUC_JTAG_POWER_ON) != 0; }
-static bool boot_awake;            /* the two constraints are held */
-static uint32_t boot_awake_end_us;
+static bool boot_awake;            /* the window or an AWAKE holds both constraints */
+static bool stby_held, idle_held;  /* DISALLOW_STANDBY / DISALLOW_IDLE held by this code (window, AWAKE, mode) */
 static bool boot_window;           /* the debug window after start is open */
-static uint32_t boot_window_end_us;
+static uint64_t boot_window_end_us;  /* 64-bit uptime (now_us64()) */
+static uint64_t hold_end_us;       /* the later end of the window and an AWAKE */
 static probe_core_t core;          /* the main loop's core (defined again with it below) */
 
 static void boot_awake_start(void) {
 #if BOARD_BOOT_AWAKE_MS
   Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
   Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
-  boot_awake = boot_window = true;
-  boot_awake_end_us = boot_window_end_us = now_us() + (uint32_t)BOARD_BOOT_AWAKE_MS * 1000u;
+  stby_held = idle_held = boot_awake = boot_window = true;
+  boot_window_end_us = hold_end_us = now_us64() + (uint64_t)BOARD_BOOT_AWAKE_MS * 1000u;
+#if BOARD_POWER_MODE == 0
+  EVLOG(log_str("debug window: no standby, window held (mode 0), a debugger can connect without RST"));
+#else
   EVLOG(log_str("debug window: no standby for "); log_dec((uint32_t)BOARD_BOOT_AWAKE_MS / 1000u);
-        log_str(" s, a debugger can connect without RST"));
+        log_str(" s, a debugger can connect without RST");
+        log_str(BOARD_POWER_MODE == 1 ? "; then idle only, never standby (mode 1)" : ""));
+#endif
+#elif BOARD_POWER_MODE <= 1
+  Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
+  stby_held = true;
+#if BOARD_POWER_MODE == 0
+  Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
+  idle_held = true;
+  EVLOG(log_str("debug window: no standby, window held (mode 0), a debugger can connect without RST"));
+#else
+  EVLOG(log_str("debug window: none; idle only, never standby (mode 1)"));
+#endif
 #endif
 }
 
-/* Holds the constraints while the debug window is open or an AWAKE runs; boot_awake_end_us
-   is the later of the two ends (do_sleep() ends its chunks there). An AWAKE whose end has
-   passed counts as over before the core's next step notices it. */
+/* Holds the constraints while the debug window is open or an AWAKE runs; hold_end_us is the
+   later of the two ends (do_sleep() ends its chunks there). An AWAKE whose end has passed
+   counts as over before the core's next step notices it. A constraint the power mode already
+   holds is not taken twice; in mode 2 stby_held, idle_held and boot_awake are always equal. */
 static void boot_awake_poll(void) {
-  const uint32_t now = now_us();
-  if (boot_window && (int32_t)(now - boot_window_end_us) >= 0) boot_window = false;
+  const uint64_t now64 = now_us64();
+  const uint32_t now = (uint32_t)now64;
+  if (boot_window && now64 >= boot_window_end_us) boot_window = false;
   uint32_t e = 0;
   const bool ca = probe_awake(&core, &e) && (int32_t)(e - now) > 0;
   const bool want = boot_window || ca;
   if (want && !boot_awake) {
-    Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
-    Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
+    if (!stby_held) { Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY); stby_held = true; }
+    if (!idle_held) { Power_setConstraint(PowerCC26XX_DISALLOW_IDLE); idle_held = true; }
     boot_awake = true;
     LOG_EVENT(LOG_K_RF, "stay-awake: no standby, a debugger can connect; ms left", (e - now) / 1000u, 0);
   }
   if (!want && boot_awake) {
+#if BOARD_POWER_MODE == 2
     const bool jtag_was_on = jtag_pd_on();
 #if BOARD_JTAG_PD_OFF
-    AONWUCJtagPowerOff();
+    AONWUCJtagPowerOff();  /* only where standby becomes allowed */
 #endif
     Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
     Power_releaseConstraint(PowerCC26XX_DISALLOW_STANDBY);
+    stby_held = idle_held = false;
+#elif BOARD_POWER_MODE == 1
+    const bool jtag_was_on = jtag_pd_on();
+    Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
+    idle_held = false;
+#endif
     boot_awake = false;
+#if BOARD_POWER_MODE >= 1
     LOG_EVENT(LOG_K_WINDOW, NULL, jtag_was_on ? 1u : 0u, 0);
     (void)jtag_was_on;  /* builds without the log */
+#endif
   }
-  if (want) boot_awake_end_us = boot_window && (!ca || (int32_t)(boot_window_end_us - e) > 0) ? boot_window_end_us : e;
+  if (want) {
+    const uint64_t awake64 = now64 + (uint32_t)(e - now);
+    hold_end_us = boot_window && (!ca || boot_window_end_us > awake64) ? boot_window_end_us : awake64;
+  }
 }
 
 /* ---- Journal and post-mortem ring ------------------------------------------------------------
@@ -830,9 +910,13 @@ static void boot_awake_poll(void) {
 #define JNL_LAYOUT 1u
 #define PM_RING    32u
 /* Planned reset causes (jnl_hdr_t.cause). The reset source each produces: SRC_PIN for the
-   watchdog test (a watchdog reset reads as a pin reset), SRC_SYSRESET for the others. */
+   watchdog test (a watchdog reset reads as a pin reset), SRC_SYSRESET for the others. TRIAL: a
+   trial image still unconfirmed at its expiry (120 s, or T + 120 s); TRIAL_END: the planned end
+   of a never-confirm trial; TRIAL_CUT: either, a closure cut after BOARD_TRIAL_HOLD_S. New causes
+   are appended (the bench tools decode the numbers); the struct, and so JNL_LAYOUT, is unchanged. */
 enum { JNL_CAUSE_NONE, JNL_CAUSE_OTA, JNL_CAUSE_STATION_RESET, JNL_CAUSE_TRIAL, JNL_CAUSE_INIT_FAIL,
-       JNL_CAUSE_WDT_TEST, JNL_CAUSE_TEST, JNL_CAUSE_REBOOT, JNL_CAUSE_COUNT };
+       JNL_CAUSE_WDT_TEST, JNL_CAUSE_TEST, JNL_CAUSE_REBOOT, JNL_CAUSE_TRIAL_END, JNL_CAUSE_TRIAL_CUT,
+       JNL_CAUSE_COUNT };
 #define SRC_POWER_ON 0u  /* SysCtrlResetSourceGet() values used here */
 #define SRC_PIN      1u
 #define SRC_SYSRESET 6u
@@ -848,7 +932,8 @@ typedef struct {
   uint32_t a, b, c;  /* by kind, see log_pm() */
   uint8_t kind;      /* PM_K_* */
   uint8_t evf;       /* RTC event flags CH0/CH1/CH2 at the open (bits 0-2), at the close (4-6), closed (7) */
-  uint8_t pwr;       /* PWRCTL[2:0] (bits 0-2), JTAG_PD_ON (3), boot_awake (4), contact_armed (5) */
+  uint8_t pwr;       /* PWRCTL[2:0] (bits 0-2), JTAG_PD_ON (3), boot_awake (4), contact_armed (5), the power
+                        mode holds DISALLOW_STANDBY (6) / DISALLOW_IDLE (7) outside the window and AWAKE */
   uint8_t vdds;      /* BATMON VDDS >> 2 (1/64 V) at the open */
   uint32_t chk;      /* pm_chk() */
 } pm_rec_t;
@@ -901,9 +986,12 @@ static uint8_t evf3(uint32_t f) {
   return (uint8_t)((f & AON_RTC_EVFLAGS_CH0 ? 1u : 0u) | (f & AON_RTC_EVFLAGS_CH1 ? 2u : 0u) |
                    (f & AON_RTC_EVFLAGS_CH2 ? 4u : 0u));
 }
+/* 0x40 / 0x80: the power mode (0, 1) holds DISALLOW_STANDBY / DISALLOW_IDLE while neither the
+   window nor an AWAKE does (never in mode 2). */
 static uint8_t pm_pwr(void) {
   return (uint8_t)((HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) & 7u) | (jtag_pd_on() ? 8u : 0u) |
-                   (boot_awake ? 0x10u : 0u) | (contact_armed ? 0x20u : 0u));
+                   (boot_awake ? 0x10u : 0u) | (contact_armed ? 0x20u : 0u) |
+                   (!boot_awake && stby_held ? 0x40u : 0u) | (!boot_awake && idle_held ? 0x80u : 0u));
 }
 static uint32_t pm_chk(const pm_rec_t *r) {
   return ~(r->seq ^ r->rtc ^ r->ch0cmp ^ r->a ^ r->b ^ r->c ^
@@ -1322,12 +1410,14 @@ static uint8_t plat_sim(void *ctx, uint8_t arg) {
 
 /* ---- Sleep ------------------------------------------------------------------------------- */
 /* With the radio powered down the power policy enters standby, where the watchdog does not
-   count, so sleeps of any length (60 s in sniff) need no feed. During the debug window after
-   start the sleep is spent in WFI, where the watchdog counts: it is split into chunks of at
-   most BOARD_BOOT_AWAKE_CHUNK_US that end at the window's end, with a feed before each. A
-   sleep that stays in idle because a driver keeps a standby constraint is counted: if it
-   lasts longer than the watchdog time-out, the watchdog resets the chip, which also ends the
-   idle current drain. */
+   count, so sleeps of any length (60 s in sniff) need no feed. Whenever this code holds
+   DISALLOW_STANDBY (the debug window after start, an AWAKE, power modes 0 and 1 for good) the
+   sleep is spent in WFI or TI's idle mode, where the watchdog counts: it is split into chunks
+   of at most BOARD_BOOT_AWAKE_CHUNK_US (ending at the end of the window or AWAKE), with a feed
+   before each, so the longest watchdog-counted time without a feed is about 1 s plus one step.
+   In mode 2 after the window a sleep is one piece in standby with no feed; one that stays in
+   idle because a driver keeps a standby constraint is counted: if it lasts longer than the
+   watchdog time-out, the watchdog resets the chip, which also ends the idle current drain. */
 /* Bring-up log: sleeps longer than this are logged with their wake-up reason. With the
    contact input disarmed (sniff) the "sleep" line is printed at once (the wake time is
    absolute, so the line delays nothing); otherwise it is recorded like the wake-up, which
@@ -1395,10 +1485,14 @@ static probe_ev_kind_t do_sleep(const probe_action_t *a) {
     boot_awake_poll();
     int32_t left = (int32_t)(a->wake_at_us - now_us());
     if (left <= 0) SLEEP_RETURN(PROBE_EV_WAKE, "timer", 1u);
-    if (boot_awake) {
+    if (stby_held) {  /* standby not allowed: WFI or TI's idle mode, where the watchdog counts */
       wdt_kick();
-      const int32_t to_end = (int32_t)(boot_awake_end_us - now_us());
-      if (left > to_end) left = to_end > 0 ? to_end : 1;
+      if (boot_awake) {  /* the chunk ends at the end of the window or AWAKE (one RTC read, as before) */
+        const uint64_t n = now_us64();
+        const uint64_t d = hold_end_us > n ? hold_end_us - n : 0u;
+        const int32_t to_end = d > BOARD_BOOT_AWAKE_CHUNK_US ? (int32_t)BOARD_BOOT_AWAKE_CHUNK_US : (int32_t)d;
+        if (left > to_end) left = to_end > 0 ? to_end : 1;
+      }
       if (left > (int32_t)BOARD_BOOT_AWAKE_CHUNK_US) left = (int32_t)BOARD_BOOT_AWAKE_CHUNK_US;
     }
     timer_start((uint32_t)left);
@@ -1466,12 +1560,17 @@ static uint16_t plat_battery_mv(void *ctx) {
    In the field there is no debugger. On the bench every DSLite session must end with a pin
    reset; the log line below says when the domain is on so a missing banner is explained.
    The journal records the cause first (the core's reason: OTA, the station's RESET, a trial
-   expiry). */
+   expiry, the planned end of a never-confirm trial, a closure cut by the trial reset). The
+   planned trial reboots are system resets too: on the bench a pin reset must follow every
+   DSLite session before a trial image runs (the boot line of a deferred or never-confirm trial
+   warns when the domain is on), or the trial cap goes on only after a pin reset. */
 static uint8_t jnl_cause_of(uint8_t why) {
   switch (why) {
     case PROBE_REBOOT_OTA: return JNL_CAUSE_OTA;
     case PROBE_REBOOT_RESET: return JNL_CAUSE_STATION_RESET;
     case PROBE_REBOOT_TRIAL: return JNL_CAUSE_TRIAL;
+    case PROBE_REBOOT_TRIAL_END: return JNL_CAUSE_TRIAL_END;
+    case PROBE_REBOOT_TRIAL_CUT: return JNL_CAUSE_TRIAL_CUT;
     default: return JNL_CAUSE_REBOOT;
   }
 }
@@ -1481,6 +1580,13 @@ static void plat_reboot(void *ctx) {
   jnl_planned_reset(jnl_cause_of(why), why);
 #if BOARD_UART_LOG
   log_flush(false, NULL);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
+#if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
+  if (why == PROBE_REBOOT_TRIAL) EVLOG(log_kd("trial: expired at ", jnl.h.up_s); log_str(" s, not confirmed"));
+  else if (why == PROBE_REBOOT_TRIAL_END) EVLOG(log_kd("trial: end at ", jnl.h.up_s); log_str(" s, never confirmed"));
+  else if (why == PROBE_REBOOT_TRIAL_CUT)
+    EVLOG(log_kd("trial: expired at ", APP_TRIAL_EXPIRE_S); log_kd(" s, a closure cut after ", BOARD_TRIAL_HOLD_S);
+          log_kd(" s (now ", jnl.h.up_s); log_str(" s)"));
+#endif
 #endif
   LOG_MSG(jtag_pd_on() ? "reboot with the JTAG power domain on (debugger session since the last pin reset: "
                          "the ROM may wait for the debugger; pin reset to recover)" : "reboot", 0);
@@ -1666,7 +1772,26 @@ static void log_boot(uint32_t reset_reason) {
    mode that lasts only a few steps (RELEASING, OTA, a short touch) is still logged. */
 static uint8_t noted_mode = 0xFFu;
 static bool noted_linked;
+#if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
+static bool noted_trial;  /* a deferred trial still unconfirmed (set at the start) */
+#endif
+#if BOARD_BOOT_HELLO_S
+static bool noted_hello;  /* the boot HELLO phase runs */
+#endif
 static void log_note_mode(void) {
+#if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
+  if (noted_trial && !probe_trial(&core)) {  /* the deferred confirmation was written */
+    noted_trial = false;
+    log_push(LOG_K_TRIAL, NULL, 0u, 0);
+  }
+#endif
+#if BOARD_BOOT_HELLO_S
+  if (probe_boot_hello(&core) != noted_hello) {
+    noted_hello = !noted_hello;
+    log_push(LOG_K_HELLO, NULL, noted_hello ? HELLO_LOG_START : probe_linked(&core) ? HELLO_LOG_LINKED
+                                : probe_mode(&core) == PROBE_MODE_SNIFF ? HELLO_LOG_SLEEP : HELLO_LOG_OVER, 0);
+  }
+#endif
   const probe_mode_t m = probe_mode(&core);
   const bool linked = probe_linked(&core);
   if ((uint8_t)m == noted_mode && linked == noted_linked) return;
@@ -1695,7 +1820,7 @@ static const char *jnl_state_name(uint32_t s) {
 }
 static const char *jnl_cause_name(uint32_t c) {
   static const char *const names[JNL_CAUSE_COUNT] = {"none", "ota", "station-reset", "trial-expiry", "init-fail",
-                                                     "wdt-test", "test", "reboot"};
+                                                     "wdt-test", "test", "reboot", "trial-end", "trial-cut"};
   return c < JNL_CAUSE_COUNT ? names[c] : "?";
 }
 /* State and boot count; for a valid journal the previous boot's planned cause and uptime (the
@@ -1818,9 +1943,12 @@ static void log_drop_test(void) {
 }
 #endif
 /* After the existing banner lines: the raw reset registers, PWRCTL and the JTAG power domain,
-   the journal, the build options that matter on the bench, then the post-mortem ring. "mode"
-   (the power mode after the window: 2 = standby allowed, the only one so far) and "trial" (the
-   trial confirmation: 0 = at the first station reply) are fixed values for now. */
+   the journal, the build options that matter on the bench, then the post-mortem ring. "mode" is
+   the power mode after the window (BOARD_POWER_MODE), "trial" the trial confirmation (0 = at the
+   first station reply, T = from T s, never/E = never, planned reset at E s), "hello" the boot
+   HELLO phase in s (printed only when on). A trial image of a deferred or never-confirm build
+   says when it expires, and warns when the JTAG power domain is on: its planned reboot is a
+   system reset, which then stops in the boot ROM until a pin reset. */
 static void log_boot_diag(void) {
   const uint32_t src = SysCtrlResetSourceGet();
   EVLOG(log_kd("reset: src=", src); log_kv(" resetctl=0x", jnl.h.resetctl, 8); log_kv(" ctl1=0x", jnl.h.ctl1, 8);
@@ -1830,10 +1958,25 @@ static void log_boot_diag(void) {
         log_str(jtag_pd_on() ? " jtag_pd=1" : " jtag_pd=0");
         log_str(jnl.h.pwrctl_boot & (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN) ? " (DC/DC bits cleared)" : ""));
   EVLOG(log_journal(src));
-  EVLOG(log_kd("opts: window=", (uint32_t)BOARD_BOOT_AWAKE_MS); log_str(" mode=2"); log_kd(" sim=", BOARD_CONTACT_SIM);
-        log_kd(" dcdc=", BOARD_DCDC); log_str("/0 trial=0"); log_kd(" test_resets=", BOARD_TEST_RESETS);
+  EVLOG(log_kd("opts: window=", (uint32_t)BOARD_BOOT_AWAKE_MS); log_kd(" mode=", BOARD_POWER_MODE);
+        log_kd(" sim=", BOARD_CONTACT_SIM); log_kd(" dcdc=", BOARD_DCDC);
+        if (BOARD_TRIAL_NEVER) log_kd("/0 trial=never/", (uint32_t)BOARD_TRIAL_NEVER_S);
+        else log_kd("/0 trial=", (uint32_t)BOARD_TRIAL_DEFER_S);
+        if (BOARD_BOOT_HELLO_S) log_kd(" hello=", (uint32_t)BOARD_BOOT_HELLO_S);
+        log_kd(" test_resets=", BOARD_TEST_RESETS);
         log_kd(" clockp_drop=", BOARD_TEST_CLOCKP_DROP); log_kd(" jtag_pd_off=", BOARD_JTAG_PD_OFF);
         log_kd(" guard_ms=", CLOCKP_GUARD_PERIOD * 1000u >> 16));
+#if BOARD_TRIAL_DEFER_S || BOARD_TRIAL_NEVER
+  noted_trial = probe_trial(&core);
+  if (noted_trial) {
+    if (BOARD_TRIAL_NEVER) EVLOG(log_kd("trial: expire at ", APP_TRIAL_EXPIRE_S); log_str(" s (never confirmed)"));
+    else EVLOG(log_kd("trial: expire at ", APP_TRIAL_EXPIRE_S); log_kd(" s unless confirmed (from ", (uint32_t)BOARD_TRIAL_DEFER_S);
+               log_str(" s, at a station reply)"));
+    if (jtag_pd_on())
+      EVLOG(log_str("trial: JTAG power domain on (debugger session since the last pin reset): the planned reboot stops in "
+                    "the boot ROM until a pin reset"));
+  }
+#endif
 #if BOARD_TEST_RESETS
   EVLOG(log_test_resets());
 #endif
@@ -2020,6 +2163,17 @@ static void app_init(probe_event_t *ev) {
     .reset_reason = (uint8_t)SysCtrlResetSourceGet(),
   };
   probe_default_config(&core_cfg);
+  /* Trial confirmation (board.h): the expiry and the confirmation span, the bounded closure wait. */
+#if BOARD_TRIAL_NEVER
+  core_cfg.trial_confirm_us = (uint32_t)BOARD_TRIAL_NEVER_S * 1000000u;
+  core_cfg.trial_defer_us = PROBE_TRIAL_NEVER;
+  core_cfg.trial_hold_us = BOARD_TRIAL_HOLD_S * 1000000u;
+#elif BOARD_TRIAL_DEFER_S
+  core_cfg.trial_defer_us = (uint32_t)BOARD_TRIAL_DEFER_S * 1000000u;
+  core_cfg.trial_confirm_us = core_cfg.trial_defer_us + LINK_TRIAL_CONFIRM_US;
+  core_cfg.trial_hold_us = BOARD_TRIAL_HOLD_S * 1000000u;
+#endif
+  core_cfg.boot_hello_us = (uint32_t)BOARD_BOOT_HELLO_S * 1000000u;
   probe_init(&core, &core_cfg, &plat, &id);
   LOG_BOOT(id.reset_reason);
   boot_awake_start();

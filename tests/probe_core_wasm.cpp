@@ -414,8 +414,11 @@ EXPORT(cfg_field) unsigned cfg_field(unsigned i, unsigned k) {
 }
 EXPORT(sim_calls) unsigned sim_calls() { return sim_count; }
 EXPORT(sim_last) unsigned sim_last() { return sim_arg_last; }
-// Why the core asked for the reboot (probe_reboot_cause: 0 none, 1 OTA, 2 RESET, 3 trial expiry).
+// Why the core asked for the reboot (probe_reboot_cause: 0 none, 1 OTA, 2 RESET, 3 trial expiry, 4 end of a
+// never-confirm trial, 5 a closure cut by the trial reset).
 EXPORT(reboot_cause) unsigned reboot_cause() { return probe_reboot_cause(&core); }
+// The boot HELLO phase runs (probe_boot_hello).
+EXPORT(boot_hello) unsigned boot_hello() { return probe_boot_hello(&core); }
 unsigned stat(unsigned id) {
   const unsigned v[] = {battery_reads, reboots, nprogram, nor_violations, bad_ops, (unsigned)nerase};
   return id < sizeof v / sizeof v[0] ? v[id] : 0;

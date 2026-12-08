@@ -7,6 +7,12 @@
 
 /* Probe-local default that LinkProtocol.h does not define (OTA safety: never remote). */
 #define PROBE_OTA_RETRY_LIMIT            20u
+/* Boot HELLO phase (probe_config_t.boot_hello_us): a HELLO every second +- 100 ms. The jitter
+   keeps a probe whose HELLOs keep meeting a station's WAKE frames (or another probe's HELLOs)
+   from meeting them every time. */
+#define PROBE_BOOT_HELLO_PERIOD_US  1000000u
+#define PROBE_BOOT_HELLO_JITTER_US   100000u
+typedef char probe_boot_hello_jitter_check[PROBE_BOOT_HELLO_JITTER_US < PROBE_BOOT_HELLO_PERIOD_US / 2u ? 1 : -1];
 
 /* Initial guesses for the delay from returning a TX action to the first preamble bit.
    From sleep the platform must start the 24 MHz crystal and the RF core first. They are
@@ -61,6 +67,11 @@ void probe_default_config(probe_config_t *k) {
   k->ota_retry_limit = PROBE_OTA_RETRY_LIMIT;
   k->led_period_service_us = LINK_PROBE_LED_PERIOD_SERVICE_US;
   k->service_blink_us = LINK_PROBE_SERVICE_BLINK_US;
+  k->boot_hello_us = 0;  /* off unless the platform sets it */
+  k->boot_hello_period_us = PROBE_BOOT_HELLO_PERIOD_US;
+  k->boot_hello_jitter_us = PROBE_BOOT_HELLO_JITTER_US;
+  k->trial_defer_us = 0;
+  k->trial_hold_us = 0;
 }
 
 void probe_init(probe_core_t *c, const probe_config_t *cfg, const probe_platform_t *plat,
@@ -68,6 +79,9 @@ void probe_init(probe_core_t *c, const probe_config_t *cfg, const probe_platform
   __builtin_memset(c, 0, sizeof *c);
   c->cfg = c->def = *cfg; c->plat = *plat; c->id = *id;
   c->booted = true;
+  c->hello_on = cfg->boot_hello_us != 0;
+  c->rng = id->probe_id ^ 0x9E3779B9u;  /* jitter differs between probes, repeats for one */
+  if (!c->rng) c->rng = 1u;
   const uint8_t *h = plat->flash + pimg_slot_base(id->running_slot);
   c->fw_version = pimg_rd32(h + PIMG_OFF_FW_VERSION);
   c->running_seq = pimg_rd32(h + PIMG_OFF_SEQ);
@@ -95,6 +109,7 @@ bool probe_awake(const probe_core_t *c, uint32_t *end_us) {
   return c->awake && !c->sniff;
 }
 uint8_t probe_reboot_cause(const probe_core_t *c) { return c->reboot_cause; }
+bool probe_boot_hello(const probe_core_t *c) { return c->hello_slow; }
 
 /* ---- Helpers ----------------------------------------------------------------------- */
 static uint8_t flags(const probe_core_t *c) {
@@ -174,6 +189,7 @@ static void enter_sniff(probe_core_t *c, uint32_t now, bool sleep_cmd) {
   if (c->cfg_src != LINK_SRC_DEFAULTS)
     revert(c, sleep_cmd ? LINK_RV_SLEEP : c->cfg_src == LINK_SRC_PROBATION ? LINK_RV_LINK_LOST : LINK_RV_LINK_TIMEOUT);
   c->awake = c->checkin = c->force_win = false;
+  c->hello_on = c->hello_slow = false;  /* the boot HELLO phase never comes back */
   c->sniff = true;
   c->linked = c->contact = c->releasing = c->ota_active = c->hello_pending = c->service = false;
   c->released_left = c->result_left = 0;
@@ -355,6 +371,18 @@ static void directive(probe_core_t *c, const link_msg_t *m, uint32_t now) {
 }
 
 /* ---- Received frames ------------------------------------------------------------------ */
+/* A station reply may confirm a trial image now: always with trial_defer_us 0 (also during the
+   wait after the expiry); never for a never-confirm trial; otherwise only from trial_defer_us
+   until trial_confirm_us after boot (a reply in that span is 0 s old, so the "reply within the
+   last 10 s" of the deferred confirmation holds by construction). */
+static bool trial_may_confirm(const probe_core_t *c, uint32_t now) {
+  const uint32_t d = c->cfg.trial_defer_us;
+  if (!d) return true;
+  if (d == PROBE_TRIAL_NEVER) return false;
+  const int32_t up = since(now, c->boot_us);
+  return !c->trial_expired && up >= (int32_t)d && up < (int32_t)c->cfg.trial_confirm_us;
+}
+
 static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
   link_msg_t m = {0};  /* zeroed only to silence a false -Wmaybe-uninitialized */
   const bool ok = ev->rx && link_decode(ev->rx, ev->rx_len, &m) && !link_from_probe(m.type);
@@ -380,7 +408,7 @@ static void on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
   /* Any other valid station frame addressed to us refreshes the link. */
   c->linked = true; c->last_rssi = ev->rssi;
   c->link_deadline_us = now + link_timeout(c);
-  if (c->trial && c->confirm_tries < CONFIRM_TRIES) {
+  if (c->trial && c->confirm_tries < CONFIRM_TRIES && trial_may_confirm(c, now)) {
     c->confirm_tries++;
     if (program_ok(c, pimg_slot_base(c->id.running_slot) + PIMG_OFF_CONFIRMED, k_zero, 4)) c->trial = false;
   }
@@ -486,6 +514,17 @@ static const probe_action_t *tx_result(probe_core_t *c, uint32_t now, bool cold)
   return act_tx(c, now, cold, n, 0, true, false);
 }
 
+/* Boot HELLO phase: the jitter of the next slot, uniform in +-min(boot_hello_jitter_us, period / 2)
+   (xorshift32 seeded with the probe id: deterministic for one probe, different between probes). */
+static int32_t hello_jitter(probe_core_t *c, uint32_t period) {
+  uint32_t j = c->cfg.boot_hello_jitter_us;
+  if (j > period / 2u) j = period / 2u;
+  uint32_t r = c->rng;
+  r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+  c->rng = r;
+  return j ? (int32_t)(r % (2u * j + 1u)) - (int32_t)j : 0;
+}
+
 static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool cold) {
   const probe_config_t *k = &c->cfg;
   const bool hello = c->hello_pending || !c->linked;
@@ -493,6 +532,19 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
   size_t n;
   c->next_hb_us += k->heartbeat_period_us;
   if (reached(now, c->next_hb_us)) c->next_hb_us = now + k->heartbeat_period_us;  /* fell behind */
+  if (c->hello_slow) {
+    /* Boot HELLO phase: the next slot about a period later, never after the phase end, whose
+       slot is then the check-in (active_next), nor after the expiry of a trial image (it resets
+       on time, as from sniff). Both lie ahead: the phase and an unexpired trial end later than
+       now, or probe_step would have latched them. */
+    const uint32_t period = k->boot_hello_period_us > k->heartbeat_period_us ? k->boot_hello_period_us
+                                                                               : k->heartbeat_period_us;
+    uint32_t nx = now + period + (uint32_t)hello_jitter(c, period);
+    const uint32_t end = c->boot_us + k->boot_hello_us, trial_end = c->boot_us + k->trial_confirm_us;
+    if (since(end, nx) < 0) nx = end;
+    if (c->trial && !c->trial_expired && since(trial_end, nx) < 0) nx = trial_end;
+    c->next_hb_us = nx;
+  }
   if (!c->hello_pending) {  /* the HELLO right after boot / WAKE does not flash */
     if (since(now, c->battery_at_us) >= (int32_t)k->battery_period_us) read_battery(c, now);
     led = led_due(c, now, c->contact ? k->led_period_closed_us : k->led_period_us);
@@ -603,8 +655,12 @@ static const probe_action_t *active_next(probe_core_t *c, uint32_t now, bool col
   if (!reached(now, c->next_hb_us)) return sleep_to(c, c->next_hb_us);
   if (reached(now, c->link_deadline_us)) {
     /* AWAKE: no sniff until its end. Unlinked, every slot carries a HELLO, so a restarted or
-       re-paired station still pairs; the deadline at the end makes that slot the check-in. */
+       re-paired station still pairs; the deadline at the end makes that slot the check-in.
+       Boot HELLO phase (no station reply since boot, before boot_hello_us): this slot's HELLO
+       starts it, one about every boot_hello_period_us follows (tx_heartbeat), and the slot at
+       its end is the check-in. */
     if (c->awake) { c->linked = false; c->link_deadline_us = c->awake_end_us; }
+    else if (c->hello_on) { c->hello_slow = true; c->link_deadline_us = c->boot_us + c->cfg.boot_hello_us; }
     else c->checkin = true;
   }
   return tx_heartbeat(c, now, cold);
@@ -664,14 +720,35 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
   }
   if (ev->kind == PROBE_EV_RX_FRAME) on_frame(c, ev, now);
   else if (ev->kind == PROBE_EV_RX_TIMEOUT && c->ota_active) ota_miss(c);
+  /* The boot HELLO phase ends for good at the first station reply (the next heartbeat then
+     follows within one heartbeat period, so the station sees the link at once) or at its end
+     (latched before the 2^31 us reach of since(): a WAKE much later never starts it again). */
+  if (c->hello_on && (!c->booted || since(now, c->boot_us) >= (int32_t)c->cfg.boot_hello_us)) {
+    c->hello_on = false;
+    if (c->hello_slow) {
+      c->hello_slow = false;
+      const uint32_t hb = c->cfg.heartbeat_period_us;
+      if (!c->booted && !c->sniff && since(c->next_hb_us, now + hb) > 0) { c->next_hb_us = now + hb; c->hb_count = 0; }
+    }
+  }
   if (c->trial) {
-    if (since(now, c->boot_us) >= (int32_t)c->cfg.trial_confirm_us) c->trial_expired = true;
+    if (!c->trial_expired && since(now, c->boot_us) >= (int32_t)c->cfg.trial_confirm_us) {
+      c->trial_expired = true;
+      c->trial_exp_us = now;
+    }
     /* Like reboot_pending, the trial reset waits for the end of a closure and its RELEASED
        (or OTA_RESULT) repeats: the reset never hides a closure or its release from the
-       station. Latched, so a closure longer than the reach of since() cannot lose it. */
-    if (c->trial_expired && !c->contact && !c->released_left && !c->result_left) {
-      c->reboot_cause = PROBE_REBOOT_TRIAL;
-      return do_reboot(c);
+       station. Latched, so a closure longer than the reach of since() cannot lose it. With
+       trial_hold_us the wait for a closure is bounded (a contact stuck closed must not keep
+       an unconfirmed image running): the reset then cuts it. */
+    if (c->trial_expired) {
+      const bool busy = c->contact || c->released_left || c->result_left;
+      const bool cut = busy && c->cfg.trial_hold_us && since(now, c->trial_exp_us) >= (int32_t)c->cfg.trial_hold_us;
+      if (!busy || cut) {
+        c->reboot_cause = cut ? PROBE_REBOOT_TRIAL_CUT
+                        : c->cfg.trial_defer_us == PROBE_TRIAL_NEVER ? PROBE_REBOOT_TRIAL_END : PROBE_REBOOT_TRIAL;
+        return do_reboot(c);
+      }
     }
   }
   if (c->sniff) {

@@ -12,13 +12,26 @@ BOARD_FAULT_HALT halt loop), the bootloader's trial boot and shutdown, the conta
 timestamps, the battery reading under TX load, the debug UART pin, and the protocol 4 hooks (the
 AWAKE directive holding the power constraints, the SIM directive driving the contact simulator). It proves the platform logic against the model, not the TI drivers or the hardware.
 
+Section 8 also holds the version 11 equivalence: golden digests of seven scenarios recorded from
+the version 11 firmware (`--record-v11` prints them), which the builds with power mode 2, the
+trial confirmed at the first reply and no boot HELLO phase must reproduce.
+
 Section 9 checks the diagnostics: the journal in SRAM across modelled resets (states, boot count,
 raw reset registers, planned causes), the DC/DC bits cleared at the start, the stats lines and
 their timing, the post-mortem ring, the ClockP guard (period, boot race, a lost tick, service
 latency) and the bench test variants BOARD_TEST_RESETS and BOARD_TEST_CLOCKP_DROP.
+
+Section 10 checks version 12: power modes 0 and 1 (BOARD_POWER_MODE: the constraints held for good
+or idle only, the watchdog fed in 1 s chunks, the JTAG domain left on, an AWAKE, no window), the
+uncapped debug window, deferred and never-confirm trials (BOARD_TRIAL_CONFIRM_S: lines, planned
+resets, journal causes, a closure cut 60 s after the expiry), the bootloader's trial cap end to end,
+the boot HELLO phase of the default build (BOARD_BOOT_HELLO_S; also a station's SLEEP ending it) and of
+the plan's bench option sets (power modes 0 and 1, 120 s), and the options record of every build.
 """
 from pathlib import Path
+import hashlib
 import importlib.util
+import json
 import os
 import random
 import re
@@ -381,8 +394,13 @@ HOST_LINK = ['--no-entry', '--export-memory', '--global-base=196608', '-z', 'sta
 
 
 def build_host(name, defines):
+    """The module, rebuilt when a source is newer or its defines changed (kept in a .defs file
+    next to it: a module whose defines changed would otherwise stay stale)."""
     out = ROOT / 'build/tests' / (name + '.wasm')
-    if out.is_file() and out.stat().st_mtime >= max(p.stat().st_mtime for p in HOST_DEPS):
+    defs = out.with_suffix('.defs')
+    key = '\n'.join(defines) + '\n'
+    if (out.is_file() and defs.is_file() and defs.read_text() == key and
+            out.stat().st_mtime >= max(p.stat().st_mtime for p in HOST_DEPS)):
         return out
     zigroot = Path(importlib.util.find_spec('ziglang').origin).parent
     zig = zigroot / ('zig.exe' if os.name == 'nt' else 'zig')
@@ -398,13 +416,18 @@ def build_host(name, defines):
                        ['-c', str(src), '-o', str(obj)], check=True)
         objs.append(str(obj))
     subprocess.run([str(zig), 'wasm-ld'] + HOST_LINK + objs + ['-o', str(out)], check=True)
+    defs.write_text(key)
     return out
 
 
-HOST_BUILDS = (('probe_host', []),
+# BOARD_BOOT_HELLO_S=0: the boot HELLO phase (default 130 s) off, so these builds behave exactly as
+# version 11 (power mode 2, trial confirmed at the first reply): the golden digests below prove it,
+# and the tests of this section run on them unchanged. probe_host_hello is the default build.
+NO_HELLO = 'BOARD_BOOT_HELLO_S=0'
+HOST_BUILDS = (('probe_host', [NO_HELLO]),
                ('probe_host_dbg', ['BOARD_DEBUG_UART=1', 'BOARD_EDGE_RTC_CAPTURE=0', 'BOARD_FAULT_HALT=1',
-                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0']),
-               ('probe_host_prod', ['BOARD_BRINGUP=0']))  # the build once bring-up mode is switched off
+                                   'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0', NO_HELLO]),
+               ('probe_host_prod', ['BOARD_BRINGUP=0', NO_HELLO]))  # the build once bring-up mode is switched off
 HOST_MODULES = {name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_BUILDS}
 # Fuel-limited instances for code that may loop without advancing model time (fault handler).
 FUEL_CONFIG = wasmtime.Config()
@@ -899,7 +922,8 @@ print('PASS: RC LF clock: with SCLK_LF off by 0 / +-500 / +-2000 ppm, HELLO and 
 sys.path.insert(0, str(ROOT / 'tests'))
 import probe_testlib as pl  # noqa: E402
 
-HOST_P4 = (('probe_host_noawake', ['BOARD_BRINGUP=0', 'BOARD_BOOT_AWAKE_MS=0']), ('probe_host_sim', ['BOARD_CONTACT_SIM=1']))
+HOST_P4 = (('probe_host_noawake', ['BOARD_BRINGUP=0', 'BOARD_BOOT_AWAKE_MS=0', NO_HELLO]),
+           ('probe_host_sim', ['BOARD_CONTACT_SIM=1']))  # the rig build: default options (boot HELLO phase 130 s)
 HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_P4})
 
 
@@ -920,6 +944,98 @@ def deliver(h, dir_id, op, args=b'', limit_ms=3000):
 
 def held_by(h):
     return h.constraint(DISALLOW_STANDBY), h.constraint(DISALLOW_IDLE)
+
+
+# -- Version 11 equivalence: golden digests of the v11 firmware (power mode 2, trial confirmed at the
+#    first reply, no boot HELLO phase) on this model --
+# Each scenario's trace: every TX (time, type), every RX window (time, length), the halt (reason, time),
+# standby / idle time and the JTAG power domain, the watchdog (feeds, resets, last feed, reset time), the
+# power constraints and their event log, the firmware statistics and the SHA-256 of the whole UART log
+# and of the journal. The model charges 1 us per AON RTC read and 87 us per UART character, so a build
+# that made one RTC read more or printed one character more moves every later time stamp. Recorded
+# with `verify_mkimage.py --record-v11` from the version 11 sources (8355183, which ignore the new -D
+# options) with this model; the version 12 builds with BOARD_POWER_MODE=2, BOARD_TRIAL_CONFIRM_S=0 and
+# BOARD_BOOT_HELLO_S=0 must give the same digests.
+def v11_trace(h, halt):
+    n_tx, n_rx, n_cons = h.stat(2), h.stat(26), h.cons_log_n()
+    t = dict(tx=[(h.tx_time(i), h.tx_type(i)) for i in range(n_tx)],
+             rx=[(h.rx_time(i), h.rx_window(i)) for i in range(n_rx)],
+             halt=(halt, h.time_us()), stat=[h.stat(19), h.stat(20), h.stat(39)],
+             wdt=[h.wdt(i) for i in (5, 8, 9, 10)], cons=[h.constraint(i) for i in range(8)],
+             cons_log=[n_cons] + [[h.cons_log(i, k) for k in range(3)] for i in range(min(n_cons, 256))],
+             app=[h.app_stat(i) for i in range(19)],
+             log=hashlib.sha256(h.log()).hexdigest(), jnl=hashlib.sha256(h.journal()).hexdigest())
+    return (hashlib.sha256(json.dumps(t, sort_keys=True).encode()).hexdigest(),
+            dict(n_tx=n_tx, standby_ms=h.stat(19), idle_ms=h.stat(20), feeds=h.wdt(5)))
+
+
+def v11_scenarios():
+    trial_img = with_state(img[0], seq=2, pending=0)
+    ack = pl.ack(PROBE_ID)
+    out = {}
+
+    def boot(module='probe_host', image=None):
+        b = Host(module, flash=[(mk.SLOT_BASE[0], image or factory_a)])
+        b.app_init()
+        return b
+    h = boot()  # A: no station for 10 min (HELLOs, sniff, the window ends at 120 s)
+    out['A'] = v11_trace(h, h.run_to(600000))
+    h = boot()  # B: linked by an ACK in every reply window, five 80 ms closures
+    for t in (5012300, 40300000, 90700000, 130200000, 200050000):
+        h.contact_at(t, 1)
+        h.contact_at(t + 80000, 0)
+    while h.time_us() < 300000000:
+        if not h.stat(22):
+            h.ex['memory'].write(h.store, ack, h.frame_buf())
+            h.queue_frame(len(ack))
+        h.app_step()
+    out['B'] = v11_trace(h, HALT['none'])
+    h = boot()  # C: AWAKE 300 s at boot, then unlinked HELLOs, check-in, sniff
+    deliver(h, 1, pl.D_AWAKE, bytes([30]))
+    out['C'] = v11_trace(h, h.run_to(430000))
+    h = boot(image=trial_img)  # D: a trial image without a station: reset at 120 s
+    out['D'] = v11_trace(h, h.run_to(200000))
+    h = boot('probe_host_prod')  # E: the field build (30 s window, no log), no station
+    out['E'] = v11_trace(h, h.run_to(300000))
+    h = boot('probe_host_noawake')  # F: no window, an AWAKE 30 s alone
+    deliver(h, 1, pl.D_AWAKE, bytes([3]))
+    out['F'] = v11_trace(h, h.run_to(120000))
+    h = boot()  # G: a driver blocks standby after 200 s: the watchdog resets 4 s after the last feed
+    assert h.run_to(200000) == HALT['none']
+    h.set_standby_blocked(1)
+    out['G'] = v11_trace(h, h.run_to(400000))
+    return out
+
+
+V11_DIGESTS = {  # (trace digest, summary)
+    'A': ('7efa274226e4dd7606a1e4ee51d2be767d88aba19546897124c6c3a01c826223',
+          {'n_tx': 31, 'standby_ms': 482596, 'idle_ms': 120464, 'feeds': 244}),
+    'B': ('a73abaee213496c4496ee764080b19f111fc9cfa838586405e68fb828d35109e',
+          {'n_tx': 3033, 'standby_ms': 170201, 'idle_ms': 129838, 'feeds': 7725}),
+    'C': ('3523cffe846f5c741fb718f442f243da83d048832ec75c9295430c857d10a0bf',
+          {'n_tx': 3002, 'standby_ms': 179927, 'idle_ms': 300234, 'feeds': 10566}),
+    'D': ('cf5edc0574b47f67312492c2d5af13149b5913046c9acb95dab2bc868842ad2f',
+          {'n_tx': 31, 'standby_ms': 37, 'idle_ms': 120028, 'feeds': 226}),
+    'E': ('621f59e2a6d6e3ba4f4eaa9f88ba5d7f796cc7de567b3dbf78a22b3409277c96',
+          {'n_tx': 31, 'standby_ms': 272957, 'idle_ms': 30052, 'feeds': 148}),
+    'F': ('d9380efa972a70b6d19902fc698eeb1c14b5f830d7f53e7838252e3016dc7134',
+          {'n_tx': 302, 'standby_ms': 120076, 'idle_ms': 30032, 'feeds': 1056}),
+    'G': ('a200b2901f1bae59fa847e83543122097be9b6fd7a993fa21fe19389a5f0d43e',
+          {'n_tx': 31, 'standby_ms': 122927, 'idle_ms': 180134, 'feeds': 234}),
+}
+
+
+if '--record-v11' in sys.argv:
+    print('V11_DIGESTS = %r' % v11_scenarios())
+    sys.exit(0)
+got = v11_scenarios()
+for k in sorted(V11_DIGESTS):
+    assert got[k] == V11_DIGESTS[k], (k, got[k], V11_DIGESTS[k])
+print('PASS: version 11 equivalence: the builds with power mode 2, the trial confirmed at the first reply and no boot '
+      'HELLO phase give the version 11 golden digests in all %d scenarios (no station 10 min, linked with 5 closures, '
+      'AWAKE 300 s, trial expiry, field build, AWAKE without a window, standby blocked: every TX and RX window, halt, '
+      'standby/idle time, watchdog feeds, constraints and their event log, statistics, UART log and journal).'
+      % len(V11_DIGESTS))
 
 
 # AWAKE 30 (300 s) in the boot HELLO's window of the bring-up build (120 s window): both
@@ -1024,8 +1140,8 @@ print('PASS: SIM directive with the contact simulator: stop releases the contact
 # The journal (app/main.c, .noinit at 0x20003000 on the target) is a variable of the host build; a
 # reset that keeps SRAM is modelled by handing its bytes to the next instance (Host(noinit=...)),
 # with the reset source in AON_SYSCTL RESETCTL.
-HOST_J = (('probe_host_tr', ['BOARD_TEST_RESETS=1']),
-          ('probe_host_drop', ['BOARD_TEST_CLOCKP_DROP=1', 'BOARD_BOOT_AWAKE_MS=2147483u']))
+HOST_J = (('probe_host_tr', ['BOARD_TEST_RESETS=1', NO_HELLO]),
+          ('probe_host_drop', ['BOARD_TEST_CLOCKP_DROP=1', 'BOARD_BOOT_AWAKE_MS=2147483u', NO_HELLO]))
 HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_J})
 
 RESETCTL, PWRCTL, CTL1, WARMRESET = 0x40090004, 0x40090000, 0x40091024, 0x40082110
@@ -1040,7 +1156,7 @@ PM_FIELDS = ('seq', 'rtc', 'ch0cmp', 'a', 'b', 'c', 'kind', 'evf', 'pwr', 'vdds'
 PM_FMT = '<6I4BI'
 PM_KIND = dict(boot=1, sleep=2, stby=3, rescue=4, due=5, reset=6, drop=7)
 JNL = dict(cold=0, lost=1, valid=2, valid_por=3)
-CAUSE = dict(none=0, ota=1, station_reset=2, trial=3, init_fail=4, wdt_test=5, test=6, reboot=7)
+CAUSE = dict(none=0, ota=1, station_reset=2, trial=3, init_fail=4, wdt_test=5, test=6, reboot=7, trial_end=8, trial_cut=9)
 SEC = 65536  # RTC compare units per second
 assert struct.calcsize(JNL_HDR_FMT) == 72 and struct.calcsize(PM_FMT) == 32
 
@@ -1650,12 +1766,396 @@ print('PASS: ClockP drop test: armed only by a power-on with a cold journal; the
       '"done" first); disarmed by a power-on with a valid journal, a lost journal or the JTAG domain on (also when it '
       'comes on before the drop).' % (late * 1000 / SEC))
 
+# ---- 10. Power modes 0/1, the uncapped window, deferred and never-confirm trials, the boot HELLO phase ----
+HOST_V12 = (('probe_host_m0', ['BOARD_POWER_MODE=0', NO_HELLO]),
+            ('probe_host_m1', ['BOARD_POWER_MODE=1', NO_HELLO]),
+            ('probe_host_m0_nowin', ['BOARD_POWER_MODE=0', 'BOARD_BOOT_AWAKE_MS=0', NO_HELLO]),
+            ('probe_host_m1_nowin', ['BOARD_POWER_MODE=1', 'BOARD_BOOT_AWAKE_MS=0', NO_HELLO]),
+            ('probe_host_longwin', ['BOARD_BOOT_AWAKE_MS=2400000u', NO_HELLO]),
+            ('probe_host_t300', ['BOARD_TRIAL_CONFIRM_S=300', NO_HELLO]),
+            ('probe_host_never', ['BOARD_TRIAL_CONFIRM_S=NEVER', 'BOARD_TRIAL_EXPIRE_S=600', NO_HELLO]),
+            ('probe_host_never60', ['BOARD_TRIAL_CONFIRM_S=NEVER', 'BOARD_TRIAL_EXPIRE_S=60', NO_HELLO]),
+            ('probe_host_never60_m0', ['BOARD_TRIAL_CONFIRM_S=NEVER', 'BOARD_TRIAL_EXPIRE_S=60', 'BOARD_POWER_MODE=0',
+                                       NO_HELLO]),
+            ('probe_host_hello', []),  # the real default options: boot HELLO phase 130 s
+            # The plan's bench option sets with the phase: P10 / KG-S0 (mode 0), S1 (mode 1), S9 (120 s: the phase
+            # ends with the window).
+            ('probe_host_m0_hello', ['BOARD_POWER_MODE=0']),
+            ('probe_host_m1_hello', ['BOARD_POWER_MODE=1']),
+            ('probe_host_hello120', ['BOARD_BOOT_HELLO_S=120']))
+HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_V12})
+
 # -- D2: the options record per build --
 for module, want in (('probe_host', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
-                     ('probe_host_sim', b'window=120000 mode=2 sim=1 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_sim', b'window=120000 mode=2 sim=1 dcdc=0/0 trial=0 hello=130 test_resets=0 clockp_drop=0 '
+                                        b'jtag_pd_off=1'),
                      ('probe_host_dbg', b'window=120000 mode=2 sim=0 dcdc=1/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
                      ('probe_host_tr', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=1 clockp_drop=0 jtag_pd_off=1'),
-                     ('probe_host_drop', b'window=2147483 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=1 jtag_pd_off=1')):
+                     ('probe_host_drop', b'window=2147483 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=1 jtag_pd_off=1'),
+                     ('probe_host_m0', b'window=120000 mode=0 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_m1', b'window=120000 mode=1 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_m1_nowin', b'window=0 mode=1 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_longwin', b'window=2400000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 '
+                                            b'jtag_pd_off=1'),
+                     ('probe_host_t300', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=300 test_resets=0 clockp_drop=0 '
+                                         b'jtag_pd_off=1'),
+                     ('probe_host_never', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=never/600 test_resets=0 clockp_drop=0 '
+                                          b'jtag_pd_off=1'),
+                     ('probe_host_never60_m0', b'window=120000 mode=0 sim=0 dcdc=0/0 trial=never/60 test_resets=0 '
+                                               b'clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_hello', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 hello=130 test_resets=0 clockp_drop=0 '
+                                          b'jtag_pd_off=1'),
+                     ('probe_host_m0_hello', b'window=120000 mode=0 sim=0 dcdc=0/0 trial=0 hello=130 test_resets=0 '
+                                             b'clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_hello120', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 hello=120 test_resets=0 '
+                                             b'clockp_drop=0 jtag_pd_off=1')):
     assert line_of(boot_host(module).log(), b'opts: ') == b'opts: ' + want + b' guard_ms=1037', module
-print('PASS: options record: window, mode, simulator, DC/DC, trial, test variants, JTAG domain off and guard period '
-      'per build.')
+assert [Host(m).board_setting(i) for m in ('probe_host_hello', 'probe_host_never', 'probe_host_t300', 'probe_host_m1')
+        for i in (14, 15, 16, 17)] == [2, 130, 0, 0, 2, 0, 1, 600, 2, 0, 0, 300, 1, 0, 0, 0]
+print('PASS: options record: window, power mode, simulator, DC/DC, trial (0, T, never/E), boot HELLO phase (only when on), '
+      'test variants, JTAG domain off and guard period per build; the board settings agree.')
+
+
+def ack_loop(h, until_us, closures=(), every=None):
+    """Steps to until_us with an ACK queued whenever none is queued (the station answers every reply
+    window); every(h) runs after each step."""
+    ack = pl.ack(PROBE_ID)
+    for t, d in closures:
+        h.contact_at(t, 1)
+        h.contact_at(t + d, 0)
+    while h.time_us() < until_us:
+        if not h.stat(22):
+            h.ex['memory'].write(h.store, ack, h.frame_buf())
+            h.queue_frame(len(ack))
+        h.app_step()
+        if every:
+            every(h)
+
+
+def wake_up(h):
+    """A WAKE in the next sniff window, stepped until the probe is active."""
+    h.queue_wake(0)
+    while h.mode() == 0:
+        h.app_step()
+
+
+def sleep_recs(recs):
+    return [r for r in recs if r['kind'] == PM_KIND['sleep'] and r['evf'] & 0x80]
+
+
+# -- F1, power mode 0: both constraints held for good (the window never closes), WFI only, chunked and fed --
+h = boot_host('probe_host_m0')
+log = h.log()
+assert line_of(log, b'debug window: ') == b'debug window: no standby, window held (mode 0), a debugger can connect without RST'
+assert held_by(h) == (1, 1) and h.awake_state(6) and h.awake_state(7) and h.awake_state(1)
+seen = []
+recs, _ = run_collect(h, 45 * 60 * 1000, (PM_KIND['sleep'],), step_ms=60000,
+                      until=lambda g: seen.append(held_by(g)) and False)
+log = h.log()
+assert set(seen) == {(1, 1)} and len(seen) == 45 and h.stat(0) == HALT['none'], set(seen)
+assert h.stat(19) == 0 and h.app_stat(0) == 0 and h.app_stat(1) == 0 and h.app_stat(2) > 2600  # no standby, no TI idle: WFI
+assert h.wdt(8) == 0 and h.wdt(12) <= 1100, (h.wdt(8), h.wdt(12))
+assert h.stat(39) == 1 and h.cons_log_n() == 2  # the JTAG domain never switched off; no constraint change after the start
+assert not lines_of(log, b'debug window closed') and line_of(log, b'opts: ').startswith(b'opts: window=120000 mode=0 ')
+snaps = stats_snapshots(log)
+assert len(snaps) >= 44 and all((x['stby'], x['idle'], x['jtag_pd']) == ('0', '0', '1') for _, x, _ in snaps), snaps[-1]
+sniff = [r for r in sleep_recs(recs) if r['a'] >= 59000000]
+assert len(sniff) >= 40 and all(59 <= r['c'] >> 8 <= 62 for r in sniff), [r['c'] >> 8 for r in sniff]  # 1 s chunks
+late = [r for r in sleep_recs(recs) if r['rtc'] > 125 * SEC]
+early = [r for r in sleep_recs(recs) if r['rtc'] < 115 * SEC]
+assert late and all(r['pwr'] & 0xD0 == 0xC0 for r in late) and all(r['pwr'] & 0xD0 == 0x10 for r in early), (late[0], early)
+h.set_standby_blocked(1)  # nothing changes: standby is never used
+assert h.run_to(50 * 60 * 1000) == HALT['none'] and h.wdt(8) == 0 and h.wdt(12) <= 1100
+# An AWAKE (after a WAKE from sniff) leaves the constraints alone: no change, no window line at its end.
+h = boot_host('probe_host_m0')
+assert h.run_to(200000) == HALT['none']
+wake_up(h)
+deliver(h, 1, pl.D_AWAKE, bytes([3]))
+assert h.awake_state(0) and h.awake_state(1) and held_by(h) == (1, 1)
+assert h.run_to(h.time_us() // 1000 + 40000) == HALT['none'] and not h.awake_state(0) and not h.awake_state(1)
+assert held_by(h) == (1, 1) and h.cons_log_n() == 2 and not lines_of(h.log(), b'debug window closed')
+assert lines_of(h.log(), b'] stay-awake: ') and h.wdt(12) <= 1100
+# Without a window (BOARD_BOOT_AWAKE_MS=0): held from the start.
+h = boot_host('probe_host_m0_nowin')
+assert line_of(h.log(), b'debug window: ') == b'debug window: no standby, window held (mode 0), a debugger can connect without RST'
+assert held_by(h) == (1, 1) and not h.awake_state(1) and h.run_to(200000) == HALT['none'] and held_by(h) == (1, 1)
+assert h.stat(19) == 0 and h.app_stat(1) == 0 and h.wdt(12) <= 1100 and h.wdt(8) == 0
+print('PASS: power mode 0: both constraints held for 50 min (window line "window held (mode 0)", never "debug window '
+      'closed", no constraint change after the start, the JTAG domain left on), no standby and no TI idle (WFI only, '
+      'stats stby=0 idle=0), sniff sleeps in 59..62 chunks of 1 s, the longest watchdog-counted time without a feed '
+      '%d ms, no reset, also with standby blocked; ring pwr 0x40|0x80 after the window; an AWAKE changes nothing; the '
+      'same without a window.' % h.wdt(12))
+
+# -- F1, power mode 1: DISALLOW_STANDBY for good, DISALLOW_IDLE released after the window: TI idle, chunked and fed --
+h = boot_host('probe_host_m1')
+assert line_of(h.log(), b'debug window: ') == (b'debug window: no standby for 120 s, a debugger can connect without RST; '
+                                                b'then idle only, never standby (mode 1)')
+assert h.run_to(60000) == HALT['none'] and h.time_us() < 119e6 and held_by(h) == (1, 1) and h.app_stat(1) == 0
+assert h.run_to(600000) == HALT['none'] and held_by(h) == (1, 0) and (h.awake_state(6), h.awake_state(7)) == (1, 0)
+cons = [[h.cons_log(i, k) for k in range(3)] for i in range(min(h.cons_log_n(), 256))]
+assert cons[:2] == [[cons[0][0], 2, 1], [cons[0][0], 3, 1]] and cons[0][0] < 100, cons[:3]
+assert cons[2][1:] == [3, 0] and 120000 <= cons[2][0] <= 121100, cons[2]  # IDLE released at the window end
+assert not [c for c in cons if c[1] == 2 and c[2] == 0]  # STANDBY never released
+assert h.app_stat(1) > 0 and h.stat(19) == 0 and h.app_stat(0) == 0 and h.wdt(12) <= 1100 and h.wdt(8) == 0
+assert h.stat(39) == 1  # the JTAG domain left as it is: standby never comes
+closed = lines_of(h.log(), b'debug window closed')
+assert len(closed) == 1 and closed[0].endswith(b'] debug window closed: idle allowed, standby stays off (mode 1), JTAG power '
+                                               b'domain on') and 120.0 <= float(closed[0][1:closed[0].index(b']')]) <= 121.1
+snaps = stats_snapshots(h.log())
+assert all(x['stby'] == '0' for _, x, _ in snaps) and int(snaps[-1][1]['idle']) > 0 and snaps[0][1]['idle'] == '0'
+# An AWAKE after the window takes DISALLOW_IDLE again and gives it back at its end (a second mode 1 line).
+wake_up(h)
+t0, _ = deliver(h, 1, pl.D_AWAKE, bytes([3]))
+h.app_step()
+assert held_by(h) == (1, 1)
+assert h.run_to(t0 // 1000 + 35000) == HALT['none'] and held_by(h) == (1, 0) and h.wdt(8) == 0
+assert len(lines_of(h.log(), b'debug window closed: idle allowed, standby stays off (mode 1)')) == 2
+h = boot_host('probe_host_m1_nowin')
+assert line_of(h.log(), b'debug window: ') == b'debug window: none; idle only, never standby (mode 1)'
+assert held_by(h) == (1, 0) and h.run_to(200000) == HALT['none'] and held_by(h) == (1, 0)
+assert h.stat(19) == 0 and h.app_stat(1) > 0 and h.wdt(12) <= 1100 and not lines_of(h.log(), b'debug window closed')
+print('PASS: power mode 1: both held in the window, then DISALLOW_IDLE released at 120.0 s (constraint log) and '
+      'DISALLOW_STANDBY never: TI idle after the window, no standby, fed in 1 s chunks (longest unfed %d ms), the JTAG '
+      'domain left on, one "idle allowed, standby stays off (mode 1)" line; an AWAKE takes idle back and releases it '
+      'with a second line; without a window idle only from the start.' % h.wdt(12))
+
+# -- F1, the uncapped window (2400 s, past the old 2147.5 s cap of the signed 32-bit microsecond difference) --
+h = boot_host('probe_host_longwin')
+assert h.run_to(2200000) == HALT['none'] and held_by(h) == (1, 1) and h.awake_state(2) and h.stat(19) == 0
+n2200 = h.app_stat(2)  # WFI calls by 2200 s
+assert h.wdt(8) == 0 and h.wdt(12) <= 1100 and n2200 <= 2200 * 11 // 10 + 200, n2200  # no chunk storm
+assert h.time_us() < 2399e6 and h.cons_log_n() == 2  # (a run stops after a whole sniff sleep)
+assert h.run_to(2600000) == HALT['none'] and held_by(h) == (0, 0) and not h.awake_state(2) and h.stat(19) > 150000
+closed = lines_of(h.log(), b'debug window closed')
+assert len(closed) == 1 and 2400.0 <= float(closed[0][1:closed[0].index(b']')]) <= 2401.0, closed
+assert line_of(h.log(), b'debug window: ') == b'debug window: no standby for 2400 s, a debugger can connect without RST'
+cons = [[h.cons_log(i, k) for k in range(3)] for i in range(min(h.cons_log_n(), 256))]
+assert [c[1:] for c in cons[2:4]] == [[3, 0], [2, 0]] and all(2400000 <= c[0] <= 2401000 for c in cons[2:4]), cons[:5]
+print('PASS: uncapped debug window (2400 s): both constraints still held at 2200 s (past the old 2147.5 s cap), no reset, '
+      '%d WFI calls by 2200 s (1 s chunks, no storm), released at 2400 s with one "debug window closed" line, then '
+      'standby.' % n2200)
+
+# -- F5: deferred (T = 300 s) and never-confirm (E = 600 s) trials on the platform --
+CONFIRMED = mk.SLOT_BASE[0] + mk.OFF['confirmed']
+h = boot_host('probe_host_t300', image=trial_a)
+log = h.log()
+assert line_of(log, b'trial: expire') == b'trial: expire at 420 s unless confirmed (from 300 s, at a station reply)'
+assert line_of(log, b'trial: JTAG') == (b'trial: JTAG power domain on (debugger session since the last pin reset): the planned '
+                                        b'reboot stops in the boot ROM until a pin reset')
+ack_loop(h, 299900000)
+assert u32(h.flash(CONFIRMED, 4), 0) == 0xFFFFFFFF and h.awake_state(9) and h.awake_state(5)
+ack_loop(h, 300600000)
+assert u32(h.flash(CONFIRMED, 4), 0) == 0 and not h.awake_state(9)
+ack_loop(h, 500000000)
+log = h.log()
+assert h.stat(0) == HALT['none'] and h.stat(1) == 0 and re.fullmatch(rb'\[300\.[0-5]\d\d\] trial: confirmed at 300 s',
+                                                                     lines_of(log, b'trial: confirmed')[0]), log[-1500:]
+h = boot_host('probe_host_t300', image=trial_a, jtag=0)  # no station: the expiry at T + 120 s from sniff
+assert not lines_of(h.log(), b'trial: JTAG') and h.run_to(500000) == HALT['sysreset']
+hd = jnl_header(h.journal())
+assert (hd['cause'], hd['detail'], hd['up_s']) == (CAUSE['trial'], 3, 420) and h.time_us() // 1000000 == 420, hd
+assert line_of(h.log(), b'trial: expired') == b'trial: expired at 420 s, not confirmed'
+h = boot_host('probe_host_never', image=trial_a)  # linked the whole time: never confirmed, the planned end at E
+assert line_of(h.log(), b'trial: expire') == b'trial: expire at 600 s (never confirmed)'
+assert expect_reset(h, ack_loop, h, 700000000) == HALT['sysreset'] and h.time_us() // 1000000 == 600
+hd = jnl_header(h.journal())
+assert (hd['cause'], hd['detail'], hd['up_s']) == (CAUSE['trial_end'], 4, 600) and u32(h.flash(CONFIRMED, 4), 0) == 0xFFFFFFFF
+assert line_of(h.log(), b'trial: end') == b'trial: end at 600 s, never confirmed' and h.stat(5) == 0
+g = boot_host('probe_host_never', noinit=h.journal(), src=6, image=trial_a)
+assert line_of(g.log(), b'journal: ') == b'journal: valid boot=2 prev_cause=trial-end prev_up=600'
+assert re.search(rb'\] pm \d+ reset t=600\.\d{3} cause=trial-end detail=4 up=600\r\n', g.log())
+h = boot_host('probe_host_never', image=trial_a)  # the contact closed from 590 s: the reset cuts it 60 s after E
+h.contact_at(590000000, 1)
+assert expect_reset(h, ack_loop, h, 700000000) == HALT['sysreset'] and 660 <= h.time_us() / 1e6 <= 660.2, h.time_us()
+hd = jnl_header(h.journal())
+assert (hd['cause'], hd['detail'], hd['up_s']) == (CAUSE['trial_cut'], 5, 660), hd
+assert line_of(h.log(), b'trial: expired') == b'trial: expired at 600 s, a closure cut after 60 s (now 660 s)'
+g = boot_host('probe_host_never', noinit=h.journal(), src=6, image=trial_a)
+assert line_of(g.log(), b'journal: ') == b'journal: valid boot=2 prev_cause=trial-cut prev_up=660'
+for module in ('probe_host_t300', 'probe_host_never'):  # a confirmed image: no trial lines, no reset
+    h = boot_host(module)
+    ack_loop(h, 700000000)
+    assert h.stat(0) == HALT['none'] and h.stat(1) == 0 and not lines_of(h.log(), b'trial:'), module
+print('PASS: deferred trial on the platform (T = 300 s): boot lines "expire at 420 s unless confirmed" and the JTAG-domain '
+      'warning, the confirmation written by the first ACK from 300 s ("trial: confirmed at 300 s"), no reset by 500 s; '
+      'without a station a planned reset at 420 s (trial-expiry, up 420); never-confirm (E = 600 s): reset at 600 s while '
+      'linked, nothing written (trial-end, detail 4, printed at the next boot), with a closure from 590 s cut at 660 s '
+      '(trial-cut); a confirmed image of either build: no trial line, no reset.')
+
+# -- F5 end to end: the bootloader's cap of 3 trial boots returns to the confirmed image --
+vt_a, vt_b = mk.SLOT_BASE[0] + 0x100, mk.SLOT_BASE[1] + 0x100
+for module, stuck in (('probe_host_never60', False), ('probe_host_never60_m0', True)):
+    flash = bytearray(0x20000)
+    flash[mk.SLOT_BASE[0]:mk.SLOT_BASE[0] + len(img[0])] = with_state(img[0], seq=2, pending=0)
+    flash[mk.SLOT_BASE[1]:mk.SLOT_BASE[1] + len(img[1])] = with_state(img[1], seq=1, confirmed=0)
+    jnl, src, ups, causes = None, 0, [], []
+    for k in range(4):
+        bl = Host(module, flash=[(0, flash)])
+        assert bl.halts('boot_main') == HALT['handoff']
+        flash = bytearray(bl.flash(0, 0x20000))
+        if k == 3:
+            assert bl.stat(13) == vt_b and u32(flash, mk.SLOT_BASE[0] + mk.OFF['rejected']) == 0, (module, hex(bl.stat(13)))
+            break
+        assert bl.stat(13) == vt_a and u32(flash, mk.SLOT_BASE[0] + mk.OFF['trial']) == 0xFFFFFFFF << (k + 1) & 0xFFFFFFFF
+        a = Host(module, flash=[(0, flash)], noinit=jnl)
+        a.set_reg(RESETCTL, src << 1)
+        # The bench rule: armed only with jtag_pd=0 in the banner (a power cycle, or the pin reset the bench
+        # tools end a debugger session with); in mode 0 nothing switches the domain off later.
+        a.set_jtag_pd(0)
+        a.app_init()
+        assert b' jtag_pd=0' in line_of(a.log(), b'power: ') and not lines_of(a.log(), b'trial: JTAG'), module
+        if stuck:  # linked, the contact closed from 5 s: the reset cuts the closure at E + 60 s
+            a.contact_at(5000000, 1)
+            assert expect_reset(a, ack_loop, a, 200000000) == HALT['sysreset']
+        else:
+            assert a.run_to(200000) == HALT['sysreset']
+        jnl, src = a.journal(), 6
+        flash = bytearray(a.flash(0, 0x20000))
+        hd = jnl_header(jnl)
+        ups.append(hd['up_s'])
+        causes.append((hd['cause'], hd['prev_cause'], hd['boot']))
+    want = CAUSE['trial_cut'] if stuck else CAUSE['trial_end']
+    assert causes == [(want, 0, 1), (want, want, 2), (want, want, 3)], (module, causes)
+    assert ups == ([120] * 3 if stuck else [60] * 3) and u32(flash, mk.SLOT_BASE[0] + mk.OFF['confirmed']) == 0xFFFFFFFF, ups
+print('PASS: trial cap end to end (bootloader + application): a never-confirm image (E = 60 s) in slot A boots as a trial '
+      '3 times (trial bits counted), each ending in a planned reset (trial-end at 60 s; power mode 0, linked, a contact '
+      'stuck closed: trial-cut at 120 s), journal kept across them; the 4th boot rejects it and starts the confirmed '
+      'image in slot B.')
+
+# -- F6: the boot HELLO phase on the platform (the default build, 130 s) --
+h = boot_host('probe_host_hello', jtag=0)
+assert h.run_to(118000) == HALT['none'] and h.time_us() < 120e6 and h.stat(19) == 0 and h.awake_state(8)
+stby, _ = run_collect(h, 260000, (PM_KIND['stby'],), step_ms=5000)
+tx = [(h.tx_time(i), h.tx_type(i)) for i in range(h.stat(2))]
+rx = [(h.rx_time(i), h.rx_window(i)) for i in range(h.stat(26))]
+assert {k for _, k in tx} == {0x01}
+t = [x for x, _ in tx]
+fast, slow = t[:31], t[30:]
+assert all(abs(b - a - 100000) <= 2 * RTC_TICK for a, b in zip(fast, fast[1:]))
+gaps = [b - a for a, b in zip(slow, slow[1:])]
+assert all(900000 - 2 * RTC_TICK <= g <= 1100000 + 2 * RTC_TICK for g in gaps[:-1]) and len(set(gaps)) > 20, gaps
+assert abs(t[-1] - t[0] - 130000000) <= 2 * RTC_TICK + 100, t[-1] - t[0]  # the check-in at boot + 130 s
+assert [w for _, w in rx] == [3000] * len(tx) + [12000] * 2 and abs(rx[-1][0] - rx[-2][0] - 60e6) <= 2 * RTC_TICK
+assert rx[-2][0] - t[-1] > 59e6 and h.mode() == 0
+log = h.log()
+start, over = lines_of(log, b'boot hello: no station'), lines_of(log, b'boot hello: over')
+assert len(start) == 1 and start[0].endswith(b'] boot hello: no station reply yet, a HELLO about every 1 s until 130 s')
+assert 3.0 <= float(start[0][1:start[0].index(b']')]) <= 3.1 and len(over) == 1 and over[0].endswith(b' over at 130 s, check-in')
+assert 130.0 <= float(over[0][1:over[0].index(b']')]) <= 130.1 and not h.awake_state(8)
+in_phase = [r for r in stby if 120 * SEC < r['rtc'] < 130 * SEC and r['evf'] & 0x80]
+# Standby between the HELLOs (the first starts at the window end, the last before the clamped check-in slot).
+assert len(in_phase) >= 8 and all(0.8 * SEC < r['b'] - r['rtc'] < 1.1 * SEC for r in in_phase[1:-1]), in_phase
+# ACKs from 60 s: linked within 1.1 s; then normal heartbeats.
+h = boot_host('probe_host_hello')
+assert h.run_to(60000) == HALT['none']
+t_on = h.time_us()
+ack_loop(h, t_on + 1100000)
+assert h.awake_state(5) and not h.awake_state(8) and lines_of(h.log(), b'boot hello: linked')
+ack_loop(h, t_on + 3000000)
+hb = [h.tx_time(i) for i in range(h.stat(2)) if h.tx_type(i) == 0x02]
+assert hb and all(abs(b - a - 100000) <= 2 * RTC_TICK for a, b in zip(hb, hb[1:]))
+# A closure in the phase (asleep between HELLOs): the first TRIGGERED scheduled exactly, its age_us exact.
+h = boot_host('probe_host_hello')
+assert h.run_to(20000) == HALT['none']
+n0 = h.stat(2)
+te = h.time_us() + 345678
+h.contact_at(te, 1)
+h.contact_at(te + 30000, 0)
+assert h.run_to(te // 1000 + 1000) == HALT['none']
+tr = [(h.tx_time(i), h.tx_age(i)) for i in range(n0, h.stat(2)) if h.tx_type(i) == 0x03]
+assert len(tr) == 5 and abs(tr[0][1] - (tr[0][0] - te)) <= 2 * RTC_TICK and tr[0][0] - te <= 2600 + 320 + 200, tr[0]
+assert h.awake_state(8) and not h.awake_state(5)
+# A station's SLEEP answering a HELLO of the phase (probe sleep pending at its power-up): one "ended by the station's
+# SLEEP" line, sniff at once, no other boot hello end line.
+h = boot_host('probe_host_hello')
+assert h.run_to(60000) == HALT['none'] and h.awake_state(8)
+f = pl.sleep(PROBE_ID)
+h.ex['memory'].write(h.store, f, h.frame_buf())
+h.queue_frame(len(f))
+t_sl = h.time_us()
+assert h.run_to(200000) == HALT['none'] and h.mode() == 0 and not h.awake_state(8) and not h.awake_state(5)
+ended = lines_of(h.log(), b'boot hello: ended')
+assert len(ended) == 1 and ended[0].endswith(b"] boot hello: ended by the station's SLEEP"), ended
+assert t_sl / 1e6 <= float(ended[0][1:ended[0].index(b']')]) <= t_sl / 1e6 + 1.15, (t_sl, ended)  # at the next HELLO
+assert lines_of(h.log(), b'] mode SNIFF')[0][1:].startswith(ended[0][1:ended[0].index(b']')])  # sniff at once
+assert not lines_of(h.log(), b'boot hello: over') and not lines_of(h.log(), b'boot hello: linked')
+assert h.stat(2) == len([i for i in range(h.stat(2)) if h.tx_time(i) <= t_sl + 1150000])  # nothing sent after it
+print('PASS: boot HELLO phase on the platform (default build): 31 HELLOs 100 ms apart, then one every 0.9..1.1 s, the check-in '
+      '130 s after the first, 3 ms windows, then sniff (60 s windows); "boot hello" lines at 3 s and 130 s; WFI in the '
+      'window, standby between the HELLOs from 120 s; linked within 1.1 s of ACKs from 60 s; a closure in the phase: '
+      'first TRIGGERED %d us after the edge with an exact age_us; a SLEEP in the phase: sniff, "ended by the station\'s '
+      'SLEEP".' % (tr[0][0] - te))
+
+
+def hello_phase_run(module, n_s):
+    """A station-less boot of a build with the boot HELLO phase (n_s), run to n_s + 130 s with its sleep records
+    collected and the constraints sampled every 2 s. Checks the HELLO timing (31 every 100 ms, then one every
+    0.9..1.1 s, the check-in n_s after the first, 3 ms windows, then two 60 s sniff windows), the two "boot hello"
+    lines, no reset; returns (host, closed sleep records, [(time_us, held_by)])."""
+    h = boot_host(module, jtag=0)
+    seen = []
+    recs, _ = run_collect(h, (n_s + 130) * 1000, (PM_KIND['sleep'],), step_ms=2000,
+                          until=lambda g: seen.append((g.time_us(), held_by(g))) and False)
+    tx = [(h.tx_time(i), h.tx_type(i)) for i in range(h.stat(2))]
+    rx = [(h.rx_time(i), h.rx_window(i)) for i in range(h.stat(26))]
+    t = [x for x, _ in tx]
+    assert {k for _, k in tx} == {0x01}, module
+    assert all(abs(b - a - 100000) <= 2 * RTC_TICK for a, b in zip(t[:31], t[1:31])), module
+    gaps = [b - a for a, b in zip(t[30:], t[31:])]
+    assert all(900000 - 2 * RTC_TICK <= g <= 1100000 + 2 * RTC_TICK for g in gaps[:-1]) and len(set(gaps)) > 20, (module, gaps)
+    assert abs(t[-1] - t[0] - n_s * 1000000) <= 2 * RTC_TICK + 100, (module, t[-1] - t[0])
+    assert [w for _, w in rx] == [3000] * len(tx) + [12000] * 2 and rx[-2][0] - t[-1] > 59e6 and h.mode() == 0, module
+    log = h.log()
+    start, over = lines_of(log, b'boot hello: no station'), lines_of(log, b'boot hello: over')
+    assert len(start) == 1 and 3.0 <= float(start[0][1:start[0].index(b']')]) <= 3.1, (module, start)
+    assert len(over) == 1 and over[0].endswith(b' over at %d s, check-in' % n_s), (module, over)
+    assert n_s <= float(over[0][1:over[0].index(b']')]) <= n_s + 0.1 and not h.awake_state(8), (module, over)
+    assert h.stat(0) == HALT['none'] and h.wdt(8) == 0 and h.stat(1) == 0, module
+    return h, sleep_recs(recs), seen
+
+
+def phase_chunks(sl, t0_s, t1_s):
+    """(planned us, chunks) of the sleeps between the HELLOs of the phase from t0_s to t1_s (the RX windows and
+    the turnarounds are shorter)."""
+    return [(r['a'], r['c'] >> 8) for r in sl if t0_s * SEC < r['rtc'] < t1_s * SEC and r['a'] >= 500000]
+
+
+def bad_chunks(ch):
+    """The phase sleeps that break the rule: every one split into chunks of at most 1 s (one longer than 1 s: at
+    least 2), no chunk storm (a timer that ends a tick early adds a short chunk for the rest, as in version 11)."""
+    return [(a, c) for a, c in ch if not (2 if a > 1010000 else 1) <= c <= 8]
+
+
+# -- F6 with power mode 0 (P10 / KG-S0): the phase in WFI only, every sleep chunked to 1 s and fed, also after the window --
+h, sl, seen = hello_phase_run('probe_host_m0_hello', 130)
+assert {v for _, v in seen} == {(1, 1)} and h.cons_log_n() == 2, set(seen)
+assert h.stat(19) == 0 and h.app_stat(0) == 0 and h.app_stat(1) == 0 and h.wdt(12) <= 1010, (h.stat(19), h.app_stat(1), h.wdt(12))
+ch = phase_chunks(sl, 4, 129)
+assert len(ch) >= 100 and not bad_chunks(ch), (len(ch), bad_chunks(ch))
+assert [1 for a, c in ch if a > 1010000] and [1 for a, c in phase_chunks(sl, 121, 129) if a > 1010000], ch
+late, early = [r for r in sl if r['rtc'] > 121 * SEC], [r for r in sl if r['rtc'] < 119 * SEC]
+assert late and all(r['pwr'] & 0xD0 == 0xC0 for r in late) and all(r['pwr'] & 0xD0 == 0x10 for r in early)
+assert not lines_of(h.log(), b'debug window closed')
+m0_unfed = h.wdt(12)
+# -- F6 with power mode 1 (S1): WFI in the window, TI idle after it, chunked and fed --
+h, sl, seen = hello_phase_run('probe_host_m1_hello', 130)
+assert {v for t, v in seen if t < 119e6} == {(1, 1)} and {v for t, v in seen if t > 122e6} == {(1, 0)}, seen
+assert h.stat(19) == 0 and h.app_stat(0) == 0 and h.app_stat(1) > 0 and h.wdt(12) <= 1010, (h.stat(19), h.app_stat(1), h.wdt(12))
+ch = phase_chunks(sl, 121, 129)
+assert len(ch) >= 6 and not bad_chunks(ch), (len(ch), bad_chunks(ch))
+late = [r for r in sl if r['rtc'] > 121 * SEC]
+assert late and all(r['pwr'] & 0xD0 == 0x40 for r in late)
+closed = lines_of(h.log(), b'debug window closed')
+assert len(closed) == 1 and b'(mode 1)' in closed[0] and 120.0 <= float(closed[0][1:closed[0].index(b']')]) <= 121.1, closed
+# -- F6 with 120 s (S9): the phase ends with the window; then standby and sniff --
+h, sl, seen = hello_phase_run('probe_host_hello120', 120)
+assert {v for t, v in seen if t > 122e6} == {(0, 0)} and h.stat(19) > 100000 and h.wdt(12) <= 1010, (h.stat(19), h.wdt(12))
+closed = lines_of(h.log(), b'debug window closed')
+assert len(closed) == 1 and 120.0 <= float(closed[0][1:closed[0].index(b']')]) <= 120.1, closed
+ch = phase_chunks(sl, 4, 119)
+assert len(ch) >= 100 and not bad_chunks(ch), (len(ch), bad_chunks(ch))
+print('PASS: boot HELLO phase with the bench option sets: power mode 0 (P10: both constraints held throughout, WFI only, '
+      'every phase sleep in 1 s chunks also after the window, longest unfed %d ms, ring pwr 0x40|0x80 after it, no '
+      '"debug window closed"), power mode 1 (S1: idle allowed from 120 s, standby never, the phase sleeps chunked and fed '
+      'in TI idle) and 120 s (S9: the check-in with the window end, then standby); the same HELLO timing, lines and sniff '
+      'in each.' % m0_unfed)

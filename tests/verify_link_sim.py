@@ -9,7 +9,10 @@ when the input is armed, SLEEP, station power loss, probe battery pull, `probe p
 active probe, an OTA under loss ending in a confirmed trial
 image with READY low during the update, closures swept across an OTA_DATA reply, a
 corrupted image, rollback of images that must never confirm (deaf receiver, dead radio,
-dead transmitter), the reply window and reply deadline, a foreign probe on the channel, the
+dead transmitter), deferred (T = 60 s) and never-confirm (E = 150 s) trial images (READY during the
+wait, `probe update off`, the trial cap back to the old image, a stuck contact; these rollbacks and those of
+the broken images also with the boot HELLO phase in every trial), the boot HELLO phase
+against a station powered up later, the reply window and reply deadline, a foreign probe on the channel, the
 station's Wi-Fi service mode end to end (60 s hold, reply flag, probe fast blink, outputs
 unchanged, idle timeout, a probe update from the page, a protocol 1 probe) and the probe on
 a calibrated RC LF clock (+-500 ppm, +-2000 ppm as a stress case). Protocol 4: remote parameters in
@@ -981,19 +984,27 @@ def test_ota_corrupted():
           'running the old image, station reports the failure and does not offer it again.')
 
 
-def test_rollback():
+def test_rollback(hello=0):
     """An update that must never confirm (receiver, whole radio or transmitter broken in the
     new image): three 120 s trials, then the bootloader rejects it and the old image runs
     again. The station's WAKE frames, sent blind while it hears nothing, land in the reply
-    windows of the TX-broken image but do not confirm it (only station replies do)."""
+    windows of the TX-broken image but do not confirm it (only station replies do). With
+    hello (the boot HELLO phase of the default build) every trial spends its 120 s in that
+    phase: the station hears the deaf image about every second, its WAKEs meet the TX-broken
+    image's windows about once a second, and the outcome is the same."""
+    sfx = '_hello' if hello else ''
     for k, (tag, loss) in enumerate(((b'deaf-rx', 0.05), (b'mute', 0.0), (b'txbr', 0.0))):
         bases, ppm = CLOCKS[k % 2]
         s = linked_pair(seed=91 + k, loss=loss, bases=bases, ppm=ppm)
+        if hello:
+            s.c('probe_hello_default', hello)
         assert s.bundle(pl.make_bundle(V3, pl.body(6000, 31), pl.body(6000, 32), build_id=tag)) == 1
         t0 = s.now()
         s.cmd('update')
         s.runfor(30 * S)
         assert s.ss('otaState') == OTA_VERIFY and s.ps('slot') == 1 and s.ps('trial'), s.ota(t0)
+        assert bool(s.u('probe_boot_hello')) == bool(hello), tag  # no station reply reaches the trial image
+        programs = s.ps('programs')
         s.runfor(7 * 60 * S)
         boots = s.boots()
         kinds = [(b[1], b[2], b[3]) for b in boots]
@@ -1002,11 +1013,14 @@ def test_rollback():
         gaps = [b[0] - a[0] for a, b in zip(boots[1:], boots[2:])]
         assert all(120 * S <= g <= 120 * S + 10 * MS for g in gaps), gaps  # trial timeout in the core
         assert s.ps('reboots') == 4 and s.ps('slot') == 0 and s.ps('fw') == V1 and s.ps('linked')
+        assert s.ps('programs') == programs  # the trials wrote nothing (no confirmation)
         assert struct.unpack_from('<I', s.flash(pl.SLOT_BASE[1] + pl.OFF_REJECTED, 4))[0] == 0
         assert s.ss('otaState') == OTA_FAILED and s.ss('otaStatus') == ST_OLD_VERSION, s.ota(t0)
         assert s.ss('updatesOk') == 0 and s.ss('updatesFailed') == 1 and not s.ss('armed')
         if tag == b'deaf-rx':
-            assert s.rx(STATION, [pl.HELLO], since=boots[1][0], until=boots[2][0])  # the trial image was heard
+            heard = s.rx(STATION, [pl.HELLO], since=boots[1][0], until=boots[2][0])  # the trial image was heard
+            assert heard and (not hello or len(heard) >= 80), len(heard)  # with the phase about once a second
+            report['rollback_deaf-rx_hellos_heard' + sfx] = len(heard)
         else:
             assert not s.rx(STATION, since=boots[1][0], until=boots[4][0])
         if tag == b'txbr':
@@ -1016,14 +1030,187 @@ def test_rollback():
             in_win = [w for w in s.rx(PROBE, [pl.WAKE], since=boots[1][0], until=boots[4][0])
                       if [m for m in modes if m[0] < w.t][-1][1] != M_SNIFF]
             assert len(in_win) >= 20, len(in_win)
-            report['rollback_txbr_wakes_ignored'] = len(in_win)
+            report['rollback_txbr_wakes_ignored' + sfx] = len(in_win)
         assert s.out_at(s.now()) == FREE
         s.check_flash_rules()
-        report['rollback_%s_seconds' % tag.decode()] = round((boots[4][0] - boots[1][0]) / S, 1)
-    print('PASS: rollback of an image that must never confirm (deaf receiver at 5 %% loss, dead radio, dead '
-          'transmitter with %d station WAKEs in its reply windows ignored): 3 trials of 120 s, rejected, old image '
-          'back after %.0f s, station reports the failure.'
-          % (report['rollback_txbr_wakes_ignored'], report['rollback_deaf-rx_seconds']))
+        report['rollback_%s_seconds%s' % (tag.decode(), sfx)] = round((boots[4][0] - boots[1][0]) / S, 1)
+    print('PASS: rollback of an image that must never confirm (deaf receiver at 5 %% loss%s, dead radio, dead '
+          'transmitter with %d station WAKEs in its reply windows ignored)%s: 3 trials of 120 s, nothing written, '
+          'rejected, old image back after %.0f s, station reports the failure.'
+          % (', heard %d times in its first trial' % report['rollback_deaf-rx_hellos_heard' + sfx] if hello else '',
+             report['rollback_txbr_wakes_ignored' + sfx],
+             ' with the boot HELLO phase (%d s) in every trial' % (hello // S) if hello else '',
+             report['rollback_deaf-rx_seconds' + sfx]))
+
+
+# ---- 5b. Deferred and never-confirm trials (BOARD_TRIAL_CONFIRM_S), the boot HELLO phase -------------
+def updated_pair(tag, seed, bases=(0, 0), ppm=(0.0, 0.0), hello=0):
+    """Linked pair with an update bundle (build id tag) transferred: returns (sim, time of the trial boot). hello:
+    the boot HELLO phase of every image booted from the update on (the default build: 130 s)."""
+    s = linked_pair(seed=seed, bases=bases, ppm=ppm)
+    if hello:
+        s.c('probe_hello_default', hello)
+    assert s.bundle(pl.make_bundle(V2, pl.body(6000, seed), pl.body(6000, seed + 1), build_id=tag)) == 1
+    assert s.cmd('update') == 0
+    while len(s.boots()) < 2:
+        s.runfor(1 * S)
+    boot_t = s.boots()[1][0]
+    assert s.boots()[1][1:3] == (B_TRIAL, 1) and s.ss('otaState') == OTA_VERIFY
+    return s, boot_t
+
+
+def test_deferred_confirm_ota():
+    """An update whose image confirms only from T = 60 s ("t060"): the station waits in OTA_VERIFY with READY
+    low (the probe flags TRIAL, every reply links but does not confirm) until the confirmation about 60 s after
+    the trial boot, then OTA_DONE and READY; with `probe update off` during the wait READY returns at once and
+    the image still confirms at 60 s."""
+    for k, (bases, ppm) in enumerate(CLOCKS):
+        s, boot_t = updated_pair(b't060-test', 131 + k, bases, ppm)
+        s.run(boot_t + 70 * S)
+        ota = s.ota(boot_t)
+        done = [t for t, st, _ in ota if st == OTA_DONE]
+        assert done and 60 * S <= done[0] - boot_t <= 60 * S + 600 * MS, (ota, boot_t)
+        assert all(b == OFF for _, b in s.outs(boot_t, done[0])) and s.out_at(done[0]) == FREE
+        assert s.ps('linked') and not s.ps('trial') and s.ps('fw') == V2 and s.ss('updatesOk') == 1
+        assert [st for _, st, _ in ota] == [OTA_DONE] and s.ps('programs') > 0
+        assert all(x.flags & pl.F_TRIAL for x in s.tx(PROBE, since=boot_t, until=boot_t + 59 * S))
+        report['deferred_confirm_s'] = round((done[0] - boot_t) / S, 2)
+        s.check_flash_rules()
+    s, boot_t = updated_pair(b't060-test', 141)
+    s.run(boot_t + 20 * S)
+    assert s.out_at(s.now()) == OFF and s.ps('trial')
+    t_off = s.now()
+    assert s.cmd('update_off') == 0
+    s.runfor(1 * S)
+    assert s.first_out(FREE, t_off) is not None and s.first_out(FREE, t_off) - t_off < 600 * MS and s.ps('trial')
+    s.run(boot_t + 70 * S)
+    assert not s.ps('trial') and s.ps('linked') and s.ss('otaState') == OTA_IDLE and s.out_at(s.now()) == FREE
+    hdr = s.flash(pl.SLOT_BASE[1], pl.HEADER_SIZE)
+    assert struct.unpack_from('<I', hdr, pl.OFF_CONFIRMED)[0] == 0
+    print('PASS: deferred confirmation (T = 60 s) after an update: OTA_VERIFY with READY low until the confirmation '
+          '%.1f s after the trial boot, then OTA_DONE and READY; probe update off during the wait restores READY at '
+          'once and the image still confirms.' % report['deferred_confirm_s'])
+
+
+def test_deferred_rollback(hello=0):
+    """A deferred image ("t060") whose station disappears 30 s after the trial boot: three trials that each end
+    180 s after their boot (the expiry), then the bootloader returns to the old image. A station that was powered
+    off (held in reset) restarts without the update state (OTA_IDLE, the bundle kept but not armed) and is READY
+    with the old version; one that stayed powered through a radio outage reports the failure (old version). With
+    hello the 2nd and 3rd trials run the boot HELLO phase (no station), then the check-in, sniff and the expiry."""
+    for outage in (False, True):
+        s, boot_t = updated_pair(b't060-test', 151 + outage, hello=hello)
+        programs = s.ps('programs')
+        s.run(boot_t + 30 * S)
+        back = boot_t + 3 * 180 * S + 10 * S
+        if outage:  # the station hears nothing and is not heard until back
+            for name, v in (('ST_MUTE_T0', s.now()), ('ST_MUTE_T1', back), ('ST_DEAF_T0', s.now()), ('ST_DEAF_T1', back)):
+                s.set(name, v)
+        else:
+            s.power(STATION, False)
+        s.run(back)
+        boots = s.boots()
+        assert [(b[1], b[2], b[3]) for b in boots] == [(B_NORMAL, 0, 255), (B_TRIAL, 1, 255), (B_TRIAL, 1, 255),
+                                                       (B_TRIAL, 1, 255), (B_NORMAL, 0, 1)], (outage, boots)
+        gaps = [b[0] - a[0] for a, b in zip(boots[1:], boots[2:])]
+        assert all(180 * S <= g <= 180 * S + 10 * MS for g in gaps), (outage, gaps)
+        assert s.ps('slot') == 0 and s.ps('fw') == V1 and s.ps('reboots') == 4 and s.ps('programs') == programs
+        for b in boots[2:4]:  # the trials without a station: 3 s of HELLOs (with the phase: then one a second to 130 s)
+            hellos = s.tx(PROBE, [pl.HELLO], since=b[0], until=b[0] + 180 * S)
+            n, last = len(hellos), hellos[-1].t - b[0]
+            assert (140 <= n <= 175 and 129 * S < last < 131 * S) if hello else (n <= 35 and last < 4 * S), (outage, n, last)
+            assert all(x.flags & pl.F_TRIAL for x in hellos)
+        t_on = s.now()
+        if not outage:
+            s.power(STATION, True)
+        s.runfor(65 * S)
+        assert s.first_out(FREE, t_on) is not None and s.ps('linked') and s.ps('fw') == V1, outage
+        assert s.ss('versionKnown') and s.ss('fw') == V1 and not s.ss('armed'), outage
+        if outage:
+            assert s.ss('otaState') == OTA_FAILED and s.ss('otaStatus') == ST_OLD_VERSION, s.ota()
+            assert s.ss('updatesFailed') == 1 and s.ss('offers') == 1
+        else:  # restarted: its counters too
+            assert s.ss('otaState') == OTA_IDLE and s.ss('updatesFailed') == 0 and s.ss('offers') == 0, s.ota()
+        s.check_flash_rules()
+    print('PASS: deferred image with the station gone 30 s after the trial boot%s: 3 trials of 180 s (T + 120 s), the old '
+          'image back; a station powered off meanwhile restarts without the update (READY with the old version, not '
+          'offered again), one that stayed powered through a radio outage reports the failure (old version), READY.'
+          % (' (boot HELLO phase of %d s: the trials without a station send a HELLO about every second until then)'
+             % (hello // S) if hello else ''))
+
+
+def test_never_rollback(hello=0):
+    """A never-confirm image ("n150") with the station linked the whole time: three planned ends 150 s after each
+    trial boot, never confirmed (nothing written), then the old image and the station reports the failure; with
+    the contact stuck closed from the first trial boot each trial lasts 210 s (the 60 s closure bound). hello: the
+    boot HELLO phase in every image (ended by the first station reply)."""
+    for stuck in (False, True):
+        s, boot_t = updated_pair(b'n150-test', 161 + stuck, hello=hello)
+        programs = s.ps('programs')
+        if stuck:
+            s.contact(s.now() + 1 * MS)  # within the first second of the trial
+        life = 210 * S if stuck else 150 * S
+        s.run(boot_t + 3 * life + 5 * S)
+        if stuck:
+            s.contact(s.now() + 1 * MS)
+        s.runfor(5 * S)
+        boots = s.boots()
+        assert [(b[1], b[2], b[3]) for b in boots] == [(B_NORMAL, 0, 255), (B_TRIAL, 1, 255), (B_TRIAL, 1, 255),
+                                                       (B_TRIAL, 1, 255), (B_NORMAL, 0, 1)], (stuck, boots)
+        gaps = [b[0] - a[0] for a, b in zip(boots[1:], boots[2:])]
+        assert all(life <= g <= life + 200 * MS for g in gaps), (stuck, gaps)
+        assert s.ps('programs') == programs and s.ps('slot') == 0 and s.ps('fw') == V1
+        assert s.ss('otaState') == OTA_FAILED and s.ss('otaStatus') == ST_OLD_VERSION, (stuck, s.ota(boot_t))
+        assert s.ss('updatesFailed') == 1 and s.ss('updatesOk') == 0
+        s.check_flash_rules()
+    print('PASS: never-confirm image with the station linked%s: 3 planned ends 150 s after each trial boot (210 s with a '
+          'contact stuck closed), nothing written, then the old image; the station reports the failure (old version).'
+          % (' (boot HELLO phase of %d s in every image)' % (hello // S) if hello else ''))
+
+
+def test_boot_hello_station_late():
+    """The probe boots with no station (the boot HELLO phase, 130 s); a paired station powered up at 30, 60, 100 or
+    125 s finds it within 10 s: one blind HELLO about every second, some meeting the station's WAKE cycle, the jitter
+    keeps them from meeting it every time. A station powered up after the phase (160 s) wakes it from sniff within
+    one sniff period."""
+    worst = {}
+    for t_on in (30 * S, 60 * S, 100 * S, 125 * S):
+        for k in range(6):
+            bases, ppm = CLOCKS[k % 2]
+            s = Sim(seed=170 + k, bases=bases, ppm=ppm)
+            s.factory()
+            s.c('station_nvs', 1, PID)
+            s.c('probe_hello_default', 130 * S)
+            s.power(PROBE, True)
+            t = t_on + k * 173 * MS
+            s.run(t)
+            assert s.u('probe_boot_hello') and not s.ps('linked')
+            s.power(STATION, True)
+            s.runfor(12 * S)
+            ready = s.first_out(FREE, t)
+            assert ready is not None and ready - t <= 10 * S, (t_on, k, ready and ready - t)
+            worst[t_on] = max(worst.get(t_on, 0), ready - t)
+            assert s.ps('linked') and not s.u('probe_boot_hello')
+    late = 0
+    for k in range(2):
+        bases, ppm = CLOCKS[k]
+        s = Sim(seed=190 + k, bases=bases, ppm=ppm)
+        s.factory()
+        s.c('station_nvs', 1, PID)
+        s.c('probe_hello_default', 130 * S)
+        s.power(PROBE, True)
+        s.run(160 * S)
+        assert s.ps('mode') == M_SNIFF
+        s.power(STATION, True)
+        s.runfor(65 * S)
+        ready = s.first_out(FREE, 160 * S)
+        assert ready is not None and ready - 160 * S <= 61 * S, ready
+        late = max(late, ready - 160 * S)
+    report['boot_hello_station_late_worst_s'] = {str(t // S): round(w / S, 2) for t, w in worst.items()}
+    report['boot_hello_after_phase_s'] = round(late / S, 1)
+    print('PASS: boot HELLO phase (130 s) with the station powered up later: READY within %s s after a power-up at '
+          '30 / 60 / 100 / 125 s (6 phases each, both clock sets); after the phase (160 s) within %.1f s (sniff).'
+          % (' / '.join('%.1f' % (worst[t] / S) for t in sorted(worst)), late / S))
 
 
 # ---- 6. Reply margin and interference ----------------------------------------------------
@@ -2019,6 +2206,13 @@ def main():
     test_ota_closure_at_result()
     test_ota_corrupted()
     test_rollback()
+    test_rollback(hello=130 * S)  # the default build: the boot HELLO phase in every trial
+    test_deferred_confirm_ota()
+    test_deferred_rollback()
+    test_deferred_rollback(hello=130 * S)
+    test_never_rollback()
+    test_never_rollback(hello=130 * S)
+    test_boot_hello_station_late()
     test_reply_margin()
     test_interferer()
     test_service_mode()

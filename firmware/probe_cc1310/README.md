@@ -71,9 +71,11 @@ halts the CPU.
   core that no longer answers after a bad override or patch), an endless loop, an interrupt
   storm, a wait in idle mode that never ends. An update that hangs before its first
   station reply is still unconfirmed and uses up one bootloader trial per reset, so it is
-  rolled back after three trials. That reply confirms the image (see
-  [Making an update bundle](#making-an-update-bundle)), so a hang after it only resets the
-  probe: the image stays installed.
+  rolled back after three trials. With `BOARD_TRIAL_CONFIRM_S=0` (the default) that reply
+  confirms the image (see [Making an update bundle](#making-an-update-bundle)), so a hang
+  after it only resets the probe: the image stays installed. A deferred trial (T) confirms
+  only at a reply from T s, so a hang up to T s (and after it, until a reply) is still rolled
+  back; a never-confirm trial is always rolled back.
 - It does **not** count in standby: it runs from the MCU clock. Sleeps of any length (60 s
   in sniff) need no feed, and an image that sleeps in standby forever is not caught; the
   core's 120 s trial reset covers that case for an unconfirmed image only if its timer
@@ -89,11 +91,29 @@ halts the CPU.
   counting; it ends on its own, with `probe awake off` or `probe sleep`, and at most 30 minutes
   later (see [docs/probe-link.md](../../docs/probe-link.md#remote-parameters-and-directives)).
   Under `probe sleep` the station wakes the probe for it and lets it sleep again afterwards.
+- The bench power modes (`BOARD_POWER_MODE`, see [Build options](#build-options)) keep standby
+  off after the window as well, so their sleeps are chunked and fed for good. The rule, per
+  power mode after the window:
+
+  | Situation | Mode 0 (WFI only) | Mode 1 (TI idle) | Mode 2 (standby, default) |
+  |---|---|---|---|
+  | Every loop step, every flash erase (before and after) | fed | fed | fed |
+  | Radio waits | WFI under `DISALLOW_IDLE`, bounded by the guard timers | same | same |
+  | Sleep in the window or an AWAKE | chunks of at most 1 s, fed (WFI) | same | same |
+  | Sleep after the window | chunks of at most 1 s, fed, for good (WFI) | the same in TI idle | one piece in standby, not fed; a standby a driver blocks ends in a watchdog reset |
+  | Longest watchdog-counted time without a feed | about 1 s plus one step | same | in the window or an AWAKE about 1 s plus one step; after the window up to the whole sleep (not counted in standby; a standby a driver blocks resets 4 s after the last feed) |
+
+  Modes 0 and 1 have no standby, so the watchdog catches every hang there; in mode 2 a hang
+  in standby is caught only by the ClockP guard (or, on the bench, the T2b reset).
 - The bootloader starts the watchdog before it jumps to a trial image, so a trial image
-  that hangs even before its own `main()` resets too. The trial ends at the first station
-  reply, normally the ACK to the image's first HELLO, long before the first watchdog reset
-  4 s after the start; so an image that never feeds the watchdog still passes its trial if
-  it hears that reply. A confirmed image is started without it and arms it in `main()`.
+  that hangs even before its own `main()` resets too. With `BOARD_TRIAL_CONFIRM_S=0` the
+  trial ends at the first station reply, normally the ACK to the image's first HELLO, long
+  before the first watchdog reset 4 s after the start; so an image that never feeds the
+  watchdog still passes its trial if it hears that reply. A deferred trial (T) confirms only
+  from T s, so such an image is reset every 4 s, never reaches T and is rolled back after
+  three trials; a never-confirm trial is always rolled back (see
+  [Making an update bundle](#making-an-update-bundle)). A confirmed image is started without
+  it and arms it in `main()`.
 - A watchdog reset is a warm reset, which `SetupTrimDevice` turns into a pin reset on the
   CC13x0, so `HELLO.reset_reason` reports 1. VERIFY on hardware, together with TI's
   statement that the watchdog keeps its configuration in standby (the firmware re-arms it
@@ -402,8 +422,12 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
-| `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window, at most 2147483. The station's stay-awake directive (`probe awake`) holds the same constraints at any time, with or without a window. Application only. |
-| `BOARD_JTAG_PD_OFF` | 1 | At the end of the debug window (or an AWAKE), request the JTAG power domain off: a debugger session leaves it on and standby is not the real one while it is. 0 = leave it (bench A/B tests). Application only. |
+| `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window; at most 4294967295 (49.7 days: the window end is a 64-bit uptime, there is no other cap). The station's stay-awake directive (`probe awake`) holds the same constraints at any time, with or without a window. Application only. |
+| `BOARD_JTAG_PD_OFF` | 1 | At the end of the debug window (or an AWAKE), request the JTAG power domain off: a debugger session leaves it on and standby is not the real one while it is. 0 = leave it (bench A/B tests). Only where standby becomes allowed, so never in power modes 0 and 1. Application only. |
+| `BOARD_POWER_MODE` | 2 | Power mode after the window and after an AWAKE: 0 = both constraints held for good (WFI only, the window never closes: a debugger can always connect without RST); 1 = `DISALLOW_STANDBY` held for good, `DISALLOW_IDLE` released (TI's idle mode, never standby); 2 = both released (standby). Modes 0 and 1 chunk their sleeps to 1 s and feed the watchdog for good (see "Watchdog"). Bench modes: never for the field (the cell). Application only. |
+| `BOARD_TRIAL_CONFIRM_S` | 0 | Trial confirmation of an updated image. 0 = at the first station reply, reset at 120 s without one. T (1..2020) = deferred: only a station reply from T s after the boot confirms; still unconfirmed at T + 120 s, it resets into the bootloader's choice. `NEVER` (with `BOARD_TRIAL_EXPIRE_S`) = never confirmed, a planned reset at E s. With T or `NEVER` the reset after the expiry waits for a closed contact at most 60 s. See "Making an update bundle". Application only. |
+| `BOARD_TRIAL_EXPIRE_S` | (none) | E (1..2140 s), only with `BOARD_TRIAL_CONFIRM_S=NEVER`: the planned reset of the never-confirm trial. With the bootloader's cap of 3 trial boots the confirmed image returns after about 3 x E s. Application only. |
+| `BOARD_BOOT_HELLO_S` | 130 | Boot HELLO phase: during the first N s after the boot, while no station has replied, a HELLO about every 1 s (+-100 ms) with its reply window after the 3 s first-link time, so a station that comes up later finds the probe within about a second instead of a sniff period; then the check-in and sniff as before. 0 = off; up to 3 s changes nothing; at most 2000. 130 keeps it apart from the 120 s window on the bench; the final value is 120. Cost after a reset with no station reply: about 127 HELLOs (each with its status tail, a 3 ms window and the 1 Hz flash, about 0.17 mAs), about 22 mAs (about 0.006 mAh) per boot; continuous (about 0.17 mA) only in a reset loop shorter than the phase (see "Power estimate" in docs/probe-link.md). Application only. |
 | `BOARD_TEST_RESETS` | 0 | Bench test variant: two planned test resets (watchdog, system reset) that prove the journal; needs the event log and a window of at least 70 s. See "Bench test variants". Never for the field. |
 | `BOARD_TEST_CLOCKP_DROP` | 0 | Bench test variant: one ClockP compare event dropped at 300 s of a boot that a power-on with a cold journal armed, which the ClockP guard must rescue; needs a window of at least 310 s. See "Bench test variants". Never for the field. Only one test variant per image. |
 | `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
@@ -427,6 +451,7 @@ image:
 
 The other options (`BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE`, `BOARD_DEBUG_UART`,
 `BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`, `BOARD_BOOT_AWAKE_MS`, `BOARD_BRINGUP`, `BOARD_JTAG_PD_OFF`,
+`BOARD_POWER_MODE`, `BOARD_TRIAL_CONFIRM_S`, `BOARD_TRIAL_EXPIRE_S`, `BOARD_BOOT_HELLO_S`,
 `BOARD_TEST_RESETS`, `BOARD_TEST_CLOCKP_DROP`) are application-only and may differ between
 bundles. `make bundle` and `make check` check that the application binary contains a
 `CMD_PROP_RADIO_DIV_SETUP` with the configured front end (`mkimage.py dump --rf-frontend
@@ -637,29 +662,48 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
 ### After programming
 
 - The bootloader starts slot A, the probe goes to ACTIVE and sends HELLO with the 3 s
-  first-link timeout. With no station in range, it falls back to SNIFF.
+  first-link timeout (a HELLO every 100 ms). With no station in range it then goes on with the
+  boot HELLO phase (`BOARD_BOOT_HELLO_S`, 130 s by default): a HELLO about every second until
+  130 s after the boot, so a station switched on later finds it within about a second; then
+  its check-in, and it falls back to SNIFF.
 - **Bring-up log (default while `BOARD_BRINGUP=1`).** Read J2 TXD (DIO3) at 115200 8N1 with a
   3.3 V UART; with the LaunchPad wiring above it is the XDS110's backchannel UART (the
   "Application/User UART" serial port). One timestamped line per event, like `dmesg`:
   ```
-  [0.000] mh20 probe boot: fw 0000000b, slot A, reset: pin or watchdog, id 12345678
+  [0.000] mh20 probe boot: fw 0000000c, slot A, reset: pin or watchdog, id 12345678
   [0.006] vdds 3320 mV, chip id 2b9be02f, radio open, contact NC, JTAG power domain off
   [0.011] debug window: no standby for 120 s, a debugger can connect without RST
   [0.019] reset: src=1 resetctl=0x00000002 ctl1=0x00000000 warmreset=0x00000004 rtc_start=812.345
   [0.027] power: pwrctl_boot=0x00000000 pwrctl=0x00000000 jtag_pd=0
   [0.033] journal: valid boot=7 prev_cause=none prev_up>=780 (unplanned)
-  [0.044] opts: window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1 guard_ms=1037
+  [0.044] opts: window=120000 mode=2 sim=0 dcdc=0/0 trial=0 hello=130 test_resets=0 clockp_drop=0 jtag_pd_off=1 guard_ms=1037
   [0.049] post-mortem: 31 records, seq 2146..2176
   [0.058] pm 2146 sleep t=811.910 plan=95 end=812.005 timer chunks=1 cmp=812.005 evf=0/1 pwr=0x20 vdds=3312
   ...
   [0.330] mode ACTIVE, not linked
-  [0.730] mode ACTIVE, linked
+  [3.330] boot hello: no station reply yet, a HELLO about every 1 s until 130 s
   [60.083] stats up=60 boot=7 jnl=valid
   ...
   [120.000] debug window closed: standby allowed, JTAG power domain off
+  [130.330] boot hello: over at 130 s, check-in
+  [130.341] mode SNIFF, not linked
   ```
+  With a station in range the probe links at its first HELLO instead (`mode ACTIVE, linked`;
+  `boot hello: linked` when that happened during the phase). A station that answers a HELLO of
+  the phase with SLEEP (`probe sleep` pending) ends it with `boot hello: ended by the station's
+  SLEEP`, and the probe sniffs.
   The lines from `reset:` to the `pm` records and the `stats` lines are described in
   [Journal, stats and post-mortem ring](#journal-stats-and-post-mortem-ring).
+  The window line names the power mode (`BOARD_POWER_MODE`): mode 1 adds `; then idle only,
+  never standby (mode 1)` and its window ends with `debug window closed: idle allowed, standby
+  stays off (mode 1), JTAG power domain on|off` (reported, not changed); mode 0 prints
+  `debug window: no standby, window held (mode 0), a debugger can connect without RST` and never
+  `debug window closed`; without a window mode 1 prints `debug window: none; idle only, never
+  standby (mode 1)`. A deferred or never-confirm trial image adds `trial: expire at <s> s
+  unless confirmed (from <T> s, at a station reply)` or `trial: expire at <E> s (never
+  confirmed)` after the `opts` line, then `trial: confirmed at <s> s` when it confirms, or
+  before its planned reset `trial: expired at <s> s, not confirmed`, `trial: end at <s> s, never
+  confirmed` or `trial: expired at <s> s, a closure cut after 60 s (now <s> s)`.
   The JTAG power domain: a debugger session leaves it on, and standby is not the real one
   while it is; the end of the debug window requests it off (`BOARD_JTAG_PD_OFF`, default 1;
   a debugger that connects later powers it up again). On the bench it was already off
@@ -671,7 +715,18 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   waiting for the debugger: no banner, no radio, until a pin reset (XDS110 RST) or a power
   cycle. Seen on the bench on 2026-12-07; the same `probe reset` with no session since the
   last pin reset rebooted at once. The reboot log line says when the domain is on. In the
-  field there is no debugger, so this is a bench-only trap.
+  field there is no debugger, so this is a bench-only trap. **OTA trial steps:** after every
+  DSLite session, power-cycle the probe (or give it the pin reset that the bench tools end
+  their sessions with), and arm an update only when the latest banner shows `jtag_pd=0`. The
+  planned reboots of a deferred or never-confirm trial (`BOARD_TRIAL_CONFIRM_S`) are system
+  resets too: with the domain on they stop in the boot ROM and the bootloader's trial cap goes
+  on only after a pin reset (it counts the trial at the next trial boot). Such an image warns
+  at its boot: `trial: JTAG power domain on (debugger session since the last pin reset): the
+  planned reboot stops in the boot ROM until a pin reset`. In power modes 0 and 1 the window
+  never switches the domain off, so the state the banner shows holds for the whole run: a
+  standby, idle or trial-reboot result counts only with `jtag_pd=0` in the banner (seen after
+  an app-only flash followed by a pin reset, or after a power cycle; on after a DSLite connect
+  without a pin reset); with `jtag_pd=1` power-cycle first.
   Each line carries the time of its event. Mode and link changes (noted after every core
   step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
   their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf fs`,
@@ -735,19 +790,25 @@ The bring-up log prints it after the debug window line:
   | `none` | (no planned reset) | |
   | `ota` | reboot after an OTA update | 6 |
   | `station-reset` | the station's `probe reset` (RESET directive) | 6 |
-  | `trial-expiry` | an unconfirmed trial image at 120 s | 6 |
+  | `trial-expiry` | an unconfirmed trial image at 120 s, or at T + 120 s (`BOARD_TRIAL_CONFIRM_S=T`) | 6 |
   | `init-fail` | `PIN_init` (detail 1), `PIN_open` (2) or `RF_open` (3) failed | 6 |
   | `wdt-test` | `BOARD_TEST_RESETS` test 1 | 1 (a watchdog reset reads as a pin reset) |
   | `test` | `BOARD_TEST_RESETS` test 2 | 6 |
   | `reboot` | a core reboot without a reason (not expected) | 6 |
+  | `trial-end` | the planned end of a never-confirm trial at E s (`BOARD_TRIAL_CONFIRM_S=NEVER`) | 6 |
+  | `trial-cut` | either trial reset, after waiting 60 s for a closure to end (T and `NEVER` only) | 6 |
+
+  The numbers 0..9 in this order are the journal's `cause` byte (the bench tools decode it);
+  `detail` is the core's reboot reason (3 trial expiry, 4 trial end, 5 trial cut).
 
   `(unplanned)`: no planned cause and a reset other than a power-on (RST, the watchdog, a
   brown-out); `(unplanned: fault handler or debugger)`: a system reset without a planned cause;
   `(planned reset did not complete: src <n>)`: a planned cause, but another reset came first.
-- `opts: window= mode= sim= dcdc= trial= test_resets= clockp_drop= jtag_pd_off= guard_ms=`: the
-  build options that matter on the bench (`mode=2`: standby allowed after the window, the only
-  power mode so far; `trial=0`: a trial image confirms at the first station reply; `dcdc=<CCFG
-  option>/<runtime: 0>`).
+- `opts: window= mode= sim= dcdc= trial= [hello=] test_resets= clockp_drop= jtag_pd_off= guard_ms=`:
+  the build options that matter on the bench (`mode=<BOARD_POWER_MODE>`: 2 standby allowed after
+  the window, 1 TI idle only, 0 WFI only; `trial=0`: a trial image confirms at the first station
+  reply, `trial=<T>` from T s, `trial=never/<E>` never, planned reset at E s; `hello=<s>` the boot
+  HELLO phase, only when on; `dcdc=<CCFG option>/<runtime: 0>`).
 - `post-mortem: <n> records, seq <first>..<last>` (or `none (journal <state>)`), then the
   records of the previous boots, oldest first: at most 31, because the new boot's own `boot`
   record has already taken the oldest slot when they are printed.
@@ -758,8 +819,9 @@ The post-mortem ring holds the last 32 records (at 10 Hz about 1 s): every sleep
 so one cut by a reset is skipped. Times are seconds.milliseconds of the RTC of the boot that
 wrote them; `cmp` is the ClockP compare (AON RTC channel 0), `evf` the RTC event flags of
 channels 0/1/2 (bits 0/1/2) at the record's start / end, `pwr` PWRCTL[2:0] plus JTAG_PD_ON
-(0x08), the debug window or an AWAKE holding the power constraints (0x10) and the contact input
-armed (0x20), `vdds` the BATMON reading:
+(0x08), the debug window or an AWAKE holding the power constraints (0x10), the contact input
+armed (0x20) and, outside the window and an AWAKE, the power mode holding `DISALLOW_STANDBY`
+(0x40, modes 0 and 1) and `DISALLOW_IDLE` (0x80, mode 0), `vdds` the BATMON reading:
 
 ```
 pm <seq> boot t= resetctl= rtc_start= boot= jnl=        (written before the RTC restarts: t is still the old RTC)
@@ -887,11 +949,38 @@ python3 tools/mkimage.py verify --sclk-lf RCOSC_LF --dcdc off ../../build/probe_
    sends the probe the image for its **inactive** slot.
 4. After the transfer, the probe reboots into the new image as a trial. The new image
    confirms itself on the first station reply addressed to the probe (ACK, SLEEP or an OTA
-   frame). A WAKE does not count: the station sends WAKE blind, so an image whose
+   frame; with `BOARD_TRIAL_CONFIRM_S=0`, the default, see the variants below). A WAKE does not count: the station sends WAKE blind, so an image whose
    transmissions the station cannot hear must not confirm itself. If it is still
    unconfirmed 120 s after boot, it resets; if it hangs, the watchdog resets it after 4 s.
    After three failed trials, the bootloader marks it rejected and the previous image runs
    again. See "OTA" in [docs/probe-link.md](../../docs/probe-link.md).
+
+Two trial variants for the bench (`BOARD_TRIAL_CONFIRM_S`, see "Build options"; the bootloader
+is the same):
+
+- **Deferred confirmation, `T`.** Station replies during the first T s link the trial image and
+  keep it awake but do not confirm it (no flash write; TRIAL stays in every frame); the first
+  reply from T s confirms it (`trial: confirmed at <s> s`). Without one by T + 120 s it resets
+  (`trial-expiry`). With the station gone from 60 s after the trial boot, the trial cap returns
+  the previous image after 3 x (T + 120) s.
+- **Never confirmed, `NEVER` with `BOARD_TRIAL_EXPIRE_S=E`.** The image never confirms and never
+  writes flash; it resets at E s (`trial-end`), so after 3 x E s the bootloader's cap of 3 trial
+  boots rejects it and the previous image runs again: the rollback proof. The station then
+  reports the update failed ("old version"), the expected result.
+- In both a closed contact delays the reset after the expiry at most 60 s, then the reset cuts
+  it (`trial-cut`): a broken NC wire reads as a permanent touch and must not keep an unconfirmed
+  image running. Worst case per trial about T + 180 s or E + 60 s. (With 0 the wait has no
+  limit, as before.)
+- The station: after the update it waits in OTA_VERIFY while the probe flags TRIAL, with READY
+  low, for T s (deferred) or until the rollback (never). `probe update off` ends that wait and
+  restores READY; a later reply still confirms a deferred image. The station sends no directive
+  to a TRIAL frame, so `probe awake`, `probe reset`, remote parameters and simulator control are
+  not available during such a trial; the probe also answers CONFIG, DEFAULTS, SIM and an
+  OTA_OFFER with BUSY on a trial, so a manual rollback by OTA waits for the expiry.
+- Bench: after every DSLite session power-cycle the probe (or give it the pin reset the bench
+  tools end their sessions with) and arm such an update only when the latest banner shows
+  `jtag_pd=0` (see "Bench caution" in "After programming"): its planned resets are system
+  resets, and the trial image's boot line warns when the domain is on.
 
 The application may erase and program only the inactive slot. In its own header, it may
 write only the state words. The bootloader, CCFG and running image cannot be overwritten
@@ -946,12 +1035,34 @@ rolls it back.
     variants (the 4-boot test reset sequence, 300 random reset sequences with at most 2 test
     resets per arming, skips with the JTAG domain on or a trial image; the ClockP drop rescued
     once, armed only by a cold power-on, never repeated after the watchdog reset of a failed
-    rescue).
+    rescue);
+  - version 11 equivalence: the golden digests of seven scenarios (every TX and RX window, the
+    halt, standby and idle time, watchdog feeds, the constraints and their event log, the
+    statistics, the UART log and the journal) recorded from the version 11 firmware, which the
+    builds with `BOARD_POWER_MODE=2`, `BOARD_TRIAL_CONFIRM_S=0` and `BOARD_BOOT_HELLO_S=0` must
+    reproduce;
+  - power modes 0 and 1 (constraints held for 50 min or idle only after the window, no standby,
+    sleeps fed in 1 s chunks: the longest watchdog-counted time without a feed about 1 s, the
+    JTAG domain left on, an AWAKE, no window), the uncapped window (2400 s);
+  - deferred and never-confirm trials (boot lines, the confirmation at T, the planned resets and
+    their journal causes, a closure cut 60 s after the expiry) and the bootloader's trial cap end
+    to end (bootloader and application in turn, back to the confirmed image after 3 trials);
+  - the boot HELLO phase of the default build (HELLO timing, its lines, WFI then standby between
+    the HELLOs, linking, a closure in it, a station's SLEEP ending it) and with the bench option
+    sets (power mode 0 and 1: every sleep of the phase chunked and fed, also after the window;
+    120 s: the phase ending with the window).
 
   These tests check the platform logic against the model, not the TI drivers or the chip.
+- **Core and co-simulation tests.** `tests/verify_probe_core.py` runs `common/probe_core.c` on a
+  simulated platform (also the deferred and never-confirm trials, the bounded closure wait, the
+  trial cap and the boot HELLO phase) and `tests/verify_link_sim.py` runs it against the real
+  station logic (also an update with a deferred or never-confirm image, `probe update off`, the
+  rollback with the station gone, the rollbacks of broken and never-confirm images with the boot
+  HELLO phase in every trial, and a station powered up during or after the boot HELLO phase).
 - **`make check`.** This is the SDK-less compile, link and image check. It also checks the
   CCFG settings of the build options, an `LF_RCOSC=0 DCDC=1` CCFG variant, the RF front
-  end found in the application binary, the test variants (and the option combinations that must
+  end found in the application binary, the test variants, the power modes, the trial and boot
+  HELLO options with their limits (and the option combinations that must
   not compile), and that the journal's SRAM is clear of the bootloader and of the application's
   `.bss` and stack. See [check/README.md](check/README.md) for what it proves and what it does not.
 

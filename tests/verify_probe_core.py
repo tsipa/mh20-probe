@@ -2,11 +2,13 @@
 platform: boot and first link, sniff and WAKE, heartbeat cadence and reply windows, link
 timeout, SLEEP, TRIGGERED latency and burst, CONTACT heartbeats, bounce, chatter and release, LED
 pattern (also the fast blink while the station reports service mode), battery, trial
-confirmation and timeout, the OTA client with real images (happy path, rollback and every
-failure), malformed frames, longer bodies of newer stations and 32-bit clock wrap-around; protocol 4:
-the status tail and report delivery, the check-in before every sniff the probe starts itself, remote
-parameters (apply, refuse, busy, probation, confirm, revert, limits, the trip path unchanged) and the
-AWAKE, RESET and SIM directives."""
+confirmation and timeout (also deferred to T s, never-confirm with a planned reset at E s, the
+bounded wait for a closure after the expiry and the bootloader's 3-trial cap), the boot HELLO phase
+(a HELLO about every second until 130 s while no station replies), the OTA client with real images
+(happy path, rollback and every failure), malformed frames, longer bodies of newer stations and
+32-bit clock wrap-around; protocol 4: the status tail and report delivery, the check-in before every
+sniff the probe starts itself, remote parameters (apply, refuse, busy, probation, confirm, revert,
+limits, the trip path unchanged) and the AWAKE, RESET and SIM directives."""
 from pathlib import Path
 import struct
 import sys
@@ -30,6 +32,9 @@ B_LED, B_IRQ, B_ABORT, B_LONG, B_ABORTED, B_GOT, B_SCHED = 1, 2, 4, 8, 16, 32, 6
  P_CHATTER_T0, P_CHATTER_T1, P_CHATTER_PERIOD, P_CHATTER_WIDTH, P_SCHED_HOT, P_SCHED_COLD) = range(18)
 # probe_config_t word indices for set_cfg (see test_default_config)
 CFG_LINK_TIMEOUT, CFG_TRIAL_CONFIRM = 7, 13
+CFG_HELLO, CFG_HELLO_PERIOD, CFG_HELLO_JITTER, CFG_TRIAL_DEFER, CFG_TRIAL_HOLD = 20, 21, 22, 23, 24
+TRIAL_NEVER = 0xFFFFFFFF  # PROBE_TRIAL_NEVER
+REBOOT_TRIAL, REBOOT_TRIAL_END, REBOOT_TRIAL_CUT = 3, 4, 5
 LEAD_COLD, LEAD_HOT, RX_LEAD, IRQ, ERASE_US = 900, 150, 300, 25, 8000
 ENTRY = struct.Struct('<QQQIIIBBBBBBBB64s4x')  # 112 bytes, see Entry
 HB_AIR, HELLO_AIR, TRIG_AIR, REQ_AIR, ACK_AIR = 3520, 5760, 3520, 4160, 3040  # HELLO: 19-byte body with the status tail
@@ -940,6 +945,222 @@ def test_trial_reset_deferred():
     assert len(rel) == 3 and rel[0].t == R + 2000 and s.reboot_t == rel[2].te
 
 
+# ---- Deferred and never-confirm trials (the platform's BOARD_TRIAL_CONFIRM_S / _EXPIRE_S) ---------
+TRIAL_T, TRIAL_E, TRIAL_HOLD = 300 * S, 600 * S, 60 * S
+
+
+def trial_cfg(s, defer=TRIAL_T, never=False, expire=TRIAL_E, hold=TRIAL_HOLD):
+    """As the platform maps it: T -> confirm from T, expire at T + 120 s; NEVER -> expire at E."""
+    s.cfg(CFG_TRIAL_DEFER, TRIAL_NEVER if never else defer)
+    s.cfg(CFG_TRIAL_CONFIRM, expire if never else defer + 120 * S)
+    s.cfg(CFG_TRIAL_HOLD, hold)
+
+
+def deferred_sim(base=0, failing=False, slot=0, image=None, **kw):
+    s = new_sim(base, image=image or trial_image(slot), slot=slot)
+    trial_cfg(s, **kw)
+    if failing:
+        s.param(P_PROG_FAIL_ADDR, pl.SLOT_BASE[slot] + pl.OFF_CONFIRMED)
+    s.boot(slot)
+    return s
+
+
+def confirmed_word(s, slot=0):
+    return s.flash(pl.SLOT_BASE[slot] + pl.OFF_CONFIRMED, 4)
+
+
+def test_trial_deferred(base):
+    """Deferred confirmation (T = 300 s): the replies before T link and refresh but do not confirm
+    (no flash write, TRIAL in every frame; CONFIG, OTA_OFFER BUSY; an AWAKE does not confirm); the
+    first reply from T confirms (header written), and the confirmed image never resets."""
+    s = deferred_sim(base)
+    s.run(100 * S, acker())
+    assert s.u('trial') and s.u('linked') and s.stat(2) == 0
+    w = send(s, dirf(pl.D_AWAKE, b'\x00', 3))
+    assert dir_state(s) == (3, pl.D_AWAKE, pl.DR_APPLIED, 0) and s.u('trial') and w.flags & pl.F_TRIAL
+    send(s, dirf(pl.D_CONFIG, BLK, 4))
+    assert dir_state(s)[1:3] == (pl.D_CONFIG, pl.DR_BUSY) and s.u('cfg_id') == 0
+    st = OtaStation(new_image(slot=1))
+    s.run(s.now() + 2 * S, st)
+    assert st.offers == 1 and results(s)[-3:] == [(pl.OTA_BUSY, V2)] * 3 and not s.tx(pl.OTA_REQ)
+    s.run(TRIAL_T + 2 * S, acker())
+    conf = [a for a in s.tx() if a.ev == EV_RX_FRAME and a.te >= TRIAL_T][0]
+    assert TRIAL_T <= conf.te <= TRIAL_T + 500 * MS and conf.flags & pl.F_TRIAL, conf
+    assert all(a.flags & pl.F_TRIAL for a in s.tx() if a.t <= conf.t)
+    assert all(not a.flags & pl.F_TRIAL for a in s.tx(since=conf.te))
+    assert not s.u('trial') and s.stat(2) == 1 and confirmed_word(s) == b'\0' * 4
+    assert s.ff(1000 * S, acker()) == 0 and s.reboot_t is None and s.u('linked')
+    s.check_clock()
+
+
+def test_trial_deferred_expiry():
+    """T = 300 s, expiry 420 s: without a reply from T the image resets at exactly 420 s (trial
+    expiry, unconfirmed); a reply at 419.9 s still confirms, one after 420 s (a closure keeps the
+    probe up) does not, nor one heard in the step that crosses the expiry (its window opened
+    before it); SLEEP before T sniffs without confirming (reset at 420 s), SLEEP as the first reply
+    from T confirms; a failing write is tried 3 times from T; a WAKE at 350 s confirms at the reply
+    that follows."""
+    s = deferred_sim()
+    station = acker()
+    assert s.run(600 * S, lambda sim, a: station(sim, a) if a.t < 290 * S else None) == 2
+    assert s.reboot_t == 420 * S and s.u('reboot_cause') == REBOOT_TRIAL and s.u('trial') and s.stat(2) == 0
+    assert s.acts[-1].kind == SLEEP_A and s.acts[-1].wake == s.clock(420 * S)  # from sniff: the sleep cut short
+    assert confirmed_word(s) == b'\xff' * 4
+
+    def awake_then(t_reply):  # an AWAKE (no confirmation before T) keeps the probe up, unlinked; ACKs from t_reply
+        def station(sim, a):
+            if a.t < 1 * S:
+                return 600, dirf(pl.D_AWAKE, bytes([180]), 1), -50
+            return (600, pl.ack(ID), -50) if a.t >= t_reply else None
+        return station
+    s = deferred_sim()
+    s.run(450 * S, awake_then(419_850 * MS))
+    w = [a for a in s.tx() if a.ev == EV_RX_FRAME and a.t > 1 * S][0]
+    assert 419_850 * MS <= w.t and w.te < 420 * S and not s.u('trial') and s.stat(2) == 1 and s.reboot_t is None
+    # A closure across the expiry keeps the probe up past it: a reply at 420.5 s does not confirm.
+    s = deferred_sim()
+    s.run(419 * S, awake_then(420_500 * MS))
+    s.edge(419_500 * MS + 37, 425 * S)
+    assert s.run(440 * S, awake_then(420_500 * MS)) == 2
+    got = [a for a in s.tx() if a.ev == EV_RX_FRAME and a.t > 1 * S]
+    assert got and got[0].te > 420 * S and s.u('trial') and s.stat(2) == 0 and s.u('reboot_cause') == REBOOT_TRIAL
+    rel = s.tx(pl.RELEASED)
+    assert len(rel) == 3 and s.reboot_t == rel[2].te
+    # The expiry inside a reply window: the reply comes in the very step that crosses it, before the trial block
+    # latches the expiry, so only the end of the confirmation span keeps it from confirming; the step resets.
+    s = deferred_sim()
+    s.run(419 * S, awake_then(10**13))
+    w = [a for a in s.tx(pl.HELLO) if a.win][-1]  # a HELLO slot of the AWAKE: TX end = window end - 3 ms
+    assert w.ev == EV_RX_TIMEOUT and w.te - w.win > 418 * S
+    exp = w.te - w.win + 1000  # 1 ms into its window; the ACK (600 us after the frame) ends 3.64 ms into it
+    s = new_sim(image=trial_image())
+    trial_cfg(s)
+    s.cfg(CFG_TRIAL_CONFIRM, exp)
+    s.boot()
+    station = awake_then(10**13)
+    assert s.run(450 * S, lambda sim, a: (600, pl.ack(ID), -50) if a.ts == w.ts else station(sim, a)) == 2
+    got = [a for a in s.tx() if a.ev == EV_RX_FRAME and a.t > 1 * S]
+    assert len(got) == 1 and got[0].ts == w.ts and got[0].t < exp < got[0].te, (got, exp)  # issued before, heard after
+    assert s.reboot_t == got[0].te and s.u('reboot_cause') == REBOOT_TRIAL and s.u('trial') and s.stat(2) == 0
+    assert confirmed_word(s) == b'\xff' * 4
+
+    def sleeper(t_sleep, quiet_from):  # ACKs until quiet_from, then SLEEP from t_sleep (a reply: it confirms only from T)
+        ack = acker()
+        return lambda sim, a: (500, pl.sleep(ID), -50) if a.t >= t_sleep else ack(sim, a) if a.t < quiet_from else None
+    # SLEEP at 100 s (before T): sniff, nothing written, the reset at exactly 420 s from sniff.
+    s = deferred_sim()
+    assert s.run(600 * S, sleeper(100 * S, 100 * S)) == 2 and s.reboot_t == 420 * S and s.u('reboot_cause') == REBOOT_TRIAL
+    w = [a for a in s.tx() if a.rx_type == pl.SLEEP]
+    assert len(w) == 1 and 100 * S <= w[0].t <= 100_500 * MS and not s.tx(since=w[0].te), w
+    assert s.u('trial') and s.stat(2) == 0 and confirmed_word(s) == b'\xff' * 4
+    assert s.acts[-1].kind == SLEEP_A and s.acts[-1].wake == s.clock(420 * S)
+    # SLEEP at 310 s, the first reply from T (silent from 290 s, still linked): it confirms, then sniff; no reset.
+    s = deferred_sim()
+    assert s.run(600 * S, sleeper(310 * S, 290 * S)) == 0 and s.reboot_t is None
+    w = [a for a in s.tx() if a.rx_type == pl.SLEEP]
+    assert len(w) == 1 and 310 * S <= w[0].t <= 310_500 * MS and not s.tx(since=w[0].te), w
+    assert not s.u('trial') and s.stat(2) == 1 and confirmed_word(s) == b'\0' * 4 and s.u('mode') == M_SNIFF
+    assert all(a.flags & pl.F_TRIAL for a in s.tx())  # the SLEEP's own frame still flagged TRIAL
+    # A write that fails: 3 tries from T (at the replies), then the expiry while linked.
+    s = deferred_sim(failing=True)
+    assert s.run(600 * S, acker()) == 2 and s.reboot_t == 420 * S and s.stat(2) == 3 and s.u('trial')
+    tries = [a for a in s.tx() if a.ev == EV_RX_FRAME and a.te >= TRIAL_T][:3]
+    assert tries[0].te < TRIAL_T + 500 * MS and s.tx()[-1].flags & pl.F_TRIAL
+    # Linked until 200 s, sniff, a WAKE at 350 s: the reply after it confirms.
+    s = deferred_sim()
+    station = acker()
+    s.run(340 * S, lambda sim, a: station(sim, a) if a.t < 200 * S else None)
+    assert s.u('mode') == M_SNIFF and s.u('trial') and s.stat(2) == 0
+    nxt = [a for a in s.all() if a.mode == M_SNIFF][0].t + 60 * S  # the sniff windows: every 60 s from the entry
+    while nxt < 345 * S:
+        nxt += 60 * S
+    s.cycle(nxt - 2 * S + 777, nxt + S, 2880 + 3500, pl.wake(ID))
+    s.run(nxt + 2 * S, acker())
+    rx = [a for a in s.acts if a.kind == RX_A][-1]
+    assert rx.t == nxt < 420 * S and rx.ev == EV_RX_FRAME and not s.u('trial') and s.stat(2) == 1 and s.u('linked')
+
+
+def test_trial_never(base):
+    """Never-confirm trial (E = 600 s): linked the whole time it writes nothing, sends TRIAL in
+    every frame and resets at exactly 600 s (trial end); without a station it resets at 600 s from
+    sniff."""
+    s = deferred_sim(base, never=True)
+    assert s.ff(500 * S, acker()) == 0 and s.u('trial') and s.u('linked')
+    assert s.run(700 * S, acker()) == 2 and s.reboot_t == TRIAL_E and s.u('reboot_cause') == REBOOT_TRIAL_END
+    assert s.stat(2) == 0 and confirmed_word(s) == b'\xff' * 4 and all(a.flags & pl.F_TRIAL for a in s.tx())
+    s = deferred_sim(base, never=True)
+    assert s.run(700 * S) == 2 and s.reboot_t == TRIAL_E and s.u('reboot_cause') == REBOOT_TRIAL_END
+    assert s.acts[-1].kind == SLEEP_A and s.acts[-1].wake == s.clock(TRIAL_E) and s.stat(2) == 0
+    s.check_clock()
+
+
+def test_trial_hold():
+    """The reset after the expiry waits for a closure and its RELEASED repeats, at most
+    trial_hold_us (60 s): a closure released within it delays the reset until the last RELEASED
+    (trial expiry / trial end); one held longer is cut at the latch + 60 s (trial cut). With
+    trial_hold_us 0 (the default) the wait has no limit."""
+    for never, cause in ((False, REBOOT_TRIAL), (True, REBOOT_TRIAL_END)):
+        exp = TRIAL_E if never else TRIAL_T + 120 * S
+        s = deferred_sim(never=never, failing=True)
+        s.ff(exp - 1 * S, acker())
+        s.edge(exp - 500 * MS + 37, exp + 30 * S)
+        assert s.run(exp + 40 * S, acker()) == 2
+        rel = s.tx(pl.RELEASED)
+        assert len(rel) == 3 and s.reboot_t == rel[2].te and s.u('reboot_cause') == cause, (never, s.reboot_t)
+        s = deferred_sim(never=never, failing=True)
+        s.ff(exp - 1 * S, acker())
+        s.edge(exp - 500 * MS + 37, exp + 200 * S)
+        assert s.run(exp + 120 * S, acker()) == 2 and s.u('reboot_cause') == REBOOT_TRIAL_CUT
+        assert exp + TRIAL_HOLD <= s.reboot_t <= exp + TRIAL_HOLD + 200 * MS, (never, s.reboot_t - exp)
+        assert not s.tx(pl.RELEASED) and s.tx()[-1].flags & pl.F_CONTACT and s.u('trial')  # cut mid-closure
+    # trial_hold_us 0, deferred: a 100 s closure across the expiry, the reset after its release.
+    s = deferred_sim(failing=True, hold=0)
+    s.ff(419 * S, acker())
+    s.edge(419_500 * MS + 37, 520 * S)
+    assert s.run(530 * S, acker()) == 2 and s.u('reboot_cause') == REBOOT_TRIAL
+    rel = s.tx(pl.RELEASED)
+    assert len(rel) == 3 and s.reboot_t == rel[2].te > 520 * S
+
+
+def test_trial_cap_rollback():
+    """The bootloader's cap of 3 trial boots with images that never confirm: three trial boots,
+    each ending at its expiry (deferred: T + 120 s, also with the station gone from 60 s;
+    never-confirm: E, or E + 60 s with a contact stuck closed), then slot A boots NORMAL and slot B
+    is rejected."""
+    cases = (('deferred, no station', dict(defer=TRIAL_T), None, False, 420 * S),
+             ('deferred, station gone at 60 s', dict(defer=TRIAL_T), 60 * S, False, 420 * S),
+             ('never', dict(never=True), 10**12, False, TRIAL_E),
+             ('never, stuck contact', dict(never=True), 10**12, True, TRIAL_E + TRIAL_HOLD))
+    for name, kw, gone, stuck, life in cases:
+        s = Sim()
+        s.install(0, confirmed_image(0))
+        s.install(1, pl.set_state(pl.make_image(1, V2, pl.body(3000, 9)), seq=2, pending=True))
+        trial_cfg(s, **kw)
+        t0 = s.now()
+        for k in range(3):
+            assert s.u('boot') == 2 | 1 << 8 | 0xFF << 16, (name, k)
+            start = s.now()
+            if stuck:
+                s.edge(start + 2)  # closes right after the start (after the release below)
+            s.boot(1, reason=6)
+            station = acker()
+            r = s.ff(start + life + 10 * S,
+                     (lambda sim, a: station(sim, a) if sim.now() - start < gone else None) if gone else None)
+            assert r == 2 and s.u('reboot_cause') in (REBOOT_TRIAL, REBOOT_TRIAL_END, REBOOT_TRIAL_CUT), (name, k, r)
+            assert life <= s.reboot_t - start <= life + 200 * MS, (name, k, s.reboot_t - start)
+            assert s.stat(2) == 0 and s.flash(pl.SLOT_BASE[1] + pl.OFF_CONFIRMED, 4) == b'\xff' * 4
+            if stuck:
+                s.edge(s.now() + 1)  # released while the bootloader runs
+        assert s.u('boot') == 1 | 0 << 8 | 1 << 16, name  # B rejected, back to A
+        assert s.flash(pl.SLOT_BASE[1] + pl.OFF_REJECTED, 4) == b'\0' * 4
+        assert 3 * life <= s.now() - t0 <= 3 * life + 1 * S, (name, s.now() - t0)
+        s.cfg(CFG_TRIAL_DEFER, 0)
+        s.cfg(CFG_TRIAL_CONFIRM, 120 * S)
+        s.boot(0)
+        s.run(s.now() + S)
+        assert s.tx(pl.HELLO)[-1].m['fw'] == V1 and not s.tx(pl.HELLO)[-1].flags & pl.F_TRIAL
+
+
 # ---- OTA --------------------------------------------------------------------------------------
 class OtaStation:
     """Answers reply windows with OTA_OFFER (up to max_offers times) and OTA_REQ with
@@ -1297,6 +1518,188 @@ def test_hello_until_linked(base):
     s.check_clock()
 
 
+# ---- Boot HELLO phase (probe_config_t.boot_hello_us, the platform's BOARD_BOOT_HELLO_S) ----------
+HELLO_N = 130 * S
+
+
+def hello_sim(base=0, n=HELLO_N, probe_id=None, jitter=None, period=None, sched=False, **kw):
+    s = new_sim(base, **kw)
+    s.cfg(CFG_HELLO, n)
+    if jitter is not None:
+        s.cfg(CFG_HELLO_JITTER, jitter)
+    if period is not None:
+        s.cfg(CFG_HELLO_PERIOD, period)
+    if probe_id is not None:
+        s.param(P_PROBE_ID, probe_id)
+    if sched:
+        s.param(P_SCHED_HOT, SCHED_HOT)
+        s.param(P_SCHED_COLD, SCHED_COLD)
+    s.boot()
+    return s
+
+
+def slow_gaps(s, n=HELLO_N):
+    """Runs a station-less probe through the phase; the intervals of its slow HELLOs."""
+    s.run(n + 1 * S)
+    slow = [a.t for a in s.tx(pl.HELLO) if 3 * S <= a.t <= n]
+    return [b - a for a, b in zip(slow, slow[1:])]
+
+
+def test_boot_hello(base):
+    """No station: the first 3 s unchanged (a HELLO every 100 ms), then a HELLO every 1 s +- 100 ms
+    with its reply window, BOOT in the tail and the contact armed between them; the slot at the end
+    of the phase is the one check-in, then sniff as before."""
+    s = hello_sim(base)
+    s.run(HELLO_N + 125 * S)
+    s.check_clock()
+    hellos = s.tx(pl.HELLO)
+    assert [a.t for a in hellos if a.t < 3 * S] == [k * 100 * MS for k in range(30)]
+    slow = [a for a in hellos if a.t >= 3 * S]
+    assert slow[0].t == 3 * S and not tail_of(slow[0])['pflags'] & pl.P_CHECKIN  # the first-link slot: no check-in
+    gaps = [b.t - a.t for a, b in zip(slow, slow[1:])]
+    assert all(900 * MS <= g <= 1100 * MS for g in gaps[:-1]) and 0 < gaps[-1] <= 1100 * MS, gaps
+    assert len(set(gaps)) > len(gaps) // 2 and 115 <= len(slow) <= 145, (len(set(gaps)), len(slow))
+    for a in hellos:
+        assert a.win == 3000 and a.flags & pl.F_ACKWIN and a.bits & B_ABORT and a.bits & B_IRQ and a.ev == EV_RX_TIMEOUT
+        assert tail_of(a)['pflags'] & pl.P_BOOT and a.m['fw'] == V1
+    assert not s.tx(pl.HEARTBEAT) and not [a for a in s.tx() if a.type != pl.HELLO]
+    sleeps = [a for a in s.acts if a.kind == SLEEP_A and a.t < HELLO_N]
+    assert sleeps and all(a.bits & B_IRQ and not a.bits & B_LONG and a.mode == M_ACTIVE for a in sleeps)
+    lit = [a for a in slow if a.led]
+    assert len(lit) >= len(slow) // 2  # the 1 Hz flash (led_due) on most of them
+    ci = [a for a in hellos if tail_of(a)['pflags'] & pl.P_CHECKIN]
+    assert len(ci) == 1 and ci[0] is slow[-1] and ci[0].t == HELLO_N, ci
+    sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
+    assert sniff.t == ci[0].te == HELLO_N + CHECKIN_WIN and sniff.kind == SLEEP_A and sniff.bits == B_LONG
+    assert [a.t for a in s.acts if a.kind == RX_A] == [ci[0].te + 60 * S, ci[0].te + 120 * S]
+    assert s.stat(0) == 3  # battery at boot, then with the first HELLO after 60 s and after 120 s
+    assert not s.u('boot_hello') and s.u('mode') == M_SNIFF
+    # Deterministic per probe id, different for another one.
+    assert slow_gaps(hello_sim(base)) == gaps
+    assert slow_gaps(hello_sim(base, probe_id=0x12345679)) != gaps
+
+
+def test_boot_hello_link():
+    """A station that comes up in the phase links at the next HELLO (within 1.1 s); the first
+    HEARTBEAT follows within 100 ms of the reply, then the normal cadence. The phase never comes
+    back: a link loss before its end times out after 30 s (check-in, sniff); SLEEP sniffs."""
+    for t0 in (5 * S, 64_300 * MS, 129_500 * MS):
+        s = hello_sim()
+        station = acker()
+        s.run(t0 + 3 * S, lambda sim, a: station(sim, a) if a.t >= t0 else None)
+        first = [a for a in s.tx(pl.HELLO) if a.t >= t0][0]
+        assert first.ev == EV_RX_FRAME and first.t - t0 <= 1100 * MS and not s.tx(pl.HELLO, since=first.t + 1), t0
+        hb = s.tx(pl.HEARTBEAT, since=first.t)
+        assert 0 < hb[0].t - first.te <= 100 * MS, (t0, hb[0].t - first.te)
+        assert all(b.t - a.t == 100 * MS for a, b in zip(hb, hb[1:])) and [a.win for a in hb[:10]] == [0, 0, 0, 0, 3000] * 2
+        assert s.u('linked') and not s.u('boot_hello') and all(a.flags & pl.F_LINKED for a in hb)
+    # Linked from 5 s, the station gone from 20 s: the link timeout (30 s), its check-in, sniff.
+    s = hello_sim()
+    station = acker()
+    s.run(80 * S, lambda sim, a: station(sim, a) if 5 * S <= a.t < 20 * S else None)
+    last = [a for a in s.tx() if a.ev == EV_RX_FRAME][-1].te
+    first = [a for a in s.tx(pl.HELLO) if a.t >= 5 * S][0]
+    assert first.ev == EV_RX_FRAME and not s.tx(pl.HELLO, since=first.t + 1)  # never back to the HELLO phase
+    sniff = [a for a in s.all() if a.mode == M_SNIFF][0]
+    ci = s.tx()[-1]
+    assert tail_of(ci)['pflags'] == pl.P_CHECKIN and 30 * S <= ci.t - last <= 30 * S + 100 * MS and sniff.t == ci.te
+    # SLEEP in the phase: sniff at once, nothing more sent.
+    s = hello_sim()
+    s.run(40 * S, lambda sim, a: (500, pl.sleep(ID), -50) if a.t >= 20 * S else None)
+    w = [a for a in s.tx() if a.ev == EV_RX_FRAME][0]
+    assert w.rx_type == pl.SLEEP and not s.tx(since=w.t + 1) and s.u('mode') == M_SNIFF and not s.u('boot_hello')
+
+
+def test_boot_hello_contact():
+    """The trip path is untouched: closures in the phase (asleep between HELLOs) give the first
+    TRIGGERED exactly as closures while linked between heartbeats do, also with scheduled TX; the
+    CONTACT heartbeats are HELLOs on the slow cadence, which resumes after RELEASED; a closure
+    across the end of the phase moves the check-in, and its RELEASED repeats are never cut."""
+    def closures(s, station=None):
+        out = []
+        for k in range(8):
+            run_to_sleep(s, station or (lambda sim, a: None))
+            T = s.now() + 1000 + 3777 * k % 50000
+            s.edge(T, T + 30 * MS)
+            s.run(T + 400 * MS, station)
+            tr = s.tx(pl.TRIGGERED, since=T)
+            out.append((tr[0].t - T, tr[0].ts - T, tr[0].m['age'], tr[0].m['burst'], len(tr)))
+            assert len(s.tx(pl.RELEASED, since=T)) == 3
+        return out
+    for sched in (False, True):
+        s = hello_sim(sched=sched)
+        s.run(5 * S)
+        phase = closures(s)
+        assert s.u('boot_hello') and not s.u('linked')
+        ref = sched_sim() if sched else linked_sim()
+        assert phase == closures(ref, acker()), (phase, closures(ref, acker()))
+    # A 3 s closure in the phase: CONTACT HELLOs (the first at edge + 100 ms), about 1 s apart; after
+    # the release the slow cadence goes on 100 ms after the last RELEASED.
+    s = hello_sim()
+    s.run(10 * S)
+    run_to_sleep(s, lambda sim, a: None)
+    T = s.now() + 1000
+    s.edge(T, T + 3 * S)
+    s.run(T + 8 * S)
+    contact = [a for a in s.tx(since=T) if a.flags & pl.F_CONTACT and a.type != pl.TRIGGERED]
+    assert contact and all(a.type == pl.HELLO for a in contact) and contact[0].t == T + 100 * MS
+    assert all(900 * MS <= b.t - a.t <= 1100 * MS for a, b in zip(contact, contact[1:]))
+    rel = s.tx(pl.RELEASED, since=T)
+    after = s.tx(pl.HELLO, since=rel[-1].te)
+    assert len(rel) == 3 and after[0].t == rel[-1].t + 100 * MS and 900 * MS <= after[1].t - after[0].t <= 1100 * MS
+    # A closure across the end of the phase: the check-in moves to edge + 3.1 s, RELEASED first.
+    s = hello_sim()
+    T = HELLO_N - 1500 * MS + 37
+    s.edge(T, T + 2 * S)
+    s.run(HELLO_N + 10 * S)
+    rel = s.tx(pl.RELEASED)
+    ci = [a for a in s.tx(pl.HELLO) if tail_of(a)['pflags'] & pl.P_CHECKIN]
+    assert len(rel) == 3 and len(ci) == 1 and rel[-1].te < ci[0].t and T + 3100 * MS <= ci[0].t <= T + 3100 * MS + 100 * MS
+    assert [a for a in s.all() if a.mode == M_SNIFF][0].t == ci[0].te
+
+
+def test_boot_hello_latch():
+    """The phase is latched off: a WAKE 40 minutes later starts no phase; boot_hello_us up to the
+    3 s first-link time and 0 change nothing; without jitter the slots are exactly 1 s apart and
+    the last is clamped to the end of the phase."""
+    s = hello_sim()
+    s.ff(40 * 60 * S)
+    t = (40 * 60 * S - HELLO_N - CHECKIN_WIN) // (60 * S) * 60 * S + HELLO_N + CHECKIN_WIN + 60 * S  # a sniff window
+    s.cycle(t - 2 * S + 777, t + S, 2880 + 3500, pl.wake(ID))
+    s.run(t + 5 * S)
+    rx = [a for a in s.acts if a.kind == RX_A and a.ev == EV_RX_FRAME][-1]
+    hellos = s.tx(pl.HELLO, since=rx.t)
+    assert [a.t - hellos[0].t for a in hellos] == [k * 100 * MS for k in range(31)] and hellos[0].t == rx.te
+    assert tail_of(hellos[-1])['pflags'] & pl.P_CHECKIN and not s.u('boot_hello')
+    assert [a for a in s.all() if a.t > rx.t and a.mode == M_SNIFF][0].t == hellos[-1].te
+
+    def log(s):
+        return [(a.t, a.kind, a.tx, a.wake, a.win, a.bits, a.ev, a.te) for a in s.acts]
+
+    def run(s):
+        s.edge(1234 * MS, 1300 * MS)
+        s.run(200 * S)
+        return log(s)
+    s = new_sim()
+    s.boot()
+    ref = run(s)
+    for n in (S, 2500 * MS, 3 * S):
+        assert run(hello_sim(n=n)) == ref, n
+    assert run(hello_sim(n=0, period=500 * MS, jitter=0)) == ref
+    s = hello_sim(n=10_500 * MS, jitter=0)
+    s.run(20 * S)
+    assert [a.t for a in s.tx(pl.HELLO) if a.t >= 3 * S] == [k * S for k in range(3, 11)] + [10_500 * MS]
+    assert tail_of(s.tx(pl.HELLO)[-1])['pflags'] & pl.P_CHECKIN
+
+
+def test_boot_hello_trial():
+    """A trial image (confirmed at the first reply, no station) resets at exactly 120 s inside the
+    phase: its slots never pass the trial expiry."""
+    s = hello_sim(image=trial_image())
+    assert s.run(200 * S) == 2 and s.reboot_t == 120 * S and s.u('reboot_cause') == REBOOT_TRIAL
+    assert s.u('boot_hello') and len(s.tx(pl.HELLO)) > 100 and s.stat(2) == 0
+
+
 # ---- Service mode: LINK_R_SERVICE in the station's ACKs -> fast blink ---------------------------
 CFG_LED_SERVICE, CFG_SERVICE_BLINK = 18, 19
 SERVICE_BLINK = 120 * S  # default service_blink_us
@@ -1509,9 +1912,11 @@ def test_service_contact_and_ota():
 
 def test_default_config():
     s = Sim()
-    defaults = [s.u('get_cfg', i) for i in range(20)]
+    defaults = [s.u('get_cfg', i) for i in range(25)]
+    # ... then the boot HELLO phase (off, 1 s period, 100 ms jitter) and the trial confirmation at the
+    # first reply with an unbounded closure wait (the platform sets other values).
     assert defaults == [100000, 5, 3000, 6000, 60 * S, 12000, 3 * S, 30 * S, 5, 20000, 0, 2000, 3,
-                        120 * S, S, 200000, 60 * S, 20, 200000, SERVICE_BLINK]
+                        120 * S, S, 200000, 60 * S, 20, 200000, SERVICE_BLINK, 0, S, 100000, 0, 0]
     # The shared parameter table (LinkProtocol.h) agrees with this mirror and with
     # probe_default_config(): default x scale is the compiled value of every remote field.
     for i, (name, unit, d, lo, hi, zok, scale, word) in enumerate(pl.CFG):
@@ -2065,7 +2470,8 @@ def test_config_bounds():
 
 def test_reboot_cause():
     """The core tells the platform why it reboots (probe_reboot_cause, recorded in the probe's journal):
-    none before, RESET for the station's directive, TRIAL for an expired trial image, OTA after a
+    none before, RESET for the station's directive, TRIAL for an expired trial image, TRIAL_END for
+    the planned end of a never-confirm trial, TRIAL_CUT when that reset cut a closure, OTA after a
     transfer; a RESET directive while the OTA reboot waits for a closure to end keeps OTA."""
     s = linked_sim()
     assert s.u('reboot_cause') == 0
@@ -2076,6 +2482,11 @@ def test_reboot_cause():
     s = new_sim(image=trial_image())
     s.boot()
     assert s.run(200 * S) == 2 and s.reboot_t == 120 * S and s.u('reboot_cause') == 3
+    s = deferred_sim(never=True)  # the planned end of a never-confirm trial
+    assert s.run(700 * S) == 2 and s.reboot_t == TRIAL_E and s.u('reboot_cause') == REBOOT_TRIAL_END
+    s = deferred_sim(never=True, expire=30 * S)  # ... with a closure held past trial_hold_us: cut
+    s.edge(20 * S)
+    assert s.run(200 * S, acker()) == 2 and s.u('reboot_cause') == REBOOT_TRIAL_CUT and s.reboot_t >= 90 * S
     s = ota_sim()
     s.boot(0)
     assert s.run(20 * S, OtaStation(new_image())) == 2 and s.u('reboot_cause') == 1
@@ -2152,6 +2563,33 @@ def main():
     test_trial_reset_deferred()
     print('PASS: battery period and LOWBAT, trial flag, confirmation, 120 s trial reset (deferred during a closure) '
           'and write-failure limit.')
+    for base in (0, WRAP - 310 * S, WRAP - 40 * S):
+        test_trial_deferred(base)
+        test_trial_never(base)
+    test_trial_deferred_expiry()
+    test_trial_hold()
+    test_trial_cap_rollback()
+    print('PASS: deferred trial (T = 300 s): replies before T link but never confirm (no flash write, TRIAL in every '
+          'frame, CONFIG and OTA_OFFER BUSY, an AWAKE does not confirm), the first reply from T confirms (300..300.5 s), '
+          'no reset later; reset at exactly T + 120 s without one (a reply at 419.9 s confirms, one after the expiry '
+          'does not, nor one heard in the step that crosses it), SLEEP before T sniffs unconfirmed (reset at 420 s), '
+          'SLEEP from T confirms, 3 write tries from T, a WAKE at 350 s confirms; never-confirm trial (E = 600 s): no flash write, '
+          'TRIAL always, reset at exactly 600 s linked or from sniff; the reset waits for a closure at most 60 s (then '
+          'trial-cut mid-closure), without limit with 0; the bootloader cap: 3 trial boots of T + 120 s, E or E + 60 s '
+          '(stuck contact) each, then slot A NORMAL and B rejected; across the clock wrap.')
+    for base in BASES:
+        test_boot_hello(base)
+    test_boot_hello_link()
+    test_boot_hello_contact()
+    test_boot_hello_latch()
+    test_boot_hello_trial()
+    print('PASS: boot HELLO phase (130 s, no station): 30 HELLOs in the first 3 s as before, then one every 0.9..1.1 s '
+          '(jitter deterministic per probe id) with its 3 ms window, BOOT, the contact armed and the 1 Hz flash; the slot '
+          'at 130 s the one check-in, then sniff (60 s windows); a station from 5 / 64.3 / 129.5 s links at the next HELLO, '
+          'the first HEARTBEAT within 100 ms of the reply; never back after a link loss (30 s timeout, check-in) or a WAKE '
+          '40 minutes later; SLEEP sniffs; closures trip exactly as while linked (also scheduled), CONTACT heartbeats are '
+          'HELLOs on the slow cadence, a closure across the end moves the check-in; up to 3 s and 0 change nothing; '
+          'without jitter exact 1 s slots and the end clamped; a trial image still resets at exactly 120 s; clock wrap.')
     for base in (0, WRAP - 3 * S):
         test_ota_happy(base)
     test_ota_rollback()
@@ -2195,7 +2633,7 @@ def main():
           'format, SLEEP, reset, re-sent), RESET (at once with the contact open, after the release and its repeats, '
           'BUSY in OTA, one reboot), SIM (unsupported without the hook, its result otherwise), duplicates harmless, '
           'dir_id 0 ignored, a DIRECTIVE confirms a trial like an ACK; the reboot cause for the platform (RESET, '
-          'trial expiry, OTA, an OTA reboot kept OTA by a later RESET).')
+          'trial expiry, trial end, trial cut, OTA, an OTA reboot kept OTA by a later RESET).')
 
 
 if __name__ == '__main__':

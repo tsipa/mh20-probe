@@ -52,6 +52,10 @@ HOST_EXPORT(board_setting) uint32_t h_board_setting(uint32_t i) {
     case 11: return PowerCC26XX_config.calibrateRCOSC_HF;
     case 12: return BOARD_BOOT_AWAKE_MS;
     case 13: return BOARD_BRINGUP;
+    case 14: return BOARD_POWER_MODE;
+    case 15: return BOARD_BOOT_HELLO_S;
+    case 16: return BOARD_TRIAL_NEVER;
+    case 17: return BOARD_TRIAL_NEVER ? (uint32_t)BOARD_TRIAL_NEVER_S : (uint32_t)BOARD_TRIAL_DEFER_S;
     default: return HOST_CCFG_UNSET;
   }
 }

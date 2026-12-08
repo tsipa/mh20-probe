@@ -186,6 +186,9 @@ $(CHK)/app_%.elf: $(CHK_APP_OBJS) $(CHK)/driverlib.a linker/app_slot_%.ld linker
 # Compile-only builds of the #if branches the default build does not take. The CCFG of the
 # crystal + DC/DC variant is compiled with TI's (CC13x2) ccfg.c and decoded by mkimage, which
 # proves that the CCFG options reach the CCFG fields; an invalid front-end mode must not compile.
+# The power modes, the debug window up to its 4294967295 ms limit, the trial confirmation (T up to
+# 2020 s, NEVER with E up to 2140 s, a misspelt NEVER) and the boot HELLO phase (up to 2000 s), each
+# with the bench option sets of the plan, and every value past a limit (the lines with !).
 check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DEBUG_UART=1 -DBOARD_EDGE_RTC_CAPTURE=0 -DBOARD_FAULT_HALT=1 app/main.c board/board.c linker/startup_gcc.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BRINGUP=0 app/main.c board/board.c
@@ -193,7 +196,38 @@ check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_JTAG_PD_OFF=0 app/main.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 -DBOARD_CONTACT_NC=0 app/main.c 2>/dev/null
-	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=2147484u app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=2147484u app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=4294967295u app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=4294967296 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_BOOT_AWAKE_MS=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=1 -DBOARD_BOOT_AWAKE_MS=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_BRINGUP=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=1 -DBOARD_BRINGUP=0 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=3 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=300 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=1800 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=2020 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=2021 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=300 -DBOARD_BRINGUP=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=2140 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 -DBOARD_BRINGUP=0 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=0 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=2141 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_EXPIRE_S=600 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVR -DBOARD_TRIAL_EXPIRE_S=600 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TRIAL_CONFIRM_S=NEVR app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=120 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=2000 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=2001 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=120 -DBOARD_BRINGUP=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_BOOT_HELLO_S=130 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=1 -DBOARD_BOOT_HELLO_S=130 -DBOARD_CONTACT_SIM=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_BRINGUP=0 app/main.c 2>/dev/null

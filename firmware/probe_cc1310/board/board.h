@@ -140,21 +140,94 @@
    not be accessed"). WFI sleeps count for the watchdog, so the application sleeps in chunks
    of at most BOARD_BOOT_AWAKE_CHUNK_US during the window and feeds it between them. Cost:
    WFI instead of standby current (about 1-2 mA) for the window, once per start.
-   0 = no window; at most 2147483 ms (the window end is compared as a signed 32-bit
-   microsecond difference). */
+   0 = no window; at most 4294967295 ms (49.7 days): the window end is a 64-bit microsecond
+   uptime built from the RTC seconds counter, so there is no other cap. */
 #ifndef BOARD_BOOT_AWAKE_MS
 #define BOARD_BOOT_AWAKE_MS    (BOARD_BRINGUP ? 120000u : 30000u)
 #endif
-#if BOARD_BOOT_AWAKE_MS > 2147483u
-#error "BOARD_BOOT_AWAKE_MS: at most 2147483 ms"
+#if BOARD_BOOT_AWAKE_MS > 4294967295
+#error "BOARD_BOOT_AWAKE_MS: at most 4294967295 ms (the window end itself is 64-bit)"
 #endif
-#define BOARD_BOOT_AWAKE_CHUNK_US 1000000u  /* well below the 4 s watchdog reset */
+/* Sleep chunk while standby is not allowed (window, AWAKE, power modes 0/1): well below the 4 s
+   watchdog reset. */
+#define BOARD_BOOT_AWAKE_CHUNK_US 1000000u
 /* At the end of the debug window, request the JTAG power domain off (AONWUCJtagPowerOff):
    a debugger session leaves it on until a power-on reset, a pin reset does not clear it, and
    with it on standby is not the real one. It takes effect only with no debugger attached; a
-   debugger that connects later powers it up again. 0 = leave it as it is (bench A/B tests). */
+   debugger that connects later powers it up again. 0 = leave it as it is (bench A/B tests).
+   It happens only when standby becomes allowed, so never in power modes 0 and 1. */
 #ifndef BOARD_JTAG_PD_OFF
 #define BOARD_JTAG_PD_OFF      1
+#endif
+
+/* Power mode after the debug window (and after the station's AWAKE directive ends), application
+   only. 0 = DISALLOW_STANDBY and DISALLOW_IDLE held for good: the chip sleeps only in WFI with
+   the CPU domain on, a debugger can always connect without RST, the sleeps are chunked and the
+   watchdog fed. 1 = DISALLOW_STANDBY held for good, DISALLOW_IDLE released: TI's idle mode (CPU
+   domain off), never standby; chunked and fed as well. 2 = both released: standby (today's
+   behaviour). Modes 0 and 1 are bench modes: never for the field (the cell). */
+#ifndef BOARD_POWER_MODE
+#define BOARD_POWER_MODE       2
+#endif
+#if BOARD_POWER_MODE < 0 || BOARD_POWER_MODE > 2
+#error "BOARD_POWER_MODE: 0, 1 or 2"
+#endif
+
+/* Trial confirmation of an updated image, application only (README.md, "Making an update
+   bundle"). 0 = at the first station reply, a trial still unconfirmed 120 s after the boot
+   resets (today's behaviour). T (seconds, 1..2020) = deferred: only a station reply from T s
+   after the boot confirms; still unconfirmed at T + 120 s, the image resets into the
+   bootloader's choice. NEVER (with BOARD_TRIAL_EXPIRE_S = E, 1..2140 s) = never confirmed: a
+   planned reset at E s, so the bootloader's cap of 3 trial boots returns to the confirmed
+   image (rollback proofs). Both limits keep the expiry within the 2^31 us reach of a clock
+   difference. With T or NEVER the reset after the expiry waits for a closed contact at most
+   BOARD_TRIAL_HOLD_S (a broken NC wire reads as a permanent touch); with 0 it waits without
+   limit, as before. */
+#ifndef BOARD_TRIAL_CONFIRM_S
+#define BOARD_TRIAL_CONFIRM_S  0
+#endif
+#define BOARD_TRIAL_IS_NEVER_NEVER 1
+#define BOARD_TRIAL_PASTE2(a, b) a##b
+#define BOARD_TRIAL_PASTE(a, b) BOARD_TRIAL_PASTE2(a, b)
+#if BOARD_TRIAL_PASTE(BOARD_TRIAL_IS_NEVER_, BOARD_TRIAL_CONFIRM_S)
+#define BOARD_TRIAL_NEVER      1
+#define BOARD_TRIAL_DEFER_S    0
+#else
+#define BOARD_TRIAL_NEVER      0
+/* A misspelt NEVER is an undeclared identifier where main.c uses this in C code. */
+#define BOARD_TRIAL_DEFER_S    (BOARD_TRIAL_CONFIRM_S)
+#endif
+#ifdef BOARD_TRIAL_EXPIRE_S
+#if !BOARD_TRIAL_NEVER
+#error "BOARD_TRIAL_EXPIRE_S: only with BOARD_TRIAL_CONFIRM_S=NEVER"
+#endif
+#if BOARD_TRIAL_EXPIRE_S < 1 || BOARD_TRIAL_EXPIRE_S > 2140
+#error "BOARD_TRIAL_EXPIRE_S: 1..2140 s, the 2^31 us reach of a clock difference"
+#endif
+#define BOARD_TRIAL_NEVER_S    (BOARD_TRIAL_EXPIRE_S)  /* the planned reset of a never-confirm trial */
+#else
+#if BOARD_TRIAL_NEVER
+#error "BOARD_TRIAL_CONFIRM_S=NEVER needs BOARD_TRIAL_EXPIRE_S (the planned reset, s)"
+#endif
+#define BOARD_TRIAL_NEVER_S    0
+#endif
+#if BOARD_TRIAL_DEFER_S < 0 || BOARD_TRIAL_DEFER_S > 2020
+#error "BOARD_TRIAL_CONFIRM_S: 0, 1..2020 s (T + 120 s within the 2^31 us reach of a clock difference) or NEVER"
+#endif
+#define BOARD_TRIAL_HOLD_S     60u  /* T and NEVER: the reset after the expiry waits this long at most for a closure */
+
+/* Boot HELLO phase, application only: during the first BOARD_BOOT_HELLO_S seconds after the
+   boot, while no station has replied, the probe sends a HELLO about every 1 s (+-100 ms) with
+   its reply window after the first-link time (3 s, a HELLO every 100 ms, unchanged), so a
+   station that comes up later finds it within about a second instead of a sniff period; then
+   the check-in and sniff as before. It ends for good at the first station reply. 0 = off;
+   values up to 3 s change nothing (the phase starts at the first-link time). 130 keeps it
+   apart from the 120 s window on the bench (plan S1-S8); S9 tests 120. */
+#ifndef BOARD_BOOT_HELLO_S
+#define BOARD_BOOT_HELLO_S     130u
+#endif
+#if BOARD_BOOT_HELLO_S > 2000
+#error "BOARD_BOOT_HELLO_S: at most 2000 s (the 2^31 us reach of a clock difference, minus one sniff period)"
 #endif
 
 /* Bench test variants (application only, one per image; never for the field). See README.md,
