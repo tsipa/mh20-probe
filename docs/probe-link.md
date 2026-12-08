@@ -41,6 +41,8 @@ Both radios must match exactly.
 | Frequency | 433.920 MHz (CC1101 FREQ = 0x10B071 with a 26 MHz crystal, 433.9198 MHz) |
 | Modulation | 2-GFSK, BT 0.5, 50 kbps, deviation 25 kHz |
 | CC1101 RX bandwidth | 135 kHz (MDMCFG4 = 0xAA, MDMCFG3 = 0xF8, DEVIATN = 0x40) |
+| CC1310 RX bandwidth | 119 kHz (rxBw = 0x25; SmartRF's 98 kHz left no room for offsets, see below) |
+| Station offset | FSCTRL0 = +7: the station's synthesizer runs 11.1 kHz above 433.9198 MHz, the middle of the probe's receive window (measured: the probe decodes the station from about -6 to beyond +29 kHz of station offset, the station hears the probe at 0..-2 kHz) |
 | Preamble | 4 bytes 0xAA. The CC1101 sends 4 (MDMCFG1 NUM_PREAMBLE = 2) |
 | Sync | 32 bits 0xD391D391 (CC1101 SYNC1/SYNC0 = D3/91, SYNC_MODE = 3, 30/32 bits) |
 | Length | Variable. The first byte after sync is L, the count of bytes that follow it. L ≤ 60 |
@@ -59,6 +61,21 @@ preamble bytes. Both radios derive the carrier from `LINK_FREQ_HZ`, so an overri
 
 > VERIFY: regenerate `smartrf_settings.c` in SmartRF Studio 7 for the exact device and
 > band. Override lists and the 433 MHz PA table differ from the 868 MHz defaults.
+
+**Frequency offset (bench, 2026-12).** With SmartRF's 98 kHz receive filter the probe decoded
+only about one station reply in ten, although every reply's sync word was found and the
+station heard the probe without errors: the probe's receiver dropped a zero (read as a one)
+in the long zero runs of the first bytes after the sync word (length 0x0A, type 0x82), and
+the link lived on the few replies that passed until a run of 30 s without one sent the probe
+to sniff, where the WAKEs failed the same way (minutes of one-way deafness). Moving the
+station's carrier showed the cause and the window: -4.8 kHz and the probe found no sync word
+at all, +4.8 kHz and every reply passed. The probe now receives with 119 kHz, which decodes
+the station from about -6 kHz to beyond +29 kHz of station offset, and the station runs
+11.1 kHz high (FSCTRL0 = +7), in the middle of that window; its own receiver compensates the
+-11 kHz of the probe's frames easily (+-34 kHz). The window lies off centre: the probe's
+receiver sits above its own transmitter (the station hears the probe at 0..-2 kHz). Measured
+with one probe and one station; check the window again with other units (station
+`STATION_FREQOFF` build option, probe `rx_frm`/`rx_sync` stats lines).
 
 ## Frames
 

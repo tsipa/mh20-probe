@@ -112,11 +112,17 @@ constexpr Exp deviation(const Phy &p) {
 #ifndef STATION_PREAMBLE_BYTES
 #define STATION_PREAMBLE_BYTES LINK_PREAMBLE_BYTES
 #endif
-// Bench test option: FSCTRL0, a signed synthesizer offset in steps of F_XOSC / 2^14 (1.59 kHz
-// at 26 MHz), for TX and RX alike (RX frequency offset compensation covers +-34 kHz).
-// Default 0: the carrier is exactly LINK_FREQ_HZ in station crystal units.
+// FSCTRL0: a signed synthesizer offset in steps of F_XOSC / 2^14 (1.59 kHz at 26 MHz), for TX
+// and RX alike. Default +7 (+11.1 kHz): the middle of the window in which the probe receives
+// the station. Measured on the bench with probe version 15 (119 kHz filter), station offset
+// -> share of the station's replies the probe decoded: -9.5 kHz 20 % (and the link was lost),
+// -4.8 kHz 98 %, 0 / +9.5 / +14.3 / +19 / +28.6 kHz 100 %. The probe heard by the station
+// stays at 0..-2 kHz (FREQEST, absolute), so the station's receiver compensates -11 kHz of
+// its +-34 kHz; together that leaves about +-17 kHz on both sides for the crystals of the
+// two units (+-10 ppm each is +-8.7 kHz at 434 MHz). With probe version 14 (98 kHz filter)
+// and no offset, nine in ten replies failed the CRC.
 #ifndef STATION_FREQOFF
-#define STATION_FREQOFF 0
+#define STATION_FREQOFF 7
 #endif
 // MDMCFG1 NUM_PREAMBLE code for a preamble length in bytes (0 = 2 bytes ... 7 = 24).
 constexpr uint8_t preambleCode(uint32_t bytes) {
@@ -155,7 +161,7 @@ constexpr Table makeTable(const Phy &p) {
     {PKTCTRL0, 0x01},            // no whitening, FIFO mode, no hardware CRC, variable length
     {ADDR, 0x00}, {CHANNR, 0x00},
     {FSCTRL1, uint8_t((uint64_t(p.ifHz) * 1024u + p.xtalHz / 2u) / p.xtalHz)},  // IF
-    {FSCTRL0, uint8_t(int8_t(STATION_FREQOFF))},  // 0 (bench test option: synthesizer offset)
+    {FSCTRL0, uint8_t(int8_t(STATION_FREQOFF))},  // +11.1 kHz: the probe's receive window, see above
     {FREQ2, uint8_t(f >> 16)}, {FREQ1, uint8_t(f >> 8)}, {FREQ0, uint8_t(f)},
     {MDMCFG4, uint8_t(bw.e << 6 | bw.m << 4 | dr.e)},
     {MDMCFG3, dr.m},

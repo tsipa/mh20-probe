@@ -577,7 +577,7 @@ void printProbeStatus() {
   Serial.printf(" last_cal=%lus", (unsigned long)calAge);
   if (STATION_PREAMBLE_BYTES != LINK_PREAMBLE_BYTES) Serial.printf(" preamble=%u", unsigned(STATION_PREAMBLE_BYTES));
   if (STATION_PA != Cc1101::PA_10DBM) Serial.printf(" pa=0x%02X", unsigned(STATION_PA));
-  if (STATION_FREQOFF != 0) Serial.printf(" fsctrl0=%d", int(STATION_FREQOFF));
+  Serial.printf(" fsctrl0=%d", int(STATION_FREQOFF));
   if (fany) Serial.printf(" freq_off=%d kHz (min %d max %d)\n", khz(fl), khz(fmin), khz(fmax));
   else Serial.println(" freq_off=none");
   if (st.hasBundle()) Serial.printf("Update bundle %08lX", static_cast<unsigned long>(st.bundleVersion()));
