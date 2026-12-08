@@ -404,6 +404,22 @@ template <class H> class StationRadio {
   uint8_t pa = PA_10DBM;
   // Diagnostics for the status output.
   uint32_t radioErrors = 0, rxErrors = 0, overruns = 0, reconfigs = 0, lateReplies = 0, calibrations = 0;
+  // Frequency offset of received frames (FREQEST, 2's complement, F_XTAL / 2^14 = 1.59 kHz per
+  // step at 26 MHz), read at the end of the first frame of a drain (drain()). The RX path
+  // compensates up to about +-34 kHz (FOCCFG), the probe's 98 kHz receive filter far less, so a
+  // growing offset shows a link that is about to work one way only. Window min/max since
+  // takeFreq(); under hal.lock().
+  int8_t freqLast = 0, freqMin = 127, freqMax = -128;
+  uint32_t freqFrames = 0;
+  // Reads and restarts the min/max window (call under hal.lock()); false if no frame since.
+  bool takeFreq(int8_t &last, int8_t &mn, int8_t &mx) {
+    last = freqLast; mn = freqMin; mx = freqMax;
+    const bool any = freqMin <= freqMax;
+    freqMin = 127; freqMax = -128;
+    return any;
+  }
+  // Seconds since the last synthesizer calibration (any path: periodic, WAKE, restart).
+  uint32_t secondsSinceCal() const { return uint32_t((clock - lastCal) / 1000000u); }
 
   StationRadio(H &h, StationLink::Link &l) : hal(h), link(l) {}
 
@@ -518,6 +534,7 @@ template <class H> class StationRadio {
     uint8_t f[LINK_FRAME_MAX + 2], reply[LINK_FRAME_MAX];
     uint8_t replyLen = 0;
     uint32_t replyBy = 0, used = 0;
+    bool gotFrame = false;
     for (;;) {
       if (used >= stamps) {
         // GDO0 high: a packet is arriving; only packets whose ends were counted are complete.
@@ -529,12 +546,19 @@ template <class H> class StationRadio {
         takeEnds(e);
       }
       RxStatus st = {int8_t(LINK_RSSI_NONE), 0};
+      // FREQEST first: FOC is not gated by carrier sense (FOCCFG), so once the frame has ended
+      // the estimate drifts on noise; read right after the end it is the frame's. One SPI read
+      // (about 20 us) before the FIFO; the reply deadline leaves more than 1 ms.
+      uint8_t fe = 0;
+      const bool feOk = !gotFrame && used < stamps && read(hal.port, FREQEST, fe);
       const int n = readPacket(hal.port, f, sizeof(f), st);
+      if (feOk && n > 0) feFrame = int8_t(fe), feValid = true;
       if (n == RX_NONE) break;
       // Still no stamp (the interrupt has not run yet): the current time, never earlier than
       // the real end. An earlier packet's stamp would make a timed trip early.
       const uint32_t at = used < stamps ? stamp[used] : hal.now();
       ++used;
+      if (n > 0) gotFrame = true;
       if (n == RX_ERROR) ++rxErrors;
       hal.lock();
       const StationLink::Action &a = link.feed(n > 0 ? f : nullptr, n > 0 ? size_t(n) : 0, at, st.rssi);
@@ -556,16 +580,28 @@ template <class H> class StationRadio {
     for (; used < stamps; ++used) link.feed(nullptr, 0, stamp[used], int8_t(LINK_RSSI_NONE));
     hal.unlock();
     stamps = 0;
-    if (!replyLen) return;
-    if (StationLink::since(hal.now(), replyBy) <= 0) {
-      transmit(reply, replyLen, false, true);
-      return;
+    if (replyLen) {
+      if (StationLink::since(hal.now(), replyBy) <= 0) {
+        transmit(reply, replyLen, false, true);
+      } else {
+        ++lateReplies;
+        hal.lock();
+        link.txDone(hal.now());
+        hal.unlock();
+      }
     }
-    ++lateReplies;
-    hal.lock();
-    link.txDone(hal.now());
-    hal.unlock();
+    if (feValid) {
+      feValid = false;
+      hal.lock();
+      freqLast = feFrame;
+      if (freqLast < freqMin) freqMin = freqLast;
+      if (freqLast > freqMax) freqMax = freqLast;
+      ++freqFrames;
+      hal.unlock();
+    }
   }
+  int8_t feFrame = 0;     // FREQEST read at the end of the first frame of this drain
+  bool feValid = false;
 
   uint32_t serviceLink() {
     // A packet in progress (GDO0 high outside our own TX) holds off the next WAKE.

@@ -563,9 +563,20 @@ void printProbeStatus() {
                 (unsigned long)c.framesOk, (unsigned long)c.framesBad, (unsigned long)c.foreign, (unsigned long)c.losses,
                 (unsigned long)c.closures, (unsigned long)c.wakes, (unsigned long)c.acks, (unsigned long)c.sleeps,
                 (unsigned long)c.txTimeouts, (unsigned long)c.firstLost);
-  Serial.printf("Radio task=%s errors=%lu rx_errors=%lu overruns=%lu reconfigs=%lu late_replies=%lu calibrations=%lu\n",
+  Serial.printf("Radio task=%s errors=%lu rx_errors=%lu overruns=%lu reconfigs=%lu late_replies=%lu calibrations=%lu",
                 radioOk && radioAlive ? "running" : "stopped", (unsigned long)radio.radioErrors, (unsigned long)radio.rxErrors, (unsigned long)radio.overruns,
                 (unsigned long)radio.reconfigs, (unsigned long)radio.lateReplies, (unsigned long)radio.calibrations);
+  // Probe frequency offset seen by the receiver since the last status (FREQEST, 1.587 kHz per
+  // step at 26 MHz; the probe's narrower filter loses the station first when it grows).
+  int8_t fl, fmin, fmax;
+  portENTER_CRITICAL(&linkLock);
+  const bool fany = radio.takeFreq(fl, fmin, fmax);
+  const uint32_t calAge = radio.secondsSinceCal();
+  portEXIT_CRITICAL(&linkLock);
+  auto khz = [](int8_t v) { return (int(v) * 1587 + (v >= 0 ? 500 : -500)) / 1000; };
+  Serial.printf(" last_cal=%lus", (unsigned long)calAge);
+  if (fany) Serial.printf(" freq_off=%d kHz (min %d max %d)\n", khz(fl), khz(fmin), khz(fmax));
+  else Serial.println(" freq_off=none");
   if (st.hasBundle()) Serial.printf("Update bundle %08lX", static_cast<unsigned long>(st.bundleVersion()));
   else Serial.print("No update bundle");
   Serial.printf(" armed=%d state=%s progress=%lu/%lu last=%s offers=%lu data=%lu aborts=%lu ok=%lu failed=%lu\n",
