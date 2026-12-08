@@ -585,9 +585,10 @@ its flashes in service mode.
   `probe status` and `/status` (`lateError`, `lateLeft`).
 - **Fixed-latency mode at the station** (`probe latency <us>`): the station can delay its
   output so that the total latency becomes a constant. It subtracts the frame's `age_us`
-  and air time from a fixed budget (default 8 ms). The budget must exceed the worst case
-  above: use at least 9 ms (`probe latency 9000`), which covers a first TRIGGERED lost to
-  the station's ACK; 12 ms also covers a second lost TRIGGERED and the recalibration case.
+  and air time from a fixed budget (default 9 ms). The budget must exceed the worst case
+  above: 9 ms (`probe latency 9000`, the chosen setting) covers a first TRIGGERED lost to
+  the station's ACK; 12 ms would also cover a second lost TRIGGERED and the recalibration
+  case (2 of 18798 trips in a 6 h bench run, before the receiver fix of version 15).
   For the machine a constant latency L is an overtravel of feed × L in the probing
   direction: calibration sees it as a smaller effective stylus radius (or shifted trigger
   points) and removes it, as long as measuring uses the same feed as calibrating (another

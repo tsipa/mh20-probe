@@ -61,7 +61,7 @@ struct Config {
   // without an edge estimate (saturated age_us, or seen only in a HELLO, HEARTBEAT, OTA frame
   // or the 5-byte RELEASED of an older probe) trips at once and is not counted.
   bool fixedLatency = false;
-  uint32_t latencyBudgetUs = 8000;
+  uint32_t latencyBudgetUs = 9000;  // the bench choice: covers a first TRIGGERED lost to our ACK
   // Fixed-latency mode only: a release that arrives before the delayed trip still yields
   // a trip pulse of at least this length, so no closure is ever swallowed.
   uint32_t minTripUs = 2000;
