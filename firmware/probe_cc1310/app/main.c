@@ -2806,7 +2806,7 @@ static void log_dcdc_test(void) {
 }
 #endif
 static void log_dcdc_boot(void) {
-  EVLOG(log_kd("dcdc: runtime=", BOARD_DCDC_RUNTIME); log_str(BOARD_DCDC_RUNTIME == 1 ? " dry run (PWRCTL never written)" : "");
+  EVLOG(log_kd("dcdc: runtime=", BOARD_DCDC_RUNTIME); log_str(BOARD_DCDC_RUNTIME == 1 ? " dry run (sets no PWRCTL bit)" : "");
         log_kd(", enable at ", (uint32_t)BOARD_DCDC_AT_S); log_str(" s, lease ");
         if (BOARD_DCDC_LEASE_S) { log_dec((uint32_t)BOARD_DCDC_LEASE_S); log_str(" s"); } else log_str("none");
         log_kd(", keep_in_sniff=", BOARD_DCDC_KEEP_IN_SNIFF); log_kd(", vdds_min=", DCDC_VDDS_MIN_MV); log_str(" mV"));

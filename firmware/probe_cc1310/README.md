@@ -369,7 +369,7 @@ converter on is visible post mortem.
 right after `opts:` (which prints `dcdc=<BOARD_DCDC>/<BOARD_DCDC_RUNTIME>`):
 
     dcdc: runtime=2, enable at 180 s, lease 10 s, keep_in_sniff=0, vdds_min=2400 mV
-    dcdc: runtime=1 dry run (PWRCTL never written), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV
+    dcdc: runtime=1 dry run (sets no PWRCTL bit), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV
     dcdc: allowed (power-on, cold journal)
     dcdc: allowed (reset src 1 pin or watchdog, journal valid, no open attempt, no failure record; last attempt: boot 7 at 180 s, closed: lease)
     dcdc: failure record cleared (written by another image at boot 9)

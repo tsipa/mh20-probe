@@ -2534,7 +2534,7 @@ def allowed_line(src, last=b'none'):
 # -- DC-C2: the options record and the controller's boot lines --
 for module, opts, cfg in (
         ('probe_host_dc1', b'window=120000 mode=0 sim=0 dcdc=0/1 trial=0 hello=130 test_resets=0',
-         b'dcdc: runtime=1 dry run (PWRCTL never written), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV'),
+         b'dcdc: runtime=1 dry run (sets no PWRCTL bit), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV'),
         ('probe_host_dc2', b'window=120000 mode=0 sim=0 dcdc=0/2 trial=0 test_resets=0',
          b'dcdc: runtime=2, enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV'),
         ('probe_host_dc2_l10n', b'window=120000 mode=0 sim=0 dcdc=0/2 trial=never/600 test_resets=0',
