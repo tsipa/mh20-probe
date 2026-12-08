@@ -81,14 +81,16 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      130 s, also with the test variant), D0b (power mode 2, 120 s), D0c (with a never-confirm
      trial), D1a (lease 10 s, never-confirm trial E = 600 s, power mode 0), D1b (E = 1900 s),
      power mode 1, D3 (power mode 2, 120 s); the limits `BOARD_DCDC_AT_S=30` and `=86400` and
-     `BOARD_DCDC_LEASE_S=65535`. These must fail: `BOARD_DCDC_RUNTIME=3`, `=2` with `BOARD_DCDC=1`,
-     `BOARD_DCDC_RECHARGE=1` (with and without the controller), `BOARD_DCDC_AT_S=29` and `=86401`,
-     `BOARD_DCDC_LEASE_S=65536`, `BOARD_DCDC_KEEP_IN_SNIFF=2`, any `BOARD_DCDC_*` option or
-     `BOARD_TEST_RESET_REASON=1` without the controller, the test variant with `=2` or without
-     the log, the controller with `BOARD_TEST_RESETS` or `BOARD_TEST_CLOCKP_DROP`, and an enable
-     time within 10 s of the window end (125 s), the boot HELLO phase end (135 s with 130 s), a
-     deferred trial's confirmation (300 s with T = 300 s) or later than 10 s before a
-     never-confirm trial's end (595 s with E = 600 s);
+     `BOARD_DCDC_LEASE_S=65535`; an enable time of 125 s in power mode 0 (the window end does not
+     count there) and the dry run with `BOARD_FAULT_HALT=1`. These must fail: `BOARD_DCDC_RUNTIME=3`,
+     `=2` with `BOARD_DCDC=1` or with `BOARD_FAULT_HALT=1`, `BOARD_DCDC_RECHARGE=1` (with and without
+     the controller), `BOARD_DCDC_AT_S=29` and `=86401`, `BOARD_DCDC_LEASE_S=65536`,
+     `BOARD_DCDC_KEEP_IN_SNIFF=2`, any `BOARD_DCDC_*` option or `BOARD_TEST_RESET_REASON=1` without
+     the controller, the test variant with `=2` or without the log, the controller with
+     `BOARD_TEST_RESETS` or `BOARD_TEST_CLOCKP_DROP`, and an enable time within 10 s of the window
+     end (125 s, power mode 2, no boot HELLO phase, so only that check can fire), the boot HELLO
+     phase end (135 s with 130 s), a deferred trial's confirmation (300 s with T = 300 s) or later
+     than 10 s before a never-confirm trial's end (595 s with E = 600 s);
    - the stores to PWRCTL of the compiled code, for `BOARD_DCDC_RUNTIME` 0, 1 (also without the log
      and with the test variant) and 2: see "PWRCTL stores" below;
    - `BOARD_TX_POWER_DBM=14` and `=0`;
@@ -214,6 +216,13 @@ converter on. Every build keeps one store to AON_SYSCTL PWRCTL on purpose: F2b's
 Both run on the `make check` compile (CC13x2 headers); the release build uses the same source and
 the same `HWREG` definition. The host model adds the run-time view: in every RUNTIME=1 test run
 PWRCTL never changes (`tests/verify_mkimage.py`, section 11).
+
+The proof covers `app/main.c` only, not the linked image. The release ELF also links driverlib's
+`SysCtrl_DCDC_VoltageConditionalControl()` (the power policy calls it; `NOROM_` in the map), which
+has stores that set `DCDC_EN` and `DCDC_ACTIVE`. VERIFIED in the CC13x0 SDK 4.20 `sys_ctrl.c`: it
+writes PWRCTL only when the CCFG's MODE_CONF enables the DC/DC (`DCDC_RECHARGE` or `DCDC_ACTIVE`
+zero), which `BOARD_DCDC=0` never does, and `BOARD_DCDC_RUNTIME` with `BOARD_DCDC=1` does not
+compile. So it stays inert in every controller build, by the CCFG and not by this check.
 
 ## Files
 
@@ -349,10 +358,15 @@ The tests prove the platform logic against this model:
   dumps, the sniff RSSI without the receiver start, and the RX quality block in the field build;
 - the DC/DC controller of version 17 (`BOARD_DCDC_RUNTIME`, section 11): the boot gate with every
   reset source, a lost or other-layout journal, an open attempt, DC/DC bits found set, the
-  failure record across resets that keep SRAM and its reflash rule; the enable conditions and
-  their "waiting" lines; every revert trigger (lease, link, sniff and `KEEP_IN_SNIFF`, VDDS, rf
-  errors, OTA, flash, reboot, trial end, readback, a converter that does not switch off,
-  unexpected and lost bits, no inductor); the dry run with no PWRCTL change and the same
+  failure record across resets that keep SRAM, tied to the image that failed (kept through an
+  aborted OTA and a rollback, cleared by another image); the enable conditions and their
+  "waiting" lines (also a contact edge pending, a TX as the next action, 10 s after a trial's
+  confirmation); every revert trigger (lease, link, sniff and `KEEP_IN_SNIFF`, VDDS, rf errors,
+  OTA, flash, reboot also during a held closure, trial end, readback, a converter that does not
+  switch off, unexpected and lost bits, no inductor), the link revert never in a step whose
+  action is a closure frame; a converter stuck on found at the start (refused, cleared once, no
+  reset, one record) and bits that stay set (recorded once, not per step); the dry run with no
+  PWRCTL change and the same
   schedule as the RUNTIME=0 build; the bench variant `BOARD_TEST_RESET_REASON`; the log lines,
   the stats line and the ring records; power modes 0, 1, 2 and the field build; RUNTIME=0 images
   passing the journal words on; and the bootloader's trial cap end to end (healthy, no inductor

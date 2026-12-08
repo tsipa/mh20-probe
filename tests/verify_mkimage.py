@@ -2409,16 +2409,16 @@ def dc_words(b):
 
 
 def dc_fp(h):
-    """The slot fingerprint of the flash in h (dcdc_fp() of main.c in Python)."""
-    a, b = (u32(h.flash(mk.SLOT_BASE[s] + 0x2C, 4), 0) for s in (0, 1))
-    x = a ^ ((b << 13 | b >> 19) & 0xFFFFFFFF)
-    return (x ^ x >> 16) & 0xFFFF
+    """The image fingerprint of the flash in h (dcdc_fp() of main.c in Python; the host application runs as slot A)."""
+    a = u32(h.flash(mk.SLOT_BASE[0] + 0x2C, 4), 0)
+    return (a ^ a >> 16) & 0xFFFF
 
 
-def dc_boot(module='probe_host_dc2', noinit=None, src=0, image=None, slot_b=None, regs=(), vdds=None, jtag=None):
-    """boot_host() with an optional image in slot B."""
-    h = Host(module, flash=[(mk.SLOT_BASE[0], image or factory_a)] + ([(mk.SLOT_BASE[1], slot_b)] if slot_b else []),
-             noinit=noinit)
+def dc_boot(module='probe_host_dc2', noinit=None, src=0, image=None, slot_b=None, regs=(), vdds=None, jtag=None,
+            fault=None, flash=None):
+    """boot_host() with an optional image in slot B (or the whole flash), and a DC/DC fault set before app_init."""
+    h = Host(module, flash=[(0, flash)] if flash else
+             [(mk.SLOT_BASE[0], image or factory_a)] + ([(mk.SLOT_BASE[1], slot_b)] if slot_b else []), noinit=noinit)
     h.set_reg(RESETCTL, src << 1)
     for addr, v in regs:
         h.set_reg(addr, v)
@@ -2426,8 +2426,23 @@ def dc_boot(module='probe_host_dc2', noinit=None, src=0, image=None, slot_b=None
         h.set_vdds(*vdds)
     if jtag is not None:
         h.set_jtag_pd(jtag)
+    if fault:
+        h.set_dcdc_fault(*fault)
     h.app_init()
     return h
+
+
+def relabeled(image, version):
+    """image with another fw_version and its header CRC made valid again: another image in the same slot."""
+    b = bytearray(image)
+    struct.pack_into('<I', b, 0x08, version)
+    struct.pack_into('<I', b, 0x2C, zlib.crc32(bytes(b[:0x2C])) & 0xFFFFFFFF)
+    return bytes(b)
+
+
+def this_boot(h, recs):
+    """The ring records written in this boot (after the post-mortem's last record)."""
+    return [r for r in recs if r['seq'] > h.app_stat(16)]
 
 
 def pwr_changes(h):
@@ -2580,11 +2595,24 @@ for k in range(3):
     assert dc_words(j)[1] == rec and h.dcdc_state(1) == 0x10 | DC_REF['src'] and h.dcdc_state(0) == DC_ST['refused']
     assert len(r) == 2 + k and r[-1]['a'] == DC_EV['refused_rec'] | DC_REF['src'] << 8 | 1 << 16, r  # (older boots' too)
 j_rec = j
-h = dc_boot(noinit=j_rec, src=1, slot_b=img[1])  # G9: other flash content in a slot (a reflash) clears the record
+REC_REFUSED = b'dcdc: refused (failure record from boot 2: reset src 4 VDDR loss' + DC_REFUSED
+h = dc_boot(noinit=j_rec, src=1, image=relabeled(factory_a, 43))  # G9: another image running clears the record
 log = h.log()
 assert dc_fp(h) != FP and h.dcdc_state(6) == dc_fp(h)
-assert line_of(log, b'dcdc: failure record cleared') == b'dcdc: failure record cleared (slots changed since boot 2: reflash)'
+assert line_of(log, b'dcdc: failure record cleared') == b'dcdc: failure record cleared (written by another image at boot 2)'
 assert line_of(log, b'dcdc: allowed') == allowed_line(1) and dc_words(h.journal())[1] == 0 and h.dcdc_state(0) == DC_ST['armed']
+for b_img in (img[1], with_state(img[1], seq=2, pending=0, rejected=0)):  # G9b: the other slot changed (a rollback
+    h = dc_boot(noinit=j_rec, src=6, slot_b=b_img)  # to the failed image): the record of the failed image holds
+    assert dc_fp(h) == FP and line_of(h.log(), b'dcdc: refused') == REC_REFUSED and h.dcdc_state(1) == 0x10 | DC_REF['src']
+h = dc_boot(noinit=j_rec, src=1)  # G9c: an OTA of another image aborted after its first erase, then a pin reset
+ack_loop(h, 5000000)
+e0 = h.stat(4)
+ota_offer(h)
+ota_feed(h, h.time_us() + 1000000)
+answer_once(h, pl.abort(PROBE_ID))
+assert h.mode() != 4 and h.stat(4) > e0 and h.flash(mk.SLOT_BASE[1], 16) == img[1][:16]  # slot B: erased, header written
+g = dc_boot(noinit=h.journal(), src=1, flash=h.flash(0, 0x20000))
+assert line_of(g.log(), b'dcdc: refused') == REC_REFUSED and g.dcdc_state(1) == 0x10 | DC_REF['src']
 h = dc_boot(noinit=j_rec, src=0)  # G10: a power-on that kept SRAM keeps the record; one that lost it starts clean
 assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 2: reset src 4 VDDR loss' + DC_REFUSED
 h = dc_boot(noinit=DC_GARBAGE, src=0)
@@ -2606,9 +2634,10 @@ h = dc_boot(noinit=g.journal(), src=1)
 assert line_of(h.log(), b'dcdc: refused') == b'dcdc: refused (open attempt from boot 1 at 180 s: reset while on' + DC_REFUSED
 print('PASS: DC/DC gate: allowed after a power-on with a cold journal, after src 1 or 6 with a valid clean journal (last '
       'attempt named); refused for src 2, 3, 4, 5, 7, a lost or other-layout journal, an open attempt (then broken), '
-      'DC/DC bits found set (0x4, 0x7: F2b clears them), and by the failure record of the same flash content through '
-      'every later boot that keeps SRAM, also a power-on that kept it; a reflash of a slot clears it; a RUNTIME=0 image '
-      'passes the words on, and the next controller boot refuses.')
+      'DC/DC bits found set (0x4, 0x7: F2b clears them), and by the failure record of the running image through every '
+      'later boot that keeps SRAM, also a power-on that kept it, another image in slot B (a rollback to the failed '
+      'image) and an OTA aborted after its first erase; another image running clears it; a RUNTIME=0 image passes the '
+      'words on, and the next controller boot refuses.')
 
 # -- DC-E1..E9: the enable --
 h = dc_boot()  # E1
@@ -2625,8 +2654,8 @@ ch = pwr_changes(h)
 assert len(ch) == 1 and (ch[0]['old'], ch[0]['new'], ch[0]['synced'], ch[0]['busy']) == (0, 4, 1, 0), ch
 nxt = min(h.tx_time(i) for i in range(h.stat(2)) if h.tx_time(i) > ch[0]['t_us'])
 assert nxt - ch[0]['t_us'] >= 20000, nxt - ch[0]['t_us']  # the radio sleeps right after the switch
-r = list(ring.values())
-assert len(r) == 1 and (r[0]['a'], r[0]['b'], r[0]['c']) == (DC_EV['on'], 4, 180) and r[0]['pwr'] & 7 == 4, r
+r = list(ring.values())  # written before the switch: b the value to be written, pwr the value before
+assert len(r) == 1 and (r[0]['a'], r[0]['b'], r[0]['c']) == (DC_EV['on'], 4, 180) and r[0]['pwr'] & 7 == 0, r
 dc_model_ok(h)
 h = dc_boot()  # E2: no station
 assert h.run_to(300000) == HALT['none']
@@ -2652,13 +2681,16 @@ assert 250.0 <= dc_rises(h)[0] <= 250.6, dc_rises(h)
 h = dc_boot(vdds=(3000, 2350))  # a sag under TX load only
 ack_loop(h, 250000000)
 assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: vdds %d mV < 2400 mV' % mv(2350)] and h.stat(44) == 0
-h = dc_boot('probe_host_dc2_t300', image=trial_a)  # E5: trial images; T = 300 s: on once confirmed
-ack_loop(h, 299900000)
-assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: trial image, confirmation pending'] and h.stat(44) == 0
-ack_loop(h, 302000000)
+h = dc_boot('probe_host_dc2_t300', image=trial_a)  # E5: trial images; T = 300 s: on at a reply 10 s after the
+ack_loop(h, 299900000)  # confirmation (a flash write), never in its step
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: trial image, confirmation pending or under 10 s ago']
+assert h.stat(44) == 0
+ack_loop(h, 309900000)
 t_c = stamp(lines_of(h.log(), b'trial: confirmed at 300 s')[0])
-assert 300.0 <= dc_rises(h)[0] <= 300.6 and abs(dc_rises(h)[0] - t_c) < 0.005, (dc_rises(h), t_c)
-assert line_of(h.log(), b'dcdc: on ').endswith(b' mV, image confirmed')
+assert 300.0 <= t_c <= 300.6 and h.stat(44) == 0 and h.awake_state(9) == 0, t_c
+ack_loop(h, 312000000)
+assert t_c + 9.98 <= dc_rises(h)[0] <= t_c + 10.6, (dc_rises(h), t_c)
+assert line_of(h.log(), b'dcdc: on ').endswith(b' mV, image confirmed') and len(dc_texts(h.log(), b'dcdc: waiting')) == 1
 for module, how in (('probe_host_dc2', b'image confirmed'), ('probe_host_dc2_l10n', b'never-confirm trial')):
     h = dc_boot(module, image=trial_a)  # T = 0: confirmed at the first reply; NEVER: never confirmed
     ack_loop(h, 182000000)
@@ -2692,11 +2724,62 @@ t, l = dc_line(h.log(), b'dcdc: off ')
 assert re.fullmatch(rb'dcdc: off reason=link pwrctl=0x00000000 after 2[45] s, LDO until the next boot', l) and 204.5 <= t <= 205.6, (t, l)
 assert h.stat(44) == 1 and h.dcdc_state(0) == DC_ST['done'] and dc_snapshots(h.log())[-1][1]['st'] == 'done'
 dc_model_ok(h)
+
+
+def ack_step(h):
+    """One step of ack_loop()."""
+    if not h.stat(22):
+        queue(h, pl.ack(PROBE_ID))
+    h.app_step()
+
+
+def dc_ring_run(h, until_us):
+    """ack_loop() to until_us, collecting this boot's dcdc ring records before the 32-record ring moves past them."""
+    got, seen = {}, h.app_stat(15)
+    got.update((r['seq'], r) for r in this_boot(h, dc_ring(h)))
+    while h.time_us() < until_us:
+        ack_step(h)
+        if h.app_stat(15) - seen >= 16:
+            got.update((r['seq'], r) for r in this_boot(h, dc_ring(h)))
+            seen = h.app_stat(15)
+    got.update((r['seq'], r) for r in this_boot(h, dc_ring(h)))
+    return [got[s] for s in sorted(got)]
+
+
+ref = dc_boot()  # E10: a contact edge arrives in the step of the first reply from 180 s, after that step's event was
+t_step = 0  # made: no enable in that step (the radio would sleep into a closure); on at a reply after the closure
+while not ref.stat(44):
+    t_step = ref.time_us()
+    ack_step(ref)
+h = dc_boot()
+h.set_edge_latency(0)
+while h.time_us() < t_step:
+    ack_step(h)
+assert h.time_us() == t_step and not h.stat(44)  # the model is deterministic: the same step as in ref
+h.contact_at(t_step, 1)
+h.contact_at(t_step + 1500000, 0)
+ack_step(h)
+assert h.stat(44) == 0 and h.dcdc_state(8) == ref.dcdc_state(8) and h.ev(0) == 2, (h.stat(44), h.ev(0))  # the sleep ended
+ack_loop(h, t_step + 3000000)  # at once by the edge
+assert t_step / 1e6 + 1.5 < dc_rises(h)[0] <= t_step / 1e6 + 2.6, (t_step, dc_rises(h))
+assert dc_texts(h.log(), b'dcdc: waiting') == [b'dcdc: waiting: mode TRIGGERED']
+dc_model_ok(h)
+h = dc_boot()  # E11: the first reply from 180 s is an OTA offer the probe refuses (for its own slot): the next action
+ack_loop(h, 179800000)  # is the OTA_RESULT frame, a TX, so no enable in that step; on at the next reply
+while h.time_us() < 180000000:
+    h.app_step()
+answer_once(h, pl.offer(PROBE_ID, 0, 43, len(img[0]), zlib.crc32(img[0][256:]) & 0xFFFFFFFF))
+assert h.stat(44) == 0 and h.mode() == 1 and h.ev(0) == 3 and h.dcdc_state(0) == DC_ST['armed'], (h.mode(), h.ev(0))
+t_o = h.time_us()
+ack_loop(h, t_o + 1500000)
+assert t_o / 1e6 < dc_rises(h)[0] <= t_o / 1e6 + 1.2 and not lines_of(h.log(), b'dcdc: waiting'), (t_o, dc_rises(h))
+dc_model_ok(h)
 print('PASS: DC/DC enable at the first station reply from 180 s (%.3f s; PWRCTL 0x4 at an AON sync with the radio idle and '
-      'sleeping, journal open first, ring record, exact line), not without a station ("waiting: no station reply"), at '
-      'the first reply after a WAKE, not with VDDS low idle or under TX load, not before a deferred trial is confirmed '
-      '(then at once), with T = 0 and a never-confirm trial, not in OTA mode (on after the abort), not in a closure, not '
-      'with a reboot pending; one attempt per boot.' % t_on)
+      'sleeping, journal open and ring record first, exact line), not without a station ("waiting: no station reply"), '
+      'at the first reply after a WAKE, not with VDDS low idle or under TX load, not before a deferred trial is confirmed '
+      'nor in its step (10 s later), with T = 0 and a never-confirm trial, not in OTA mode (on after the abort), not in a '
+      'closure, not with a reboot pending, not with a contact edge pending in the reply step, not when the reply step '
+      'sends a frame next; one attempt per boot.' % t_on)
 
 # -- DC-R1..R15: the revert triggers --
 h = dc_boot('probe_host_dc2_l10n')  # R1: the lease
@@ -2853,6 +2936,19 @@ for module, how in (('probe_host_dc2_l10n', None), ('probe_host_dc2', pl.sleep(P
     assert re.fullmatch(rb'journal: valid boot=2 prev_cause=dcdc-stuck prev_up=\d+', line_of(g.log(), b'journal: '))
     g = dc_boot(module, noinit=h.journal(), src=6)
     assert line_of(g.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 1: stuck' + DC_REFUSED
+    # R12b: the converter still stuck on after the reset (F2b's clear does not take either): refused, one plain clear
+    # in the first steps that does not take, recorded once, and never a second reset (one would raise here).
+    g = dc_boot(module, noinit=h.journal(), src=6, regs=((PWRCTL, 4),), fault=(2, 0))
+    recs = dc_ring_run(g, 200000000)
+    log = g.log()
+    assert line_of(log, b'dcdc: refused') == b'dcdc: refused (DC/DC bits set at start: pwrctl_boot=0x00000004' + DC_REFUSED
+    assert line_of(log, b'dcdc: unexpected') == (b'dcdc: unexpected pwrctl=0x00000004 (state off): not cleared, failure '
+                                                b'record written'), log[-2000:]
+    assert stamp(lines_of(log, b'dcdc: unexpected')[0]) < 1.0 and g.stat(1) == 0 and g.stat(44) == 0
+    assert g.reg(PWRCTL) == 4 and g.dcdc_state(0) == DC_ST['refused'] and dc_rec(g.dcdc_state(5))['ref'] == DC_REF['unexpected']
+    assert [(r['a'] & 0xFF, r['b']) for r in recs] == [(DC_EV['refused'], 4), (DC_EV['unexpected'], 4)], recs
+    sn = dc_snapshots(log)
+    assert len(sn) >= 3 and {x['pwr'] for _, x in sn} == {'ERR'} and {x['st'] for _, x in sn} == {'ref'}, sn
 h = dc_boot()  # R13: DCDC_EN found set while on: unexpected, cleared, a failure
 ack_loop(h, 190000000)
 h.set_reg(PWRCTL, 5)
@@ -2877,8 +2973,8 @@ for noinit, src, want in ((j, 4, b'reset src 4 VDDR loss; open attempt from boot
                           (j, 1, b'open attempt from boot 1 at 180 s: reset while on'), (DC_GARBAGE, 4, b'reset src 4 VDDR loss')):
     assert line_of(dc_boot(noinit=noinit, src=src).log(), b'dcdc: refused') == b'dcdc: refused (' + want + DC_REFUSED, src
 assert line_of(dc_boot(noinit=DC_GARBAGE, src=0).log(), b'dcdc: allowed') == b'dcdc: allowed (power-on, cold journal)'
-h = dc_boot()  # DC-PM1: the ring records in the post-mortem (2 ms to the VDDR loss: the on record is written)
-h.set_dcdc_fault(1, 2000)
+h = dc_boot()  # DC-PM1: the ring records in the post-mortem; the on record is written before the switch, so a VDDR loss
+h.set_dcdc_fault(1, 0)  # at the switch itself still leaves it
 assert expect_reset(h, ack_loop, h, 200000000) == HALT['vddr_loss']
 g = dc_boot(noinit=h.journal(), src=4)
 assert re.search(rb'\] pm \d+ dcdc t=180\.\d{3} on pwrctl=0x00000004 up=180\r\n', g.log()), g.log()[-2500:]
@@ -2886,12 +2982,45 @@ g2 = dc_boot(noinit=g.journal(), src=1)
 assert re.search(rb'\] pm \d+ dcdc t=0\.\d{3} refused reason=src src=4 up=0\r\n', g2.log()), g2.log()[-2500:]
 g3 = dc_boot(noinit=g2.journal(), src=1)
 assert re.search(rb'\] pm \d+ dcdc t=0\.\d{3} refused record=src src=1 up=0\r\n', g3.log()), g3.log()[-2500:]
+h = dc_boot()  # R16: on, the station silent from 190 s and a closure held from 4 s after its last reply: the link
+t_r = 0  # revert (5 s after that reply) waits over the steps whose action is a closure frame, and comes in a sleep step
+for k in range(2):  # k 1: no more ACKs, the one still queued is taken and handled (the last reply)
+    while (h.time_us() < 190000000) if k == 0 else (h.stat(22) or t_r < 190000000):
+        n, t0 = h.dcdc_state(8), h.time_us()
+        ack_step(h) if k == 0 else h.app_step()
+        if h.dcdc_state(8) != n:
+            t_r = t0
+assert h.dcdc_state(0) == DC_ST['on'] and 190000000 <= t_r < 191000000 and not h.stat(22), t_r
+h.contact_at(t_r + 4050000, 1)  # the CONTACT heartbeats (every 100 ms from the edge) at 4.95 and 5.05 s: the link
+h.contact_at(t_r + 7000000, 0)  # time falls into the sleep before a heartbeat
+deferred = 0
+while h.dcdc_state(0) == DC_ST['on']:
+    t0 = h.time_us()
+    h.app_step()
+    if h.dcdc_state(0) == DC_ST['on'] and t0 >= t_r + 5001000 and h.ev(0) >= 3:
+        deferred += 1  # a step past the link time whose action was a TX (TX_DONE, RX_FRAME, RX_TIMEOUT)
+assert h.dcdc_state(2) == DC_OFF['link'] and h.mode() == 2 and h.ev(0) in (1, 2), (h.dcdc_state(2), h.mode(), h.ev(0))
+assert deferred >= 1 and t_r + 4999000 <= t0 <= t_r + 5200000, (deferred, t0 - t_r)
+dc_model_ok(h)
+h = dc_boot()  # R17: the station's RESET while on during a held closure: off reason=reboot in the RESET's step, the
+ack_loop(h, 185000000)  # reset itself only after the closure
+ack_loop(h, 187000000, closures=((185500000, 30000000),))
+assert h.dcdc_state(0) == DC_ST['on'] and h.mode() == 2
+t_d, _ = deliver(h, 1, pl.D_RESET)
+assert h.dcdc_state(0) == DC_ST['done'] and h.dcdc_state(2) == DC_OFF['reboot'] and h.mode() == 2
+assert expect_reset(h, ack_loop, h, 230000000) == HALT['sysreset'] and 215.5 <= h.time_us() / 1e6 <= 216.5, h.time_us()
+t, l = dc_line(h.log(), b'dcdc: off ')
+assert re.fullmatch(rb'dcdc: off reason=reboot pwrctl=0x00000000 after [67] s, LDO until the next boot', l), l
+assert t <= t_d / 1e6, (t, t_d)
+dc_model_ok(h)
 print('PASS: DC/DC revert: lease (10 s), link (no reply 5 s), sniff (before the first sniff sleep, ring order), kept '
       'through 3 sniff periods with KEEP_IN_SNIFF (STBY pwr 0x4) and a WAKE, link 5 s after a sniff exit; vdds idle and '
       'under TX load, 3 rf errors within 60 s (not 2, not spread over 61.5 s) as failures refused at the next boot; OTA '
-      'and a flash erase before the first erase; the station\'s RESET and a trial end before the reset; readback, a '
-      'converter that does not switch off (one retry, planned reset dcdc-stuck, refused after it), DCDC_EN set '
-      '(unexpected), DCDC_ACTIVE lost (benign); no inductor: the reset finds the attempt open; ring records decoded.')
+      'and a flash erase before the first erase; the station\'s RESET and a trial end before the reset, a RESET during '
+      'a held closure in its own step; readback, a converter that does not switch off (one retry, planned reset '
+      'dcdc-stuck, refused after it; still stuck on after it: one plain clear recorded once, never a second reset), '
+      'DCDC_EN set (unexpected), DCDC_ACTIVE lost (benign); the link revert never in a closure frame\'s step; no '
+      'inductor: the reset finds the attempt open and the on record in the ring; ring records decoded.')
 
 # -- DC-D1..D4: the dry run --
 h = dc_boot('probe_host_dc1')  # D1
@@ -2926,6 +3055,25 @@ h.set_reg(PWRCTL, 4)
 ack_loop(h, 200000000)
 assert line_of(h.log(), b'dcdc: unexpected') == b'dcdc: unexpected pwrctl=0x00000004 (state off): cleared, failure record written'
 assert h.dcdc_state(0) == DC_ST['refused'] and not lines_of(h.log(), b'would enable') and h.reg(PWRCTL) == 0
+h = dc_boot('probe_host_dc1')  # D5: a bit that stays set (its clear does not take): recorded once, not every step
+ack_loop(h, 100000000)
+h.set_dcdc_fault(2, 0)
+h.set_reg(PWRCTL, 4)
+recs = dc_ring_run(h, 130000000)
+assert dc_texts(h.log(), b'dcdc: unexpected') == [b'dcdc: unexpected pwrctl=0x00000004 (state off): not cleared, failure '
+                                                 b'record written'] and h.reg(PWRCTL) == 4
+assert [r['a'] & 0xFF for r in recs] == [DC_EV['unexpected']] and snap_at(dc_snapshots(h.log()), 120)['pwr'] == 'ERR'
+h.set_dcdc_fault(0, 0)
+h.set_reg(PWRCTL, 5)  # another value: recorded again, and cleared
+ack_loop(h, 131000000)
+h.set_reg(PWRCTL, 5)  # the same value back: cleared again, silently
+ack_loop(h, 132000000)
+assert dc_texts(h.log(), b'dcdc: unexpected')[1:] == [b'dcdc: unexpected pwrctl=0x00000005 (state off): cleared, failure '
+                                                     b'record written'] and h.reg(PWRCTL) == 0
+for v in (1, 4, 5, 1, 4, 5):  # at most 4 recorded per boot, whatever the values
+    h.set_reg(PWRCTL, v)
+    ack_loop(h, h.time_us() + 300000)
+assert len(dc_texts(h.log(), b'dcdc: unexpected')) == 4 and h.reg(PWRCTL) == 0 and h.dcdc_state(0) == DC_ST['refused']
 
 
 def dc_sched(h):
@@ -2952,7 +3100,8 @@ for linked in (False, True):  # D4: power mode 2 as the RUNTIME=0 build: no stat
     assert h.stat(41) == 0 and (lines_of(h.log(), b'would revert reason=sniff') if linked else lines_of(h.log(), b'waiting'))
 print('PASS: DC/DC dry run: every line of the real controller ("would enable" naming every condition, "would revert"), '
       'the journal (dry bit), stats pwr=DRY while virtually on, and not one PWRCTL change; a pin reset while virtually on '
-      'refuses, a DC/DC bit set while virtually on or off is unexpected (cleared, recorded); in power mode 2 the same TX '
+      'refuses, a DC/DC bit set while virtually on or off is unexpected (cleared, recorded; a bit that stays set is '
+      'recorded once, the same value back is cleared silently, at most 4 per boot); in power mode 2 the same TX '
       'and RX schedule and standbys as the RUNTIME=0 build, with and without a station.')
 
 # -- DC-T1..T3: the bench variant BOARD_TEST_RESET_REASON --
@@ -3097,7 +3246,9 @@ for src_vddr, why in ((4, b'reset src 4 VDDR loss; open attempt from boot 1 at 1
     assert rises == 1 and gates == [b'dcdc: allowed (power-on, cold journal)', b'dcdc: refused (' + why + DC_REFUSED,
                                     b'dcdc: refused (failure record from boot 2: ' +
                                     (b'reset src 4 VDDR loss' if src_vddr == 4 else b'open attempt') + DC_REFUSED], gates
-    h = Host('probe_host_dc1', flash=[(0, flash)], noinit=jnl)  # the final journal and flash, a dry-run image
+    # The final journal and flash, the host application as slot A (the failed image's slot, its header unchanged by
+    # the rollback): the record still refuses it.
+    h = Host('probe_host_dc1', flash=[(0, flash)], noinit=jnl)
     h.set_reg(RESETCTL, 6 << 1)
     h.app_init()
     assert h.dcdc_state(0) == DC_ST['refused'] and h.dcdc_state(1) & 0x10, h.log()[-1500:]
@@ -3106,5 +3257,6 @@ assert rises == 3 and gates == [b'dcdc: allowed (power-on, cold journal)'] * 3, 
 print('PASS: DC/DC end to end with the trial cap (bootloader + application, a never-confirm image with the controller in '
       'slot A): healthy, 3 trial boots each on at 180 s and off by the lease, then the confirmed image; no inductor read as '
       'src 4 or 1 with SRAM kept: one VDDR loss, then refused (src 4 / open attempt, then the record) until the cap returns '
-      'to slot B, and a dry-run image on that journal refuses too; every reset a power-on with SRAM lost: 3 VDDR losses, '
+      'to slot B, and the record on that journal still refuses the failed image; every reset a power-on with SRAM '
+      'lost: 3 VDDR losses, '
       'bounded by the trial cap (the residual risk).')

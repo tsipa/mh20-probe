@@ -201,6 +201,11 @@
 #ifndef BOARD_FAULT_HALT
 #define BOARD_FAULT_HALT       0
 #endif
+/* A fault while the DC/DC is on must reset (back to the LDO, the attempt left open for the next
+   boot's gate); the halt would keep the chip on the converter until a debugger or a power cycle. */
+#if BOARD_FAULT_HALT && BOARD_DCDC_RUNTIME == 2
+#error "BOARD_FAULT_HALT: not with BOARD_DCDC_RUNTIME=2 (a fault while on must reset)"
+#endif
 
 /* Debug window after every start of the application: for this many milliseconds the chip
    sleeps only in WFI with the CPU power domain on (no standby and no TI idle mode, which both

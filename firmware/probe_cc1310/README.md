@@ -297,27 +297,31 @@ on the global LDO as the CCFG says). The controller is in `app/main.c` ("DC/DC o
 | Source 1 or 6 with the journal lost (or of another layout) | refused (`lost`) |
 | An attempt still open: a reset while on | refused (`open`); the attempt becomes "broken" |
 | DC/DC bits set in PWRCTL at the start (F2b clears them) | refused (`pwrctl`) |
-| A failure record, same slot fingerprint | refused by the record |
-| A failure record, other fingerprint (a slot got other content: OTA or debugger flash) | record cleared, then allowed |
+| A failure record of the running image (same fingerprint) | refused by the record |
+| A failure record of another image (an OTA that confirmed, a debugger flash of other content) | record cleared, then allowed |
 | Otherwise (also a power-on that kept SRAM, if clean) | allowed |
 
 A refusal writes the failure record (the newest wins) and holds for the whole boot: "LDO until a
 power-on or a reflash". The record survives every reset that keeps SRAM, so a refused probe
-refuses again; only a power-on that loses SRAM or other flash content in a slot clears it. The
-fingerprint is built from the header CRCs of both slots: a trial count, a confirmation, a
-rejection or a rollback do not change it (state words outside the CRC span); a 16-bit
-collision only keeps a probe refused (the safe side). After a failure, reflash the base
-image (`BOARD_DCDC_RUNTIME=0`): another controller image would get one more attempt.
+refuses again; only a power-on that loses SRAM or another image running clears it. The
+fingerprint is built from the running slot and its header CRC, so the record belongs to the
+image that failed: nothing in the other slot changes it (an aborted or failed OTA, a trial that
+rolled back to the failed image), nor a trial count, a confirmation or a rejection (state words
+outside the CRC span); a 16-bit collision only keeps a probe refused (the safe side). After a
+failure, reflash the base image (`BOARD_DCDC_RUNTIME=0`): another controller image would get one
+more attempt.
 
 **Enable** (one attempt per boot), in the main-loop step that accepted a station reply, from
 `BOARD_DCDC_AT_S` (default 180 s) of uptime, when the radio is about to sleep for at least
 20 ms with no contact edge waiting, the core is in mode ACTIVE, no reboot is pending (OTA,
 the station's RESET, a trial expiry), the image is confirmed or a never-confirm trial (a
-confirmation is a flash write: a deferred trial waits for it), and VDDS is at least 2400 mV
-both idle now and at the end of every TX since the last step. The journal records the attempt
-as open and is sealed before PWRCTL is written; then the PWRCTL readback must show bit 2 alone.
-While a persistent condition blocks it (no station reply for 2 s, a reboot pending, a trial
-not yet confirmed, a mode other than ACTIVE, VDDS low) one "waiting" line per new reason.
+confirmation is a flash write: a trial waits for it and 10 s more, so the enable never shares a
+step with it), and VDDS is at least 2400 mV both idle now and at the end of every TX since the
+last step. The journal records the attempt as open and is sealed, and the ring record is
+written, before PWRCTL is written; then the PWRCTL readback must show bit 2 alone. While a
+persistent condition blocks it (no station reply for 2 s, a reboot pending, a trial not yet
+confirmed or confirmed less than 10 s ago, a mode other than ACTIVE, VDDS low) one "waiting"
+line per new reason.
 
 **Revert** (back to the LDO for the rest of the boot), checked every step in this order:
 PWRCTL not as the controller left it (bit 0 set, or any bit outside an attempt: unexpected,
@@ -329,12 +333,17 @@ the last sniff exit; suspended in sniff with `KEEP_IN_SNIFF`), the lease (`BOARD
 The link and lease reverts wait while the next action is a frame of a closure (at most one
 burst, about 20 ms). Every flash erase or program and every planned reboot reverts first, inside
 the core step. vdds, rf, readback, unexpected and stuck are failures: they also write the
-failure record, so the next boots refuse. A converter that does not switch off (bit 2 still set
-after one retry) writes the record and resets (planned cause `dcdc-stuck`): the next boot starts
-on the LDO of the CCFG, F2b clears the bits and the gate refuses. That is the only reset the
-controller can cause. With `KEEP_IN_SNIFF` the lease is checked at the sniff windows only (up to
-a sniff period late), and a WAKE that nobody answers goes back to sniff after the first-link
-timeout (3 s) with the converter still on.
+failure record, so the next boots refuse. A converter that the controller switched on in this
+boot and that does not switch off (bit 2 still set after one retry) writes the record and resets
+(planned cause `dcdc-stuck`): the next boot starts on the LDO of the CCFG, F2b clears the bits and
+the gate refuses. That is the only reset the controller can cause; the next boots that keep SRAM
+refuse, so they never get there. A DC/DC bit found set outside an attempt (refused, armed, done,
+or any bit in a dry run) is cleared once, never with a reset: the record, a ring record and a log
+line once per new PWRCTL value and at most 4 per boot, so a bit that stays set or keeps coming
+back neither floods the log nor overwrites the post-mortem ring (a bit that stays set shows as
+`pwr=ERR`; a repeat is cleared again silently while the clears take). With `KEEP_IN_SNIFF` the
+lease is checked at the sniff windows only (up to a sniff period late), and a WAKE that nobody
+answers goes back to sniff after the first-link timeout (3 s) with the converter still on.
 
 **Journal** (layout 1 unchanged, the two words reserved and 0 in older images, so every older
 journal reads "no attempt, no failure record"; giving meaning to reserved zeros needs no new
@@ -344,14 +353,17 @@ layout, a field that moves or a non-zero value that changes meaning does). Heade
 | Word | Bits |
 |---|---|
 | `dcdc[0]`, attempt | 0-1 state (0 none, 1 open, 2 closed, 3 broken), 2 dry run, 4-7 close reason (1 lease, 2 link, 3 sniff, 4 vdds, 5 rf, 6 ota, 7 flash, 8 reboot, 9 trial, 10 readback, 11 unexpected, 12 lost, 13 stuck), 8-15 boot & 0xFF, 16-31 uptime s at the enable |
-| `dcdc[1]`, failure record | 0-3 reason (1 src, 2 lost, 3 open, 4 pwrctl, 5 vdds, 6 rf, 7 readback, 8 unexpected, 9 stuck), 4-7 reset source of a refusal (0 for a failure while on), 8-15 boot & 0xFF, 16-31 slot fingerprint |
+| `dcdc[1]`, failure record | 0-3 reason (1 src, 2 lost, 3 open, 4 pwrctl, 5 vdds, 6 rf, 7 readback, 8 unexpected, 9 stuck), 4-7 reset source of a refusal (0 for a failure while on), 8-15 boot & 0xFF, 16-31 image fingerprint |
 
 Images without the controller pass both words on untouched: an attempt a controller image left
 open is still open when the next controller image boots, which then refuses. Ring kind 8
 (`dcdc`): `a` = event (1 on, 2 off, 3 refused, 4 refused by the record, 5 unexpected) | reason
-<< 8 | reset source << 16, `b` = PWRCTL after the switch (the value found for "unexpected"),
-`c` = uptime s, bit 31 a dry run. Every sleep and standby record already holds PWRCTL[2:0] in
-`pwr`, so a standby hang with the converter on is visible post mortem.
+<< 8 | reset source << 16, `b` = PWRCTL: for "on" the value about to be written (the record
+is written before the switch, so a converter that collapses VDDR at once still leaves it; its
+`pwr` is the value before; in a dry run the value as it is), for "off" the value after the switch (for reason readback the wrong
+readback of the enable), for "unexpected" the value found; `c` = uptime s, bit 31 a dry run.
+Every sleep and standby record already holds PWRCTL[2:0] in `pwr`, so a standby hang with the
+converter on is visible post mortem.
 
 **Log** (bring-up log; without it the journal words and the ring carry the state). At the start,
 right after `opts:` (which prints `dcdc=<BOARD_DCDC>/<BOARD_DCDC_RUNTIME>`):
@@ -360,7 +372,7 @@ right after `opts:` (which prints `dcdc=<BOARD_DCDC>/<BOARD_DCDC_RUNTIME>`):
     dcdc: runtime=1 dry run (PWRCTL never written), enable at 180 s, lease none, keep_in_sniff=0, vdds_min=2400 mV
     dcdc: allowed (power-on, cold journal)
     dcdc: allowed (reset src 1 pin or watchdog, journal valid, no open attempt, no failure record; last attempt: boot 7 at 180 s, closed: lease)
-    dcdc: failure record cleared (slots changed since boot 9: reflash)
+    dcdc: failure record cleared (written by another image at boot 9)
     dcdc: refused (reset src 4 VDDR loss; open attempt from boot 7 at 180 s): LDO until a power-on or a reflash
     dcdc: refused (journal lost: other layout 2, reset src 1): LDO until a power-on or a reflash
     dcdc: refused (open attempt from boot 7 at 180 s: reset while on): LDO until a power-on or a reflash
@@ -371,6 +383,7 @@ At run time, with the time of the event:
 
     dcdc: waiting: no station reply for 2 s
     dcdc: waiting: vdds 2386 mV < 2400 mV
+    dcdc: waiting: trial image, confirmation pending or under 10 s ago
     dcdc: on pwrctl=0x00000004 at 180 s: reply 0 ms ago, vdds 3000 mV, image confirmed
     dcdc: would enable at 180 s (dry run): up 180 >= 180 s, reply 0 ms ago, vdds 3000 mV, image confirmed, no OTA, no reboot pending, radio idle
     dcdc: off reason=lease pwrctl=0x00000000 after 10 s, LDO until the next boot
@@ -378,6 +391,7 @@ At run time, with the time of the event:
     dcdc: off reason=lost pwrctl=0x00000000 after 10 s (DCDC_ACTIVE cleared outside the controller)
     dcdc: would revert reason=link after 25 s (dry run)
     dcdc: unexpected pwrctl=0x00000005 (state on): cleared, failure record written
+    dcdc: unexpected pwrctl=0x00000004 (state off): not cleared, failure record written
     dcdc: off failed: pwrctl=0x00000004 after a retry, failure record written, system reset
 
 The 18th stats line, `stats pwr=DCA on_ms=60000 on_s=1234 st=on`: `pwr` LDO, DCA (bit 2 set
@@ -394,8 +408,11 @@ first attempt after a T3 flash needs a power cycle. Interrupts are masked for th
 (about 30-60 us) only between radio commands. VERIFIED in the CC13x0 SDK 4.20 sources: the
 power driver never writes PWRCTL, and `SysCtrl_DCDC_VoltageConditionalControl()` acts only when
 the CCFG uses the DC/DC; a write elsewhere would show as `off reason=lost`. `make check` proves
-on the compiled code that only `dcdc_hw_set()` (RUNTIME 2) can set a PWRCTL bit
-(check/README.md).
+on the compiled code of `app/main.c` that only `dcdc_hw_set()` (RUNTIME 2) can set a PWRCTL bit
+there (check/README.md, "PWRCTL stores"). The linked image also holds driverlib's
+`SysCtrl_DCDC_VoltageConditionalControl()` (`NOROM_` in the map), which has stores that set both
+bits: it stays inert because the CCFG keeps the DC/DC off (`BOARD_DCDC=0`, enforced with the
+controller), not because of that check.
 
 ### Power
 
@@ -551,7 +568,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_RX_DIAG` | with the log | Receiver diagnostics: RSSI polled during each sniff RX (CPU awake for those 12 ms), a `sniff:` line per sniff window, eight more stats lines (receiver counts, RX quality), the `link lost` / `link up` lines, the locator on the `rx bad:` dumps. 0 = the log and timing of version 12 (the RX quality counts and the radio report stay: they cost no time). Needs the log. Application only. See "Receiver diagnostics". |
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
-| `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
+| `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. Not with `BOARD_DCDC_RUNTIME=2` (a fault while on must reset back to the LDO; does not compile). 0 = reset. |
 | `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window; at most 4294967295 (49.7 days: the window end is a 64-bit uptime, there is no other cap). The station's stay-awake directive (`probe awake`) holds the same constraints at any time, with or without a window. Application only. |
 | `BOARD_JTAG_PD_OFF` | 1 | At the end of the debug window (or an AWAKE), request the JTAG power domain off: a debugger session leaves it on and standby is not the real one while it is. 0 = leave it (bench A/B tests). Only where standby becomes allowed, so never in power modes 0 and 1. Application only. |
 | `BOARD_POWER_MODE` | 2 | Power mode after the window and after an AWAKE: 0 = both constraints held for good (WFI only, the window never closes: a debugger can always connect without RST); 1 = `DISALLOW_STANDBY` held for good, `DISALLOW_IDLE` released (TI's idle mode, never standby); 2 = both released (standby). Modes 0 and 1 chunk their sleeps to 1 s and feed the watchdog for good (see "Watchdog"). Bench modes: never for the field (the cell). Application only. |
@@ -1304,6 +1321,10 @@ the station asks for, the RX quality stats lines, the link lines, the dump locat
 RSSI fix (about +2.8 KiB of flash, +0.2 KiB of RAM against version 15).
 Version 17 added the DC/DC controller (`BOARD_DCDC_RUNTIME`, default off: the default builds behave
 exactly as version 16, apart from the post-mortem decoding ring kind 8, about +0.5 KiB with the
-log). With the controller: about +4.4 KiB (dry run) / +4.7 KiB (real) of flash with the log, most of
-it log text, +1.9 KiB without it; about +0.12 KiB of RAM. The journal layout, the image format, the
-bootloader and the CCFG did not change.
+log; kept in every image with the log so that the base image reflashed after a DC/DC failure
+decodes the failed image's records in its post-mortem). With the controller: about +4.5 KiB (dry
+run) / +4.8 KiB (real) of flash with the log, most of it log text, +2.1 KiB without it; about
++0.15 KiB of RAM. The largest bench image, the rig build with the real controller
+(`BOARD_CONTACT_SIM=1 BOARD_DCDC_RUNTIME=2`), has a body of 53464 bytes: 3624 bytes (6.3 %) left of
+the 57088 a slot holds, so a later addition to that image has to watch the size report. The journal
+layout, the image format, the bootloader and the CCFG did not change.

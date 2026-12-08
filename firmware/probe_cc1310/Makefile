@@ -285,7 +285,10 @@ check-variants: | $(CHK_SHIM)
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_TEST_RESET_REASON=1 -DBOARD_BRINGUP=0 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_TEST_RESETS=1 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c 2>/dev/null
-	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=125 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=125 -DBOARD_BOOT_HELLO_S=0 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=125 -DBOARD_BOOT_HELLO_S=0 -DBOARD_POWER_MODE=0 app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_FAULT_HALT=1 app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=1 -DBOARD_FAULT_HALT=1 app/main.c linker/startup_gcc.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=135 -DBOARD_BOOT_HELLO_S=130 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=300 -DBOARD_TRIAL_CONFIRM_S=300 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_DCDC_RUNTIME=2 -DBOARD_DCDC_AT_S=595 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c 2>/dev/null
