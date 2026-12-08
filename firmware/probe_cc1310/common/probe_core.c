@@ -94,6 +94,7 @@ bool probe_awake(const probe_core_t *c, uint32_t *end_us) {
   if (end_us) *end_us = c->awake_end_us;
   return c->awake && !c->sniff;
 }
+uint8_t probe_reboot_cause(const probe_core_t *c) { return c->reboot_cause; }
 
 /* ---- Helpers ----------------------------------------------------------------------- */
 static uint8_t flags(const probe_core_t *c) {
@@ -280,6 +281,7 @@ static void ota_finish(probe_core_t *c) {
       st = LINK_OTA_FLASH;
   }
   ota_end(c, st);
+  if (st == LINK_OTA_OK && !c->reboot_pending) c->reboot_cause = PROBE_REBOOT_OTA;
   c->reboot_pending = st == LINK_OTA_OK;
 }
 
@@ -328,7 +330,10 @@ static void directive(probe_core_t *c, const link_msg_t *m, uint32_t now) {
       break;
     case LINK_D_RESET:  /* the reboot waits for the contact to open and the repeats (active_next) */
       if (c->ota_active) res = LINK_DR_BUSY;
-      else { c->reboot_pending = true; res = LINK_DR_ACCEPTED; }
+      else {
+        if (!c->reboot_pending) c->reboot_cause = PROBE_REBOOT_RESET;
+        c->reboot_pending = true; res = LINK_DR_ACCEPTED;
+      }
       break;
     case LINK_D_AWAKE:
       if (c->ota_active || c->reboot_pending) res = LINK_DR_BUSY;
@@ -664,7 +669,10 @@ const probe_action_t *probe_step(probe_core_t *c, const probe_event_t *ev) {
     /* Like reboot_pending, the trial reset waits for the end of a closure and its RELEASED
        (or OTA_RESULT) repeats: the reset never hides a closure or its release from the
        station. Latched, so a closure longer than the reach of since() cannot lose it. */
-    if (c->trial_expired && !c->contact && !c->released_left && !c->result_left) return do_reboot(c);
+    if (c->trial_expired && !c->contact && !c->released_left && !c->result_left) {
+      c->reboot_cause = PROBE_REBOOT_TRIAL;
+      return do_reboot(c);
+    }
   }
   if (c->sniff) {
     if (ev->kind == PROBE_EV_WAKE && reached(now, c->next_sniff_us)) {

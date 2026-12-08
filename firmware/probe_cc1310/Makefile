@@ -194,6 +194,12 @@ check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_JTAG_PD_OFF=0 app/main.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_CONTACT_SIM=1 -DBOARD_CONTACT_NC=0 app/main.c 2>/dev/null
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_AWAKE_MS=2147484u app/main.c 2>/dev/null
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 app/main.c
+	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_BRINGUP=0 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_BOOT_AWAKE_MS=60000u app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_CLOCKP_DROP=1 app/main.c 2>/dev/null
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TEST_RESETS=1 -DBOARD_TEST_CLOCKP_DROP=1 -DBOARD_BOOT_AWAKE_MS=2147483u app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DSTARTUP_BOOTLOADER -DBOARD_FAULT_HALT=1 linker/startup_gcc.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=14 app/smartrf_settings.c bootloader/ccfg.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_TX_POWER_DBM=0 app/smartrf_settings.c

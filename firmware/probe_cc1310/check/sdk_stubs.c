@@ -34,6 +34,10 @@ int_fast16_t Power_setDependency(uint_fast16_t r) { (void)r; return Power_SOK; }
 int_fast16_t Power_releaseDependency(uint_fast16_t r) { (void)r; return Power_SOK; }
 int_fast16_t Power_setConstraint(uint_fast16_t c) { (void)c; return Power_SOK; }
 int_fast16_t Power_releaseConstraint(uint_fast16_t c) { (void)c; return Power_SOK; }
+uint_fast32_t Power_getConstraintMask(void) { return 0; }
+int_fast16_t Power_registerNotify(Power_NotifyObj *o, uint_fast16_t ev, Power_NotifyFxn f, uintptr_t arg) {
+  (void)o; (void)ev; (void)f; (void)arg; return Power_SOK;
+}
 void PowerCC26XX_standbyPolicy(void) {}
 bool PowerCC26XX_calibrate(unsigned int arg) { (void)arg; return false; }
 
@@ -51,6 +55,8 @@ void HwiP_restore(uintptr_t key) { (void)key; }
 void HwiP_Params_init(HwiP_Params *p) { (void)p; }
 HwiP_Handle HwiP_construct(HwiP_Struct *s, int n, HwiP_Fxn f, HwiP_Params *p) { (void)n; (void)f; (void)p; return (HwiP_Handle)s; }
 void HwiP_post(int n) { (void)n; }
+void HwiP_clearInterrupt(int n) { (void)n; }
+void HwiP_enableInterrupt(int n) { (void)n; }
 uint32_t ClockP_getTicksUntilInterrupt(void) { return 1u; }
 
 void RF_Params_init(RF_Params *p) { (void)p; }

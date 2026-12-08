@@ -21,19 +21,41 @@ volatile uint32_t *host_reg(uint32_t addr);
 #define UART0_BASE          0x40001000u
 #define VIMS_BASE           0x40034000u
 #define WDT_BASE            0x40080000u
+#define PRCM_BASE           0x40082000u
+#define AON_SYSCTL_BASE     0x40090000u
+#define AON_WUC_BASE        0x40091000u
 #define AON_RTC_BASE        0x40092000u
 #define AON_EVENT_BASE      0x40093000u
 #define FCFG1_BASE          0x50001000u
+#define NVIC_INT_CTRL       0xE000ED04u
 #define NVIC_VTABLE         0xE000ED08u
+#define NVIC_INT_CTRL_PEND_SV 0x10000000u
 
 #define AON_RTC_O_CTL                0x00u
 #define AON_RTC_O_EVFLAGS            0x04u
+#define AON_RTC_O_CH0CMP             0x18u
+#define AON_RTC_O_CH1CMP             0x1Cu
+#define AON_RTC_O_CH2CMP             0x20u
+#define AON_RTC_O_CH2CMPINC          0x24u
 #define AON_RTC_O_CH1CAPT            0x28u
 #define AON_RTC_O_SYNC               0x2Cu
 #define AON_RTC_CTL_COMB_EV_MASK_CH1 0x00020000u
+#define AON_RTC_EVFLAGS_CH0          0x00000001u
 #define AON_RTC_EVFLAGS_CH1          0x00000100u
+#define AON_RTC_EVFLAGS_CH2          0x00010000u
 #define AON_EVENT_O_MCUWUSEL         0x00u
 #define AON_EVENT_O_AUXWUSEL         0x04u
+#define AON_EVENT_O_EVTOMCUSEL       0x08u
+#define AON_SYSCTL_O_PWRCTL          0x00u
+#define AON_SYSCTL_O_RESETCTL        0x04u
+#define AON_SYSCTL_PWRCTL_DCDC_ACTIVE  0x00000004u
+#define AON_SYSCTL_PWRCTL_EXT_REG_MODE 0x00000002u
+#define AON_SYSCTL_PWRCTL_DCDC_EN      0x00000001u
+#define AON_SYSCTL_RESETCTL_RESET_SRC_M 0x0000000Eu
+#define AON_SYSCTL_RESETCTL_RESET_SRC_S 1
+#define AON_WUC_O_CTL1               0x24u
+#define AON_WUC_O_RECHARGESTAT       0x34u
+#define PRCM_O_WARMRESET             0x110u
 #define FCFG1_O_MAC_BLE_0            0x2E8u
 #define FCFG1_O_MAC_15_4_0           0x2F0u
 #define FCFG1_O_ICEPICK_DEVICE_ID    0x318u
@@ -44,10 +66,12 @@ volatile uint32_t *host_reg(uint32_t addr);
 #define AON_RTC_MODE_CH1_CAPTURE  1u
 #define AON_EVENT_IO              0x1Fu
 /* ClockP guard (app/main.c): RTC channel 2 in continuous mode, AON_PROG0 interrupt. The model
-   has no ClockP stall, so the guard never fires there (no channel 2 events). */
+   generates channel 2 events and the AON_PROG0 interrupt only with its guard model switched on
+   (set_guard_model); otherwise the guard is configured but never fires. */
 #define AON_RTC_CH2                  0x4u
 #define AON_RTC_MODE_CH2_CONTINUOUS  1u
 #define AON_EVENT_RTC_CH2            37u
+#define AON_EVENT_JTAG               43u  /* the reset default of the AON_PROG0 routing (EVTOMCUSEL) */
 #define AON_EVENT_MCU_EVENT0         0u
 #define AON_EVENT_MCU_WU2            2u
 #define INT_AON_RTC_COMB             20
@@ -223,24 +247,39 @@ uint32_t RF_getCurrentTime(void);  /* radio timer, 4 MHz */
 
 /* ---- Power driver, DPL HwiP ------------------------------------------------------------------ */
 #define Power_SOK                  0
+#define Power_NOTIFYDONE           0
 #define PowerCC26XX_PERIPH_UART0   5u
 #define PowerCC26XX_DISALLOW_STANDBY 2u  /* values as in the SDK's PowerCC26XX.h */
 #define PowerCC26XX_DISALLOW_IDLE    3u
+#define PowerCC26XX_ENTERING_STANDBY 0x1u
+#define PowerCC26XX_AWAKE_STANDBY    0x4u
+typedef int_fast16_t (*Power_NotifyFxn)(uint_fast16_t eventType, uintptr_t eventArg, uintptr_t clientArg);
+typedef struct {
+  void *link[2];
+  uint_fast16_t eventTypes;
+  Power_NotifyFxn notifyFxn;
+  uintptr_t clientArg;
+} Power_NotifyObj;
 int Power_init(void);
 void Power_idleFunc(void);
 int Power_setDependency(unsigned resource);
 int Power_releaseDependency(unsigned resource);
 int Power_setConstraint(unsigned constraint);
 int Power_releaseConstraint(unsigned constraint);
+uint_fast32_t Power_getConstraintMask(void);
+int_fast16_t Power_registerNotify(Power_NotifyObj *obj, uint_fast16_t eventTypes, Power_NotifyFxn fxn, uintptr_t clientArg);
 uintptr_t HwiP_disable(void);
 void HwiP_restore(uintptr_t key);
 typedef void (*HwiP_Fxn)(uintptr_t arg);
-typedef struct { uintptr_t arg; uint32_t priority; } HwiP_Params;
+typedef struct { uintptr_t arg; uint32_t priority; bool enableInt; } HwiP_Params;
 typedef struct { uint32_t data[4]; } HwiP_Struct;
 typedef HwiP_Struct *HwiP_Handle;
 void HwiP_Params_init(HwiP_Params *p);
 HwiP_Handle HwiP_construct(HwiP_Struct *s, int interruptNum, HwiP_Fxn fxn, HwiP_Params *p);
 void HwiP_post(int interruptNum);
+void HwiP_clearInterrupt(int interruptNum);
+void HwiP_enableInterrupt(int interruptNum);
+void HwiP_disableInterrupt(int interruptNum);
 uint32_t ClockP_getTicksUntilInterrupt(void);
 
 /* Driver configuration types of board/board.c (the model does not use the values). */

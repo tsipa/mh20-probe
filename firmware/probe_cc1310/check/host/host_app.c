@@ -1,11 +1,19 @@
 /* HOST TEST ONLY. app/main.c compiled for the host model (host_model.c), with exports that
    drive it from tests/verify_mkimage.py: whole loop steps (app_init, app_step) and single
-   platform functions. Built five times by the test: with the default options (bring-up
+   platform functions. Built several times by the test: with the default options (bring-up
    mode), with BOARD_DEBUG_UART=1 BOARD_EDGE_RTC_CAPTURE=0 (and more), with BOARD_BRINGUP=0
    (the field configuration), with BOARD_BRINGUP=0 BOARD_BOOT_AWAKE_MS=0 (no debug window:
-   only the AWAKE directive holds the power constraints) and with BOARD_CONTACT_SIM=1 (the
-   contact simulator and its SIM directive). */
+   only the AWAKE directive holds the power constraints), with BOARD_CONTACT_SIM=1 (the
+   contact simulator and its SIM directive) and with the bench test variants
+   (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP).
+   The journal (.noinit on the target) is an ordinary variable here; its address and size are
+   exported, so the test models SRAM kept across a reset by writing the previous instance's
+   bytes into the next one before app_init. The stack window the firmware paints is an array. */
 #include "host_model.h"
+
+#define APP_NOINIT
+#include <stdint.h>
+uint32_t __stack_limit__[0x800 / 4];
 
 #define main probe_app_main
 #include "../../app/main.c"
@@ -71,4 +79,62 @@ HOST_EXPORT(execute) void h_execute(uint32_t kind, uint32_t contact_irq, uint32_
 }
 #if BOARD_UART_LOG
 HOST_EXPORT(log_msg) void h_log_msg(uint32_t v) { LOG_MSG("test", v); }
+/* Records n events in the event ring (printed by later sleeps, like any radio error line). */
+HOST_EXPORT(log_events) void h_log_events(uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) LOG_RF("test event, a recorded line of about sixty characters", i);
+}
+/* A probe that has run for a long time: n added to every total the stats lines print per
+   interval and to its copy at the last snapshot (the printed values stay the same), the
+   standby time past the 32-bit wrap of its milliseconds, rescue and skip set to r. */
+HOST_EXPORT(stats_preload) void h_stats_preload(uint32_t n, uint32_t r) {
+#define ST_ADD(f) st.f += n; st_last.f += n;
+  ST_COUNTS(ST_ADD)
+#undef ST_ADD
+  const uint64_t units = (uint64_t)n << 16;  /* n seconds of standby */
+  st.stby_units += units;
+  st_last.stby_units += units;
+  clockp_due += n; due_last += n;
+  guard_calls += n; guard_last += n;
+  clockp_rescues = r;
+  stats_skip = r;
+}
 #endif
+/* plat_reboot() as the core calls it, with this reason (PROBE_REBOOT_*). */
+HOST_EXPORT(reboot_with) void h_reboot_with(uint32_t why) {
+  core.reboot_cause = (uint8_t)why;
+  plat_reboot(NULL);
+}
+/* The journal (jnl_t, .noinit on the target): address and size in the wasm memory. */
+HOST_EXPORT(noinit_addr) uint32_t h_noinit_addr(void) { return (uint32_t)(uintptr_t)&jnl; }
+HOST_EXPORT(noinit_size) uint32_t h_noinit_size(void) { return (uint32_t)sizeof jnl; }
+/* Firmware statistics: 0 standbys, 1 TI idle calls, 2 WFI calls, 3 sleeps ended by the timer,
+   4 by a contact, 5 standby wake-ups by RTC channel 0, 6 by channel 2, 7 by channel 1, 8 by
+   none, 9 guard rescues, 10 guard "due", 11 guard calls, 12 stack used (bytes), 13 journal
+   state (JNL_*), 14 skipped stats minutes, 15 record number of the next post-mortem record,
+   16 last record before this boot, 17 rf errors (post + fs + guard + retry), 18 tx late. */
+HOST_EXPORT(app_stat) uint32_t h_app_stat(uint32_t i) {
+  switch (i) {
+    case 0: return st.stby_n;
+    case 1: return st.idle_n;
+    case 2: return st.wfi_n;
+    case 3: return st.wake_t;
+    case 4: return st.wake_c;
+    case 5: return st.sw_rtc;
+    case 6: return st.sw_guard;
+    case 7: return st.sw_edge;
+    case 8: return st.sw_other;
+    case 9: return clockp_rescues;
+    case 10: return clockp_due;
+    case 11: return guard_calls;
+    case 12: return stack_used();
+    case 13: return jnl_state;
+#if BOARD_UART_LOG
+    case 14: return stats_skip;
+#endif
+    case 15: return pm_seq;
+    case 16: return pm_last_prev;
+    case 17: return st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
+    case 18: return st.tx_late;
+    default: return 0xFFFFFFFFu;
+  }
+}

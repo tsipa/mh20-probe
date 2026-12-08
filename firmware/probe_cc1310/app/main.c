@@ -11,6 +11,11 @@
 // The watchdog (board/wdt_ops.h) is fed once per loop step and around flash erases, so a
 // hang anywhere in a step (a driver spinning, a wait that never ends) resets the chip; an
 // unconfirmed image then uses up one bootloader trial.
+// Diagnostics that cost no timing: a journal in SRAM that survives resets (boot count, raw
+// reset registers, the cause of a planned reset) with a post-mortem ring of the last sleeps,
+// standbys and guard events, printed at the next boot; statistics printed every 60 s inside a
+// sleep (the bring-up log); a guard on RTC channel 2 that rescues a ClockP tick that never
+// came. See "Journal and post-mortem ring" and "ClockP guard" below.
 // The wait loops check their flags with interrupts masked and call the power policy, which
 // executes WFI (or enters standby) with the mask still set, so a flag set just before the
 // sleep cannot be missed: the pending interrupt ends the WFI immediately.
@@ -28,8 +33,13 @@
 #include <ti/devices/DeviceFamily.h>
 #include DeviceFamily_constructPath(inc/hw_types.h)
 #include DeviceFamily_constructPath(inc/hw_memmap.h)
+#include DeviceFamily_constructPath(inc/hw_aon_event.h)
 #include DeviceFamily_constructPath(inc/hw_aon_rtc.h)
+#include DeviceFamily_constructPath(inc/hw_aon_sysctl.h)
+#include DeviceFamily_constructPath(inc/hw_aon_wuc.h)
 #include DeviceFamily_constructPath(inc/hw_fcfg1.h)
+#include DeviceFamily_constructPath(inc/hw_nvic.h)
+#include DeviceFamily_constructPath(inc/hw_prcm.h)
 #include DeviceFamily_constructPath(driverlib/aon_batmon.h)
 #include DeviceFamily_constructPath(driverlib/aon_event.h)
 #include DeviceFamily_constructPath(driverlib/aon_rtc.h)
@@ -111,6 +121,31 @@ static inline uint32_t rtc_to_us(uint64_t v) {
   return (uint32_t)(v >> 32) * 1000000u + (uint32_t)(((uint64_t)(uint32_t)v * 1000000u) >> 32);
 }
 static uint32_t now_us(void) { return rtc_to_us(AONRTCCurrent64BitValueGet()); }
+/* Seconds since the start (the power driver restarts the RTC at every boot; no wrap). */
+static uint32_t uptime_s(void) { return (uint32_t)(AONRTCCurrent64BitValueGet() >> 32); }
+
+/* ---- Statistics ------------------------------------------------------------------------------
+   Counters for the stats lines of the bring-up log (every 60 s, see minute_poll()). The counts
+   here are totals since the start (a RAM read-out finds them); the stats lines print what they
+   grew by since the previous lines (ST_COUNTS, stats_snapshot()). stby_max and fs_max_us are
+   per interval (cleared at each snapshot). Each counter has one writer context, named below;
+   the snapshot copies them with interrupts masked. The guard interrupt's counters are with the
+   guard (clockp_*). */
+typedef struct {
+  uint32_t stby_n;          /* standbys (power notify: main context, interrupts masked) */
+  uint32_t stby_max;        /* longest standby this minute, RTC units (1/65536 s) */
+  uint64_t stby_units;      /* time in standby, RTC units */
+  uint32_t idle_n, wfi_n;   /* power policy calls that ended in TI's idle mode / in WFI (pw_end) */
+  uint32_t wake_t, wake_c;  /* sleeps ended by their timer / by a contact edge (do_sleep) */
+  uint32_t sw_rtc, sw_guard, sw_edge, sw_other;  /* standby wake-ups: RTC channel 0 (ClockP), 2 (guard),
+                                                    1 (contact edge capture), none of them */
+  uint32_t rf_post, rf_fs, rf_guard, rf_retry, tx_late;  /* the radio error lines of the event log */
+  uint32_t fs_max_us;       /* longest radio start (power-up, setup, CMD_FS) this minute */
+} stats_t;
+static stats_t st;
+/* The counts of stats_t the stats lines print per interval (X-macro: one X(field) each). */
+#define ST_COUNTS(X) X(stby_n) X(idle_n) X(wfi_n) X(wake_t) X(wake_c) X(sw_rtc) X(sw_guard) X(sw_edge) \
+                     X(sw_other) X(rf_post) X(rf_fs) X(rf_guard) X(rf_retry) X(tx_late)
 
 /* ---- Contact input ----------------------------------------------------------------------- */
 static PIN_State pin_state;
@@ -225,13 +260,30 @@ static void timer_start(uint32_t us) {
   ClockP_start(clk);
 }
 
+/* Idle bookkeeping for the stats: a power policy call during which the standby notify ran was
+   a standby; otherwise the NoRTOS policy executed WFI if DISALLOW_IDLE was held, else TI's
+   idle mode (it has no other path). pw_begin() is taken before the call, pw_end() after the
+   interrupts it woke for have run. */
+#define PW_IDLE_HELD 0x80000000u
+static uint32_t pw_begin(void) {
+  return (st.stby_n & ~PW_IDLE_HELD) |
+         ((Power_getConstraintMask() & (1u << PowerCC26XX_DISALLOW_IDLE)) ? PW_IDLE_HELD : 0u);
+}
+static void pw_end(uint32_t pw) {
+  if ((pw & ~PW_IDLE_HELD) != (st.stby_n & ~PW_IDLE_HELD)) return;  /* standby */
+  if (pw & PW_IDLE_HELD) st.wfi_n++;
+  else st.idle_n++;
+}
+
 /* Waits with the power policy (WFI or standby) while cond is true. See the file comment. */
 #define IDLE_WHILE(cond)                                                             \
   for (;;) {                                                                         \
     const uintptr_t key_ = HwiP_disable();                                           \
     if (!(cond)) { HwiP_restore(key_); break; }                                      \
+    const uint32_t pw_ = pw_begin();                                                 \
     Power_idleFunc();                                                                \
     HwiP_restore(key_);                                                              \
+    pw_end(pw_);                                                                     \
   }
 
 /* ---- Debug UART ---------------------------------------------------------------------------- */
@@ -268,15 +320,21 @@ static void log_dec(uint32_t v) {
   do { d[n++] = (char)('0' + v % 10u); v /= 10u; } while (v && n < sizeof d);
   while (n) UARTCharPut(UART0_BASE, (uint8_t)d[--n]);
 }
-/* "[seconds.milliseconds] " of an AON RTC value (uptime since the RTC was enabled). */
-static void log_ts_at(uint64_t v) {
-  const uint32_t ms = (uint32_t)(((uint64_t)(uint32_t)v * 1000u) >> 32);
-  log_str("[");
-  log_dec((uint32_t)(v >> 32));
+static void log_kd(const char *k, uint32_t v) { log_str(k); log_dec(v); }
+/* "seconds.milliseconds" */
+static void log_sms(uint32_t s, uint32_t ms) {
+  log_dec(s);
   UARTCharPut(UART0_BASE, (uint8_t)'.');
   UARTCharPut(UART0_BASE, (uint8_t)('0' + ms / 100u));
   UARTCharPut(UART0_BASE, (uint8_t)('0' + ms / 10u % 10u));
   UARTCharPut(UART0_BASE, (uint8_t)('0' + ms % 10u));
+}
+/* An RTC compare value (16.16 seconds, AONRTCCurrentCompareValueGet()) as seconds.milliseconds. */
+static void log_t16(uint32_t v) { log_sms(v >> 16, ((v & 0xFFFFu) * 1000u) >> 16); }
+/* "[seconds.milliseconds] " of an AON RTC value (uptime since the RTC was enabled). */
+static void log_ts_at(uint64_t v) {
+  log_str("[");
+  log_sms((uint32_t)(v >> 32), (uint32_t)(((uint64_t)(uint32_t)v * 1000u) >> 32));
   log_str("] ");
 }
 /* One timestamped event line ("dmesg"): EVLOG(log_str("..."); log_dec(x); ...) stamps it
@@ -305,25 +363,29 @@ static const char *mode_name(probe_mode_t m) {
    room to spare (app_step) and before a reboot. Recording costs no UART time, so no line
    ever sits inside a radio action, between a wake-up and its TX or RX, or between an event
    and the core step that takes its time as "now". When full, the oldest event is dropped
-   and counted. */
-enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG };
+   and counted. The stats lines (LOG_K_STATS, aux = line) print a snapshot taken at the
+   minute (log_stats_line()). */
+enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
+       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT };
 typedef struct {
   uint64_t rtc;
   const char *text;
   uint32_t value, value2;
   uint8_t kind, aux;
 } log_rec_t;
-#define LOG_RING 32u
+#define LOG_RING 48u
 static log_rec_t log_ring[LOG_RING];
 static volatile uint8_t log_head, log_count;
 static volatile uint16_t log_dropped;
+static volatile uint8_t stats_pending;  /* stats lines of the last snapshot still in the ring */
+static void log_stats_line(uint8_t line);
 
-/* May be called from a ClockP callback (the contact simulator) as well as the main loop:
-   the ring indices change with interrupts masked. */
-static void log_push2(uint8_t kind, const char *text, uint32_t value, uint32_t value2, uint8_t aux) {
-  const uint64_t rtc = AONRTCCurrent64BitValueGet();
+/* May be called from interrupt context (the contact simulator's ClockP callback, the ClockP
+   guard) as well as the main loop: the ring indices change with interrupts masked. */
+static void log_push_at(uint64_t rtc, uint8_t kind, const char *text, uint32_t value, uint32_t value2, uint8_t aux) {
   const uintptr_t key = HwiP_disable();
   if (log_count == LOG_RING) {
+    if (log_ring[log_head].kind == LOG_K_STATS && stats_pending) stats_pending--;
     log_head = (uint8_t)((log_head + 1u) % LOG_RING);
     log_count--;
     if (log_dropped < 0xFFFFu) log_dropped++;
@@ -337,6 +399,9 @@ static void log_push2(uint8_t kind, const char *text, uint32_t value, uint32_t v
   r->aux = aux;
   log_count++;
   HwiP_restore(key);
+}
+static void log_push2(uint8_t kind, const char *text, uint32_t value, uint32_t value2, uint8_t aux) {
+  log_push_at(AONRTCCurrent64BitValueGet(), kind, text, value, value2, aux);
 }
 static void log_push(uint8_t kind, const char *text, uint32_t value, uint8_t aux) {
   log_push2(kind, text, value, 0u, aux);
@@ -362,16 +427,26 @@ static void log_rec(const log_rec_t *r) {
       log_str(r->aux & 1u ? " cold" : " hot"); log_str(" age sent "); log_dec(r->value2 >> 16);
       log_str(" true "); log_dec(r->value2 & 0xFFFFu); log_str(" us");
       break;
+    case LOG_K_STATS: log_stats_line(r->aux); break;
+    case LOG_K_DROP:
+      log_kd("clockp drop (test): CH0 event of this sleep dropped, tick in ", r->value); log_str(" ms");
+      break;
+    case LOG_K_RESCUE: log_kd("clockp rescue: overdue ", r->value); log_str(" ms"); break;
+    case LOG_K_TEXT: log_str(r->text); break;
     default: log_str(r->text); log_kv(" ", r->value, 8); break;
   }
 }
 
 /* Prints the recorded events in order. With stop_on_edge it stops before the next line as
    soon as a contact edge is pending (the rest stays recorded), so a touch waits for at most
-   the line being printed (about 4 ms) before its TRIGGERED burst. */
-static void log_flush(bool stop_on_edge) {
+   the line being printed (at most about 5.6 ms) before its TRIGGERED burst. With until (the
+   end of the sleep) it stops when less than LOG_LINE_US is left, so a line never makes the
+   wake-up late. */
+#define LOG_LINE_US 12000
+static void log_flush(bool stop_on_edge, const uint32_t *until) {
   for (;;) {
     if (stop_on_edge && contact_armed && edge_pending) return;
+    if (until && (int32_t)(*until - now_us()) < (int32_t)LOG_LINE_US) return;
     uintptr_t key = HwiP_disable();
     const uint16_t dropped = log_dropped;
     log_dropped = 0;
@@ -381,6 +456,7 @@ static void log_flush(bool stop_on_edge) {
       r = log_ring[log_head];
       log_head = (uint8_t)((log_head + 1u) % LOG_RING);
       log_count--;
+      if (r.kind == LOG_K_STATS && stats_pending) stats_pending--;
     }
     HwiP_restore(key);
     if (dropped) EVLOG(log_str("("); log_dec(dropped); log_str(" older events dropped)"));
@@ -431,6 +507,7 @@ static volatile uint32_t rf_tx_end_us;
    plat_battery_mv() call; VDDS_NONE = no TX since then. */
 #define VDDS_NONE 0xFFFFu
 static volatile uint16_t tx_vdds_min = VDDS_NONE;
+static volatile uint16_t st_vdds_min = VDDS_NONE;  /* the same since the last stats snapshot */
 static uint32_t last_tx_start_us;
 static uint32_t probe_id;
 
@@ -458,6 +535,7 @@ static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
        (3.5 ms or more) and the reading shows the sag. */
     const uint32_t v = AONBatMonBatteryVoltageGet();
     if (v < tx_vdds_min) tx_vdds_min = (uint16_t)v;
+    if (v < st_vdds_min) st_vdds_min = (uint16_t)v;
   }
   if (e & (RF_EventLastCmdDone | RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled)) rf_done = true;
 }
@@ -503,7 +581,7 @@ static int rf_exec(RF_Op *op, uint32_t guard_us, bool abortable) {
   const RF_CmdHandle ch = RF_postCmd(rf, op, RF_PriorityNormal, rf_cb,
                                      RF_EventLastCmdDone | RF_EventCmdDone | RF_EventRxEntryDone |
                                      RF_EventCmdAborted | RF_EventCmdStopped | RF_EventCmdCancelled);
-  if (ch < 0) { LOG_RF("rf post", (uint32_t)ch); return 2; }
+  if (ch < 0) { st.rf_post++; LOG_RF("rf post", (uint32_t)ch); return 2; }
   Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
   timer_start(guard_us);
   IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
@@ -537,7 +615,12 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
     RF_cmdFs.status = IDLE;
     RF_cmdFs.pNextOp = NULL;
     RF_cmdFs.condition.rule = COND_NEVER;
-    if (rf_exec((RF_Op *)&RF_cmdFs, RF_STARTUP_US + RF_GUARD_US, false) != 0 || RF_cmdFs.status != DONE_OK) {
+    const uint32_t t_fs = now_us();
+    const int fs = rf_exec((RF_Op *)&RF_cmdFs, RF_STARTUP_US + RF_GUARD_US, false);
+    const uint32_t d_fs = now_us() - t_fs;  /* radio start: after standby XOSC_HF starts from cold */
+    if (d_fs > st.fs_max_us) st.fs_max_us = d_fs;
+    if (fs != 0 || RF_cmdFs.status != DONE_OK) {
+      st.rf_fs++;
       LOG_RF("rf fs", RF_cmdFs.status);  /* rf_need_fs stays set: the next command starts again */
       return false;
     }
@@ -562,6 +645,7 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
     case 1: *aborted = true; return false;
     default:  /* guard time-out or post error: a fault, start the radio again next time */
       rf_need_fs = true;
+      st.rf_guard++;
       LOG_RF("rf guard", expected_us);
       return false;
   }
@@ -616,6 +700,7 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
   if (ok && !rf_need_fs && rf_status_error(tx ? RF_cmdPropTx.status : RF_cmdPropRx.status)) {
     /* The command failed although the synthesizer was assumed programmed: retry once with
        CMD_FS in front. */
+    st.rf_retry++;
     LOG_RF("rf retry", tx ? RF_cmdPropTx.status : RF_cmdPropRx.status);
     rf_need_fs = true;
     if (rx) rx_entry_reset();
@@ -625,8 +710,10 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
   if (rf_tx_done) {
     last_tx_start_us = rf_tx_end_us - link_airtime_us(len);
     /* A scheduled start that came late: the frame's age_us is short by that much. */
-    if (start_at && (int32_t)(last_tx_start_us - *start_at) > (int32_t)TX_LATE_LOG_US)
+    if (start_at && (int32_t)(last_tx_start_us - *start_at) > (int32_t)TX_LATE_LOG_US) {
+      st.tx_late++;
       LOG_RF("tx late", last_tx_start_us - *start_at);
+    }
   }
   if (aborted) return PROBE_EV_CONTACT;
   if (!rx) return PROBE_EV_TX_DONE;
@@ -716,6 +803,345 @@ static void boot_awake_poll(void) {
     (void)jtag_was_on;  /* builds without the log */
   }
   if (want) boot_awake_end_us = boot_window && (!ca || (int32_t)(boot_window_end_us - e) > 0) ? boot_window_end_us : e;
+}
+
+/* ---- Journal and post-mortem ring ------------------------------------------------------------
+   A record in SRAM that every reset keeps unless SRAM itself is lost (power-on, brown-out). The
+   linker places it in .noinit at 0x20003000 (linker/app_common.ld), outside .data and .bss, so
+   the startup code neither copies nor zeroes it; the bootloader (no static RAM, its stack at
+   the top of SRAM) never touches it (check/size_report.py checks both ELF files). A header
+   (magic, its complement, layout, size, CRC-32) tells whether it survived: at the start it is
+   valid, or invalid after a power-on (cold) or after any other reset (lost: SRAM not kept). It
+   counts the boots, keeps this boot's raw reset registers, and the cause of a planned reset
+   written just before the reset (an OTA, the station's RESET, a trial expiry, an init failure,
+   the bench tests), so the next boot tells a planned reset from a watchdog, a fault or a
+   debugger.
+   The post-mortem ring holds the last PM_RING records: sleeps, standbys (one record from entry
+   to exit, so a hang in standby leaves it open), guard events and planned resets, each with the
+   RTC, the ClockP compare (RTC channel 0) and the RTC event flags. Each record has its own check
+   word (a CRC over the ring at every standby would cost about 1.5 ms), so a record cut by a
+   reset is skipped, not misread. The bring-up log prints the ring at the next boot; without
+   the log, a RAM dump of 0x20003000-0x200037FF reads it. The main loop, the power notify and
+   the guard interrupt write records, each with interrupts masked (about 30 cycles). */
+#ifndef APP_NOINIT
+#define APP_NOINIT __attribute__((section(".noinit"), aligned(4)))
+#endif
+#define JNL_MAGIC  0x4C4E524Au  /* "JRNL" */
+#define JNL_LAYOUT 1u
+#define PM_RING    32u
+/* Planned reset causes (jnl_hdr_t.cause). The reset source each produces: SRC_PIN for the
+   watchdog test (a watchdog reset reads as a pin reset), SRC_SYSRESET for the others. */
+enum { JNL_CAUSE_NONE, JNL_CAUSE_OTA, JNL_CAUSE_STATION_RESET, JNL_CAUSE_TRIAL, JNL_CAUSE_INIT_FAIL,
+       JNL_CAUSE_WDT_TEST, JNL_CAUSE_TEST, JNL_CAUSE_REBOOT, JNL_CAUSE_COUNT };
+#define SRC_POWER_ON 0u  /* SysCtrlResetSourceGet() values used here */
+#define SRC_PIN      1u
+#define SRC_SYSRESET 6u
+enum { JNL_COLD, JNL_LOST, JNL_VALID, JNL_VALID_POR };  /* journal state found at the start */
+enum { PM_K_BOOT = 1, PM_K_SLEEP, PM_K_STBY, PM_K_RESCUE, PM_K_DUE, PM_K_RESET, PM_K_DROP };
+#define PM_EVF_CLOSED 0x80u
+#define PM_ABORTED    0xFFFFFFFFu  /* STBY out: the next standby entry found the record still open */
+
+typedef struct {
+  uint32_t seq;      /* 1, 2, ... since the journal was made; 0 = empty; slot = seq % PM_RING */
+  uint32_t rtc;      /* AONRTCCurrentCompareValueGet() at the open (16.16 s) */
+  uint32_t ch0cmp;   /* AON_RTC CH0CMP (the ClockP compare) at the open */
+  uint32_t a, b, c;  /* by kind, see log_pm() */
+  uint8_t kind;      /* PM_K_* */
+  uint8_t evf;       /* RTC event flags CH0/CH1/CH2 at the open (bits 0-2), at the close (4-6), closed (7) */
+  uint8_t pwr;       /* PWRCTL[2:0] (bits 0-2), JTAG_PD_ON (3), boot_awake (4), contact_armed (5) */
+  uint8_t vdds;      /* BATMON VDDS >> 2 (1/64 V) at the open */
+  uint32_t chk;      /* pm_chk() */
+} pm_rec_t;
+typedef struct {
+  uint32_t magic, magic_inv;   /* JNL_MAGIC, ~JNL_MAGIC */
+  uint16_t layout, size;       /* JNL_LAYOUT, sizeof(jnl_t) */
+  uint32_t boot;               /* boots counted by this journal; 1 = the boot that made it */
+  uint32_t fw_version;         /* image that wrote it last */
+  uint32_t up_s;               /* uptime (s) at the last write: each stats minute, a planned reset */
+  uint8_t cause;               /* JNL_CAUSE_* of the planned reset that ends this boot; NONE while running */
+  uint8_t prev_cause;          /* cause found at the start of this boot */
+  uint8_t test_state;          /* bench test (BOARD_TEST_RESETS, BOARD_TEST_CLOCKP_DROP): 0 off, 1 armed
+                                  (next test 1), 2 next test 2 (test resets), 3 done */
+  uint8_t test_count;          /* BOARD_TEST_RESETS: test resets since the arming power-on (at most 2) */
+  uint32_t detail;             /* cause detail: probe_reboot_cause(), init failure number, test number */
+  uint32_t prev_up_s;          /* up_s of the previous boot */
+  uint32_t resetctl, ctl1, warmreset, pwrctl_boot;  /* AON_SYSCTL RESETCTL, AON_WUC CTL1, PRCM WARMRESET and
+                                                       AON_SYSCTL PWRCTL, raw, read at the start */
+  uint32_t rtc_boot;           /* AON RTC (16.16 s) before the power driver restarts it: the previous
+                                  boot's uptime if the RTC kept running */
+  uint32_t evflags_boot;       /* AON RTC event flags at the start */
+  uint32_t dcdc[2];            /* reserved for the DC/DC attempt and failure record, 0 in layout 1 */
+  uint32_t crc;                /* pimg_crc32(0, header bytes before crc), the same as zlib.crc32 */
+} jnl_hdr_t;
+typedef struct {
+  jnl_hdr_t h;
+  pm_rec_t ring[PM_RING];
+} jnl_t;
+/* The layout is shared with the bench tools (tests/verify_mkimage.py, RAM dumps): a change
+   needs a new JNL_LAYOUT. */
+typedef char jnl_layout_check[sizeof(pm_rec_t) == 32u && sizeof(jnl_hdr_t) == 72u && sizeof(jnl_t) == 1096u ? 1 : -1];
+
+static jnl_t jnl APP_NOINIT;      /* no initializer: kept across every reset that keeps SRAM */
+static uint8_t jnl_state;         /* JNL_*, found at the start */
+static bool jnl_other;            /* invalid with the magic intact, but another layout or size */
+static uint16_t jnl_other_layout; /* the layout found then */
+static uint32_t pm_seq;           /* number of the next record */
+static uint32_t pm_last_prev;     /* last record written before this boot (the post-mortem) */
+static uint32_t pwrctl_at_start;  /* PWRCTL as the boot found it (dcdc_off_at_start()) */
+
+static uint32_t jnl_crc(void) { return pimg_crc32(0, (const uint8_t *)&jnl.h, offsetof(jnl_hdr_t, crc)); }
+static void jnl_seal(void) { jnl.h.crc = jnl_crc(); }
+static bool jnl_valid(void) {
+  return jnl.h.magic == JNL_MAGIC && jnl.h.magic_inv == ~JNL_MAGIC && jnl.h.layout == JNL_LAYOUT &&
+         jnl.h.size == (uint16_t)sizeof jnl && jnl.h.crc == jnl_crc();
+}
+
+/* EVFLAGS CH0 (bit 0), CH1 (bit 8) and CH2 (bit 16) as bits 0-2. */
+static uint8_t evf3(uint32_t f) {
+  return (uint8_t)((f & AON_RTC_EVFLAGS_CH0 ? 1u : 0u) | (f & AON_RTC_EVFLAGS_CH1 ? 2u : 0u) |
+                   (f & AON_RTC_EVFLAGS_CH2 ? 4u : 0u));
+}
+static uint8_t pm_pwr(void) {
+  return (uint8_t)((HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) & 7u) | (jtag_pd_on() ? 8u : 0u) |
+                   (boot_awake ? 0x10u : 0u) | (contact_armed ? 0x20u : 0u));
+}
+static uint32_t pm_chk(const pm_rec_t *r) {
+  return ~(r->seq ^ r->rtc ^ r->ch0cmp ^ r->a ^ r->b ^ r->c ^
+           ((uint32_t)r->kind | (uint32_t)r->evf << 8 | (uint32_t)r->pwr << 16 | (uint32_t)r->vdds << 24) ^
+           0x504D5231u);
+}
+/* The record seq is in the ring and intact. */
+static bool pm_ok(uint32_t seq) {
+  const pm_rec_t *r = &jnl.ring[seq % PM_RING];
+  return seq && r->seq == seq && r->chk == pm_chk(r);
+}
+/* Writes a record, closed (an event) or open (pm_close() completes it); returns its number. */
+static uint32_t pm_put(uint8_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t rtc, uint32_t cmp, uint32_t evf,
+                       bool closed) {
+  const uint8_t e = evf3(evf), pwr = pm_pwr(), vdds = (uint8_t)(AONBatMonBatteryVoltageGet() >> 2);
+  const uintptr_t key = HwiP_disable();
+  const uint32_t seq = pm_seq;
+  pm_seq = seq + 1u ? seq + 1u : 1u;
+  pm_rec_t *r = &jnl.ring[seq % PM_RING];
+  r->seq = seq; r->rtc = rtc; r->ch0cmp = cmp; r->a = a; r->b = b; r->c = c;
+  r->kind = kind; r->evf = closed ? (uint8_t)(e | e << 4 | PM_EVF_CLOSED) : e; r->pwr = pwr; r->vdds = vdds;
+  r->chk = pm_chk(r);
+  HwiP_restore(key);
+  return seq;
+}
+static uint32_t pm_open(uint8_t kind, uint32_t a) {
+  return pm_put(kind, a, 0u, 0u, AONRTCCurrentCompareValueGet(), HWREG(AON_RTC_BASE + AON_RTC_O_CH0CMP),
+                HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS), false);
+}
+static void pm_event(uint8_t kind, uint32_t a, uint32_t b, uint32_t c) {
+  (void)pm_put(kind, a, b, c, AONRTCCurrentCompareValueGet(), HWREG(AON_RTC_BASE + AON_RTC_O_CH0CMP),
+               HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS), true);
+}
+/* Completes the open record seq with b, c and the event flags evf, unless the ring has moved
+   past it. */
+static void pm_close(uint32_t seq, uint32_t b, uint32_t c, uint32_t evf) {
+  const uint8_t e = evf3(evf);
+  const uintptr_t key = HwiP_disable();
+  pm_rec_t *r = &jnl.ring[seq % PM_RING];
+  if (seq && r->seq == seq) {
+    r->b = b; r->c = c;
+    r->evf = (uint8_t)((r->evf & 7u) | e << 4 | PM_EVF_CLOSED);
+    r->chk = pm_chk(r);
+  }
+  HwiP_restore(key);
+}
+
+/* Records a planned reset just before it; the next boot reads the cause as prev_cause. */
+static void jnl_planned_reset(uint8_t cause, uint32_t detail) {
+  jnl.h.cause = cause;
+  jnl.h.detail = detail;
+  jnl.h.up_s = uptime_s();
+  jnl_seal();
+  pm_event(PM_K_RESET, cause, detail, jnl.h.up_s);
+}
+/* An initialisation step failed (1 PIN_init, 2 PIN_open, 3 RF_open): reset and start again. */
+static void fail_reset(uint32_t n) {
+  jnl_planned_reset(JNL_CAUSE_INIT_FAIL, n);
+  SysCtrlSystemReset();
+  for (;;) {}
+}
+
+/* Power notify, standby entry and exit: called by the power policy with interrupts masked (the
+   exit after the RTC is in step again). It must never fail: a non-zero result would cancel the
+   standby. About 2-5 us each; a contact edge keeps its hardware capture time and the first
+   TRIGGERED is scheduled absolutely, so the latency path does not see it. */
+static Power_NotifyObj pm_nobj;
+static uint32_t stby_seq;   /* the open STBY record, 0 = none */
+static uint32_t stby_in;    /* RTC (16.16 s) at the standby entry */
+static int_fast16_t pm_notify(uint_fast16_t event, uintptr_t arg, uintptr_t client) {
+  (void)arg; (void)client;
+  const uint32_t now = AONRTCCurrentCompareValueGet();
+  const uint32_t evf = HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS);
+  if (event == PowerCC26XX_ENTERING_STANDBY) {
+    if (stby_seq) pm_close(stby_seq, PM_ABORTED, 0u, evf);  /* the last entry had no exit */
+    stby_seq = pm_put(PM_K_STBY, HWREG(AON_EVENT_BASE + AON_EVENT_O_MCUWUSEL), 0u, 0u, now,
+                      HWREG(AON_RTC_BASE + AON_RTC_O_CH0CMP), evf, false);
+    stby_in = now;
+  } else if (event == PowerCC26XX_AWAKE_STANDBY) {
+    pm_close(stby_seq, now, HWREG(AON_WUC_BASE + AON_WUC_O_RECHARGESTAT), evf);
+    stby_seq = 0;
+    const uint32_t d = now - stby_in;
+    st.stby_n++;
+    st.stby_units += d;
+    if (d > st.stby_max) st.stby_max = d;
+    if (evf & AON_RTC_EVFLAGS_CH0) st.sw_rtc++;
+    if (evf & AON_RTC_EVFLAGS_CH2) st.sw_guard++;
+    if (evf & AON_RTC_EVFLAGS_CH1) st.sw_edge++;
+    if (!(evf & (AON_RTC_EVFLAGS_CH0 | AON_RTC_EVFLAGS_CH1 | AON_RTC_EVFLAGS_CH2))) st.sw_other++;
+  }
+  return Power_NOTIFYDONE;
+}
+
+/* The DC/DC converter is off at every start, whatever a previous image or the CCFG left on:
+   DCDC_ACTIVE (bit 2) and DCDC_EN (bit 0) of PWRCTL cleared, EXT_REG_MODE (bit 1, read-only)
+   written back unchanged. With the global LDO of this board's CCFG it changes nothing; it is
+   the guard for any later DC/DC use. (The power policy's SysCtrl_DCDC_VoltageConditionalControl()
+   leaves PWRCTL alone while the CCFG has the DC/DC off.) The first statement of app_init(). */
+static void dcdc_off_at_start(void) {
+  const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  pwrctl_at_start = v;
+  if (v & (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN)) {
+    HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL) = v & ~(AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN);
+    (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);  /* the write reaches AON */
+  }
+}
+
+/* Stack high-water mark: the lower 0x600 bytes of the 2 KiB stack window are painted at the
+   start, before any interrupt runs (app_init() itself runs about 0xB0 bytes below the top);
+   the first word no longer painted marks the deepest use. At least 512 bytes are reported. */
+extern uint32_t __stack_limit__[];  /* bottom of the stack window (linker/app_common.ld) */
+#define STACK_BYTES       0x800u    /* __stack_size, asserted by the linker script */
+#define STACK_PAINT_BYTES 0x600u
+#define STACK_PAINT_WORD  0x5A17C0DEu
+static void stack_paint(void) {
+  volatile uint32_t mark = 0;
+  if ((uintptr_t)&mark < (uintptr_t)__stack_limit__ + STACK_PAINT_BYTES + 0x40u) return;  /* never paint the live stack */
+  for (uint32_t i = 0; i < STACK_PAINT_BYTES / 4u; ++i) __stack_limit__[i] = STACK_PAINT_WORD;
+}
+static uint32_t stack_used(void) {
+  uint32_t i = 0;
+  while (i < STACK_PAINT_BYTES / 4u && __stack_limit__[i] == STACK_PAINT_WORD) ++i;
+  return STACK_BYTES - 4u * i;
+}
+
+#if BOARD_TEST_RESETS
+/* Bench test resets (board.h): the decision at the start (test_reset_boot()), the action at the
+   first stats minute (test_reset_poll()). A power-on with a cold journal only arms (state 1,
+   count 0); a boot that is not a power-on and finds a valid journal in state 1 or 2 with fewer
+   than 2 test resets performs test 1 or 2; an invalid journal or a valid one at a power-on
+   disarms. Each action counts and moves the state on before the reset, and only an arming sets
+   the count back, so there are at most 2 test resets per power cycle that lost SRAM. */
+enum { TR_OFF, TR_ARMED, TR_DISARMED_POR, TR_LOST, TR_SKIP_JTAG, TR_SKIP_TRIAL, TR_TEST, TR_DONE };
+static uint8_t tr_msg, tr_k;  /* tr_k: the test this boot performs, 0 = none */
+static uint32_t tr_src;
+static void test_reset_boot(uint32_t src, bool valid, bool trial) {
+  tr_src = src;
+  if (src == SRC_POWER_ON) {
+    if (!valid) { jnl.h.test_state = 1; jnl.h.test_count = 0; tr_msg = TR_ARMED; }
+    else { jnl.h.test_state = 0; tr_msg = TR_DISARMED_POR; }
+  } else if (!valid) {
+    jnl.h.test_state = 0;  /* the new journal is zeroed anyway */
+    tr_msg = TR_LOST;
+  } else if (jnl.h.test_state == 1 || jnl.h.test_state == 2) {
+    if (jnl.h.test_count >= 2u) { jnl.h.test_state = 3; tr_msg = TR_DONE; }
+    else if (jtag_pd_on()) { jnl.h.test_state = 0; tr_msg = TR_SKIP_JTAG; }  /* a reset may stop in the boot ROM */
+    else if (trial) { jnl.h.test_state = 0; tr_msg = TR_SKIP_TRIAL; }
+    else { tr_k = jnl.h.test_state; tr_msg = TR_TEST; }
+  } else {
+    tr_msg = jnl.h.test_state == 3 ? TR_DONE : TR_OFF;
+  }
+}
+#endif
+
+#if BOARD_TEST_CLOCKP_DROP
+/* ClockP drop test (board.h): the decision at the start (drop_test_boot()), the drop at 300 s
+   (clockp_drop()). Only a power-on with a cold journal arms it, for that boot alone. The journal
+   says "done" before the compare is moved, so the reset that follows if the guard fails (the
+   watchdog: the debug window is WFI) does not repeat it, nor does any later boot until a power
+   cycle that loses SRAM: at most one drop per such power cycle, and a power-on boot never resets
+   on its own. A valid journal at a power-on, a lost journal, or the JTAG power domain on (a
+   debugger session: a reset could stop in the boot ROM; checked again just before the drop)
+   disarms it. */
+#define DR_TEXT_JTAG "clockp drop: skipped and disarmed (JTAG power domain on: debugger session since power-on)"
+enum { DR_OFF, DR_ARMED, DR_DISARMED_POR, DR_LOST, DR_SKIP_JTAG, DR_DONE };
+static uint8_t dr_msg;
+static uint32_t dr_src;
+static bool dr_armed;  /* this boot drops one ClockP event at 300 s */
+static void drop_test_boot(uint32_t src, bool valid) {
+  dr_src = src;
+  if (src != SRC_POWER_ON) {
+    dr_msg = !valid ? DR_LOST : jnl.h.test_state == 3u ? DR_DONE : DR_OFF;
+    if (jnl.h.test_state != 3u) jnl.h.test_state = 0;  /* also an arming boot that ended before its drop */
+  } else if (valid) {
+    jnl.h.test_state = 0;
+    dr_msg = DR_DISARMED_POR;
+  } else if (jtag_pd_on()) {
+    jnl.h.test_state = 0;
+    dr_msg = DR_SKIP_JTAG;
+  } else {
+    jnl.h.test_state = 1;
+    dr_armed = true;
+    dr_msg = DR_ARMED;
+  }
+}
+#endif
+
+/* At the start, before anything can reset or write the ring (init failures, the guard
+   interrupt, the power notify): takes the journal over or makes a new one, counts the boot,
+   moves the planned cause to prev_cause and records the raw reset diagnostics. It touches no
+   peripheral and costs less than 0.1 ms. hdr: the running image's header. */
+static void jnl_boot(const uint8_t *hdr) {
+  const uint32_t resetctl = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_RESETCTL);
+  const uint32_t src = SysCtrlResetSourceGet();
+  const uint32_t rtc = (uint32_t)(AONRTCCurrent64BitValueGet() >> 16);
+  const uint32_t evf = HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS);
+  const bool valid = jnl_valid();
+  jnl_state = valid ? (src != SRC_POWER_ON ? JNL_VALID : JNL_VALID_POR) : (src != SRC_POWER_ON ? JNL_LOST : JNL_COLD);
+  jnl_other = !valid && jnl.h.magic == JNL_MAGIC && jnl.h.magic_inv == ~JNL_MAGIC &&
+              (jnl.h.layout != JNL_LAYOUT || jnl.h.size != (uint16_t)sizeof jnl);
+  jnl_other_layout = jnl.h.layout;
+  pm_last_prev = 0;
+  if (valid) {
+    jnl.h.prev_cause = jnl.h.cause;
+    jnl.h.prev_up_s = jnl.h.up_s;
+    jnl.h.cause = JNL_CAUSE_NONE;
+    jnl.h.detail = 0;
+    jnl.h.boot++;
+    for (uint32_t i = 0; i < PM_RING; ++i) {
+      const uint32_t s = jnl.ring[i].seq;
+      if (s % PM_RING == i && pm_ok(s) && s > pm_last_prev) pm_last_prev = s;
+    }
+  } else {
+    __builtin_memset(&jnl, 0, sizeof jnl);
+    jnl.h.magic = JNL_MAGIC;
+    jnl.h.magic_inv = ~JNL_MAGIC;
+    jnl.h.layout = JNL_LAYOUT;
+    jnl.h.size = (uint16_t)sizeof jnl;
+    jnl.h.boot = 1;
+  }
+  pm_seq = pm_last_prev + 1u;
+  jnl.h.fw_version = pimg_rd32(hdr + PIMG_OFF_FW_VERSION);
+  jnl.h.up_s = 0;
+  jnl.h.resetctl = resetctl;
+  jnl.h.ctl1 = HWREG(AON_WUC_BASE + AON_WUC_O_CTL1);
+  jnl.h.warmreset = HWREG(PRCM_BASE + PRCM_O_WARMRESET);
+  jnl.h.pwrctl_boot = pwrctl_at_start;
+  jnl.h.rtc_boot = rtc;
+  jnl.h.evflags_boot = evf;
+#if BOARD_TEST_RESETS
+  test_reset_boot(src, valid, pimg_is_set(pimg_rd32(hdr + PIMG_OFF_PENDING)) &&
+                              !pimg_is_set(pimg_rd32(hdr + PIMG_OFF_CONFIRMED)));
+#endif
+#if BOARD_TEST_CLOCKP_DROP
+  drop_test_boot(src, valid);
+#endif
+  jnl_seal();
+  pm_event(PM_K_BOOT, resetctl, rtc, jnl.h.boot | (uint32_t)jnl_state << 24);
 }
 
 /* ---- Contact simulator (BOARD_CONTACT_SIM, bench only) --------------------------------------
@@ -910,24 +1336,65 @@ static uint8_t plat_sim(void *ctx, uint8_t arg) {
 #define LOG_SLEEP_MIN_US 2000000
 /* A sleep must have this much time left for the recorded event lines to be printed. */
 #define LOG_ROOM_US      30000
+
+#if BOARD_TEST_CLOCKP_DROP
+/* Fault injection (board.h): the compare of the ClockP timeout just started is moved 4 RTC units
+   behind the counter, so it matches only when the RTC wraps (18 h), and its pending event is
+   cleared: the signature of the hang (CH0CMP in the past, no event). The guard must rescue it
+   within one period. In standby the power policy reprograms the compare for its own early
+   wake-up, which would heal it: the test runs in the debug window (WFI). Once, in the boot
+   drop_test_boot() armed; recorded as done in the journal first. */
+static void clockp_drop(void) {
+  dr_armed = false;
+  if (jtag_pd_on()) {  /* a debugger connected since the start */
+    jnl.h.test_state = 0;
+    jnl_seal();
+    LOG_EVENT(LOG_K_TEXT, DR_TEXT_JTAG, 0, 0);
+    return;
+  }
+  jnl.h.test_state = 3;
+  jnl_seal();
+  const uintptr_t key = HwiP_disable();
+  const uint32_t tick = HWREG(AON_RTC_BASE + AON_RTC_O_CH0CMP);
+  const uint32_t v = AONRTCCurrentCompareValueGet() - 4u;
+  AONRTCCompareValueSet(AON_RTC_CH0, v);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
+  AONRTCEventClear(AON_RTC_CH0);
+  HwiP_clearInterrupt(INT_AON_RTC_COMB);
+  HwiP_restore(key);
+  pm_event(PM_K_DROP, tick, v, 0u);
+  LOG_EVENT(LOG_K_DROP, NULL, (uint32_t)(((uint64_t)(tick - v) * 1000u) >> 16), 0);
+}
+#endif
+
+/* End of a sleep: the wake-up reason (1 timer, 2 contact) for the stats and the ring. */
+static void sleep_end(uint32_t pm, uint32_t why, uint32_t chunks) {
+  if (why == 1u) st.wake_t++;
+  else st.wake_c++;
+  pm_close(pm, AONRTCCurrentCompareValueGet(), why | chunks << 8, HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS));
+}
+
 static probe_ev_kind_t do_sleep(const probe_action_t *a) {
   rf_sleep();
-#if BOARD_UART_LOG
   const int32_t planned = (int32_t)(a->wake_at_us - now_us());
+  const uint32_t pm = pm_open(PM_K_SLEEP, planned > 0 ? (uint32_t)planned : 0u);
+  uint32_t chunks = 0;
+#if BOARD_UART_LOG
   const bool logged = planned > LOG_SLEEP_MIN_US;
   if (logged) {
     if (contact_armed) LOG_EVENT(LOG_K_SLEEP, NULL, (uint32_t)planned / 1000u, 0);
     else EVLOG(log_str("sleep "); log_dec((uint32_t)planned / 1000u); log_str(" ms"));
   }
-#define SLEEP_RETURN(ev, why) do { if (logged) LOG_EVENT(LOG_K_WAKE, (why), 0, 0); return (ev); } while (0)
+#define SLEEP_RETURN(ev, why, n) \
+  do { sleep_end(pm, (n), chunks); if (logged) LOG_EVENT(LOG_K_WAKE, (why), 0, 0); return (ev); } while (0)
 #else
-#define SLEEP_RETURN(ev, why) return (ev)
+#define SLEEP_RETURN(ev, why, n) do { sleep_end(pm, (n), chunks); return (ev); } while (0)
 #endif
   for (;;) {
-    if (contact_armed && edge_pending) SLEEP_RETURN(PROBE_EV_CONTACT, "contact");
+    if (contact_armed && edge_pending) SLEEP_RETURN(PROBE_EV_CONTACT, "contact", 2u);
     boot_awake_poll();
     int32_t left = (int32_t)(a->wake_at_us - now_us());
-    if (left <= 0) SLEEP_RETURN(PROBE_EV_WAKE, "timer");
+    if (left <= 0) SLEEP_RETURN(PROBE_EV_WAKE, "timer", 1u);
     if (boot_awake) {
       wdt_kick();
       const int32_t to_end = (int32_t)(boot_awake_end_us - now_us());
@@ -935,6 +1402,10 @@ static probe_ev_kind_t do_sleep(const probe_action_t *a) {
       if (left > (int32_t)BOARD_BOOT_AWAKE_CHUNK_US) left = (int32_t)BOARD_BOOT_AWAKE_CHUNK_US;
     }
     timer_start((uint32_t)left);
+    chunks++;
+#if BOARD_TEST_CLOCKP_DROP
+    if (dr_armed && left >= 20000 && uptime_s() >= 300u) clockp_drop();
+#endif
     IDLE_WHILE(!clk_fired && !(contact_armed && edge_pending));
     ClockP_stop(clk);
   }
@@ -993,11 +1464,23 @@ static uint16_t plat_battery_mv(void *ctx) {
    which AONWUCJtagPowerOff() cannot clear) a system reset stops in the boot ROM, waiting for
    the debugger, until a pin reset or a power cycle; without a session it reboots at once.
    In the field there is no debugger. On the bench every DSLite session must end with a pin
-   reset; the log line below says when the domain is on so a missing banner is explained. */
+   reset; the log line below says when the domain is on so a missing banner is explained.
+   The journal records the cause first (the core's reason: OTA, the station's RESET, a trial
+   expiry). */
+static uint8_t jnl_cause_of(uint8_t why) {
+  switch (why) {
+    case PROBE_REBOOT_OTA: return JNL_CAUSE_OTA;
+    case PROBE_REBOOT_RESET: return JNL_CAUSE_STATION_RESET;
+    case PROBE_REBOOT_TRIAL: return JNL_CAUSE_TRIAL;
+    default: return JNL_CAUSE_REBOOT;
+  }
+}
 static void plat_reboot(void *ctx) {
   (void)ctx;
+  const uint8_t why = probe_reboot_cause(&core);
+  jnl_planned_reset(jnl_cause_of(why), why);
 #if BOARD_UART_LOG
-  log_flush(false);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
+  log_flush(false, NULL);  /* the reset follows: nothing recorded may be lost, no timing is left to keep */
 #endif
   LOG_MSG(jtag_pd_on() ? "reboot with the JTAG power domain on (debugger session since the last pin reset: "
                          "the ROM may wait for the debugger; pin reset to recover)" : "reboot", 0);
@@ -1057,41 +1540,77 @@ static void execute(const probe_action_t *a, probe_event_t *ev) {
    the MCU every CLOCKP_GUARD_PERIOD through MCU wake-up WU2 and the AON_PROG0 interrupt. If
    ClockP's scheduled tick is overdue then (ClockP_getTicksUntilInterrupt() == 0), the guard
    posts the RTC interrupt: ClockP services the overdue timeouts and programs a new compare.
-   A late tick costs at most one guard period. A tick that is merely due at that moment is
-   serviced once; ClockP ignores the second interrupt as spurious. */
-#define CLOCKP_GUARD_PERIOD 0x8000u  /* RTC compare units (1/65536 s): 0.5 s */
+   A late tick costs at most one guard period. The period, 1.037 s, is no multiple of the
+   100 ms heartbeat, so the guard does not keep meeting the same phase of the loop.
+   Counting: the guard interrupt (priority level 6) runs below ClockP's RTC interrupt (level 4)
+   but above the NoRTOS SWI that runs ClockP's work (PendSV, level 7), so a tick that is merely
+   being serviced also reads as 0 ticks left. Only a compare more than CLOCKP_RESCUE_MIN (2 ms)
+   behind the RTC counts as a rescue (a real stall); a nearer one is counted as "due". Both are
+   posted (harmless: ClockP ignores an interrupt with nothing due) and recorded in the
+   post-mortem ring with the RTC, the compare, the event flags (read before anything is
+   cleared) and the interrupt control state (a pending PendSV tells a tick in service from a
+   stall, e.g. after a 10 ms masked flash erase). */
+#define CLOCKP_GUARD_PERIOD 67961u  /* RTC compare units (1/65536 s): 1.0370 s */
+#define CLOCKP_RESCUE_MIN   131u    /* 2 ms */
 static HwiP_Struct guard_hwi;
-static volatile uint32_t clockp_rescues;  /* overdue ticks the guard has kicked (debugger) */
+static volatile uint32_t clockp_rescues;  /* overdue ticks the guard has kicked (stats, debugger) */
+static volatile uint32_t clockp_due;      /* guard calls that found a tick merely due */
+static volatile uint32_t guard_calls;
 
 static void clockp_guard_isr(uintptr_t arg) {
   (void)arg;
+  const uint32_t evf = HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS);  /* evidence before any clear */
+  const uint32_t cmp0 = HWREG(AON_RTC_BASE + AON_RTC_O_CH0CMP);
+  const uint32_t now = AONRTCCurrentCompareValueGet();
+  const uint32_t icsr = HWREG(NVIC_INT_CTRL);
+  guard_calls++;
   AONRTCEventClear(AON_RTC_CH2);
   (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);  /* the clear reaches AON before returning */
-  if (ClockP_getTicksUntilInterrupt() == 0u) {
-    clockp_rescues++;
-    HwiP_post(INT_AON_RTC_COMB);
+  if (ClockP_getTicksUntilInterrupt() != 0u) return;
+  const int32_t overdue = (int32_t)(now - cmp0);
+  if (overdue > (int32_t)CLOCKP_RESCUE_MIN) {
+    const uint32_t n = ++clockp_rescues;
+    pm_put(PM_K_RESCUE, (uint32_t)overdue, icsr, n, now, cmp0, evf, true);
+    LOG_EVENT(LOG_K_RESCUE, NULL, (uint32_t)(((uint64_t)(uint32_t)overdue * 1000u) >> 16), 0);
+  } else {
+    const uint32_t n = ++clockp_due;
+    pm_put(PM_K_DUE, overdue > 0 ? (uint32_t)overdue : 0u, icsr, n, now, cmp0, evf, true);
   }
+  HwiP_post(INT_AON_RTC_COMB);
 }
 
+/* Boot race: the channel 2 configuration and the AON_PROG0 routing survive a warm reset, and
+   until they are set again AON_PROG0 carries the reset default (the JTAG event) or the previous
+   boot's channel 2 with a stale event flag, and its NVIC pending bit may have latched since the
+   reset. So the interrupt is constructed disabled, channel 2 and the routing are set up, the
+   pending bit is cleared, and only then are the channel and the interrupt enabled (each write
+   to the channel control reaches AON before the next step). */
 static void clockp_guard_start(void) {
-  HwiP_Params hp;
-  HwiP_Params_init(&hp);
-  hp.priority = (uint32_t)~0;  /* lowest, like the ClockP RTC interrupt */
-  HwiP_construct(&guard_hwi, INT_AON_PROG0, clockp_guard_isr, &hp);
   AONRTCChannelDisable(AON_RTC_CH2);
-  AONRTCEventClear(AON_RTC_CH2);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
   AONRTCModeCh2Set(AON_RTC_MODE_CH2_CONTINUOUS);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
   AONRTCIncValueCh2Set(CLOCKP_GUARD_PERIOD);
   AONRTCCompareValueSet(AON_RTC_CH2, AONRTCCurrentCompareValueGet() + CLOCKP_GUARD_PERIOD);
+  AONRTCEventClear(AON_RTC_CH2);
   AONEventMcuSet(AON_EVENT_MCU_EVENT0, AON_EVENT_RTC_CH2);
   AONEventMcuWakeUpSet(AON_EVENT_MCU_WU2, AON_EVENT_RTC_CH2);
+  (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
+  HwiP_Params hp;
+  HwiP_Params_init(&hp);
+  hp.priority = (uint32_t)~0;  /* the NoRTOS HwiP makes it level 6: below the RTC interrupt (level 4) */
+  hp.enableInt = false;
+  HwiP_construct(&guard_hwi, INT_AON_PROG0, clockp_guard_isr, &hp);
+  HwiP_clearInterrupt(INT_AON_PROG0);  /* pending latched before the routing */
   AONRTCChannelEnable(AON_RTC_CH2);
   (void)HWREG(AON_RTC_BASE + AON_RTC_O_SYNC);
+  HwiP_enableInterrupt(INT_AON_PROG0);
 }
 
 static void platform_init(void) {
+  Power_registerNotify(&pm_nobj, PowerCC26XX_ENTERING_STANDBY | PowerCC26XX_AWAKE_STANDBY, pm_notify, 0);
   pins = PIN_open(&pin_state, pin_list);
-  if (!pins) SysCtrlSystemReset();
+  if (!pins) fail_reset(2u);
   PIN_registerIntCb(pins, contact_cb);
 
   if (!AONRTCActive()) AONRTCEnable();
@@ -1116,7 +1635,7 @@ static void platform_init(void) {
   RF_Params_init(&rp);
   rp.nInactivityTimeout = 0xFFFFFFFFu;  /* power down only on RF_yield() */
   rf = RF_open(&rf_obj, &RF_prop, (RF_RadioSetup *)&RF_cmdPropRadioDivSetup, &rp);
-  if (!rf) SysCtrlSystemReset();
+  if (!rf) fail_reset(3u);
 }
 
 /* ---- Bring-up event log ---------------------------------------------------------------------
@@ -1168,26 +1687,318 @@ static void log_trig(const probe_action_t *a, bool edge, uint32_t edge_us, uint3
   const uint32_t sent = (uint32_t)a->tx[9] | (uint32_t)a->tx[10] << 8;
   log_push2(LOG_K_TRIG, NULL, LOG_C16(e2s) << 16 | LOG_C16(s2t), sent << 16 | LOG_C16(truth), rf_last_cold ? 1u : 0u);
 }
+
+/* Journal, reset diagnostics and post-mortem ring at the start (after the debug window line). */
+static const char *jnl_state_name(uint32_t s) {
+  static const char *const names[] = {"cold", "lost", "valid", "valid-por"};
+  return s < sizeof names / sizeof names[0] ? names[s] : "?";
+}
+static const char *jnl_cause_name(uint32_t c) {
+  static const char *const names[JNL_CAUSE_COUNT] = {"none", "ota", "station-reset", "trial-expiry", "init-fail",
+                                                     "wdt-test", "test", "reboot"};
+  return c < JNL_CAUSE_COUNT ? names[c] : "?";
+}
+/* State and boot count; for a valid journal the previous boot's planned cause and uptime (the
+   last minute written if no planned reset recorded it), and what the reset source says. */
+static void log_journal(uint32_t src) {
+  log_str("journal: "); log_str(jnl_state_name(jnl_state)); log_kd(" boot=", jnl.h.boot);
+  if (jnl_state == JNL_VALID || jnl_state == JNL_VALID_POR) {
+    const uint8_t pc = jnl.h.prev_cause;
+    log_str(" prev_cause="); log_str(jnl_cause_name(pc));
+    log_kd(pc ? " prev_up=" : " prev_up>=", jnl.h.prev_up_s);
+    if (pc == JNL_CAUSE_NONE) {
+      if (src == SRC_SYSRESET) log_str(" (unplanned: fault handler or debugger)");
+      else if (src != SRC_POWER_ON) log_str(" (unplanned)");
+    } else if (src != (pc == JNL_CAUSE_WDT_TEST ? SRC_PIN : SRC_SYSRESET)) {
+      log_kd(" (planned reset did not complete: src ", src); log_str(")");
+    }
+  } else if (jnl_other) {
+    log_kd(" (other layout ", jnl_other_layout); log_str(")");
+  }
+}
+static void log_evf2(const pm_rec_t *r) {  /* event flags at the open / at the close */
+  log_kd(" evf=", r->evf & 7u);
+  if (r->evf & PM_EVF_CLOSED) log_kd("/", (r->evf >> 4) & 7u);
+  else log_str("/-");
+}
+static void log_pwr_vdds(const pm_rec_t *r) { log_kv(" pwr=0x", r->pwr, 2); log_kd(" vdds=", (uint32_t)r->vdds * 1000u / 64u); }
+/* One post-mortem record (times as seconds.milliseconds of the RTC of its boot). */
+static void log_pm(const pm_rec_t *r) {
+  const bool closed = (r->evf & PM_EVF_CLOSED) != 0;
+  log_kd("pm ", r->seq);
+  switch (r->kind) {
+    case PM_K_BOOT:
+      log_str(" boot t="); log_t16(r->rtc); log_kv(" resetctl=0x", r->a, 8); log_str(" rtc_start="); log_t16(r->b);
+      log_kd(" boot=", r->c & 0xFFFFFFu); log_str(" jnl="); log_str(jnl_state_name(r->c >> 24));
+      break;
+    case PM_K_SLEEP:
+      log_str(" sleep t="); log_t16(r->rtc); log_kd(" plan=", r->a / 1000u); log_str(" end=");
+      if (closed) { log_t16(r->b); log_str((r->c & 0xFFu) == 2u ? " contact" : " timer"); log_kd(" chunks=", r->c >> 8); }
+      else log_str("open");
+      log_str(" cmp="); log_t16(r->ch0cmp); log_evf2(r); log_pwr_vdds(r);
+      break;
+    case PM_K_STBY:
+      log_str(" stby t="); log_t16(r->rtc); log_str(" cmp="); log_t16(r->ch0cmp); log_kv(" wusel=0x", r->a, 8);
+      log_str(" out=");
+      if (!closed) log_str("open");
+      else if (r->b == PM_ABORTED) log_str("aborted");
+      else log_t16(r->b);
+      log_evf2(r); log_kv(" rech=0x", r->c, 8); log_pwr_vdds(r);
+      break;
+    case PM_K_RESCUE:
+      log_str(" rescue t="); log_t16(r->rtc); log_str(" cmp="); log_t16(r->ch0cmp);
+      log_kd(" overdue=", (uint32_t)(((uint64_t)r->a * 1000u) >> 16)); log_kd(" evf=", r->evf & 7u);
+      log_kv(" icsr=0x", r->b, 8); log_kd(" n=", r->c);
+      break;
+    case PM_K_DUE:
+      log_str(" due t="); log_t16(r->rtc); log_str(" cmp="); log_t16(r->ch0cmp);
+      log_kd(" overdue=", (uint32_t)(((uint64_t)r->a * 1000000u) >> 16)); log_kd("us evf=", r->evf & 7u);
+      log_kv(" icsr=0x", r->b, 8);
+      break;
+    case PM_K_RESET:
+      log_str(" reset t="); log_t16(r->rtc); log_str(" cause="); log_str(jnl_cause_name(r->a));
+      log_kd(" detail=", r->b); log_kd(" up=", r->c);
+      break;
+    case PM_K_DROP:
+      log_str(" drop t="); log_t16(r->rtc); log_str(" tick="); log_t16(r->a); log_str(" cmp="); log_t16(r->b);
+      break;
+    default: log_kd(" kind ", r->kind); break;
+  }
+}
+/* The records written before this boot, oldest first (a valid journal only). */
+static void log_post_mortem(void) {
+  uint32_t n = 0, first = 0, last = 0;
+  if (jnl_state == JNL_VALID || jnl_state == JNL_VALID_POR) {
+    for (uint32_t s = pm_last_prev > PM_RING ? pm_last_prev - PM_RING + 1u : 1u; s && s <= pm_last_prev; ++s) {
+      if (!pm_ok(s)) continue;
+      if (!n) first = s;
+      last = s;
+      n++;
+    }
+  }
+  if (!n) {
+    EVLOG(log_str("post-mortem: none (journal "); log_str(jnl_state_name(jnl_state)); log_str(")"));
+    return;
+  }
+  EVLOG(log_kd("post-mortem: ", n); log_kd(" records, seq ", first); log_kd("..", last));
+  for (uint32_t s = first; s && s <= last; ++s)
+    if (pm_ok(s)) EVLOG(log_pm(&jnl.ring[s % PM_RING]));
+}
+#if BOARD_TEST_RESETS
+#define TR_TEXT_JTAG "test resets: skipped and disarmed (JTAG power domain on: debugger session since power-on)"
+static void log_test_resets(void) {
+  switch (tr_msg) {
+    case TR_ARMED:
+      log_str("test resets: armed (power-on, cold journal): test 1 (watchdog) at 60 s of the next boot that is not a power-on");
+      break;
+    case TR_DISARMED_POR: log_str("test resets: disarmed (power-on with a valid journal)"); break;
+    case TR_LOST:
+      log_kd("test resets: disarmed (journal lost on reset source ", tr_src); log_str(") until the next power-on");
+      break;
+    case TR_SKIP_JTAG: log_str(TR_TEXT_JTAG); break;
+    case TR_SKIP_TRIAL: log_str("test resets: skipped and disarmed (trial image)"); break;
+    case TR_TEST: log_kd("test resets: test ", tr_k); log_str(" at 60 s"); break;
+    case TR_DONE: log_kd("test resets: done (", jnl.h.test_count); log_str(" test resets since the power-on)"); break;
+    default: log_str("test resets: disarmed until a power-on with a cold journal"); break;
+  }
+}
+#endif
+#if BOARD_TEST_CLOCKP_DROP
+static void log_drop_test(void) {
+  switch (dr_msg) {
+    case DR_ARMED: log_str("clockp drop: armed (power-on, cold journal): one ClockP event dropped at 300 s of this boot"); break;
+    case DR_DISARMED_POR: log_str("clockp drop: disarmed (power-on with a valid journal)"); break;
+    case DR_LOST:
+      log_kd("clockp drop: disarmed (journal lost on reset source ", dr_src); log_str(") until the next power-on");
+      break;
+    case DR_SKIP_JTAG: log_str(DR_TEXT_JTAG); break;
+    case DR_DONE: log_str("clockp drop: done (dropped since the power-on), not repeated before a power-on with a cold journal"); break;
+    default: log_str("clockp drop: disarmed until a power-on with a cold journal"); break;
+  }
+}
+#endif
+/* After the existing banner lines: the raw reset registers, PWRCTL and the JTAG power domain,
+   the journal, the build options that matter on the bench, then the post-mortem ring. "mode"
+   (the power mode after the window: 2 = standby allowed, the only one so far) and "trial" (the
+   trial confirmation: 0 = at the first station reply) are fixed values for now. */
+static void log_boot_diag(void) {
+  const uint32_t src = SysCtrlResetSourceGet();
+  EVLOG(log_kd("reset: src=", src); log_kv(" resetctl=0x", jnl.h.resetctl, 8); log_kv(" ctl1=0x", jnl.h.ctl1, 8);
+        log_kv(" warmreset=0x", jnl.h.warmreset, 8); log_str(" rtc_start="); log_t16(jnl.h.rtc_boot));
+  EVLOG(log_kv("power: pwrctl_boot=0x", jnl.h.pwrctl_boot, 8);
+        log_kv(" pwrctl=0x", HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL), 8);
+        log_str(jtag_pd_on() ? " jtag_pd=1" : " jtag_pd=0");
+        log_str(jnl.h.pwrctl_boot & (AON_SYSCTL_PWRCTL_DCDC_ACTIVE | AON_SYSCTL_PWRCTL_DCDC_EN) ? " (DC/DC bits cleared)" : ""));
+  EVLOG(log_journal(src));
+  EVLOG(log_kd("opts: window=", (uint32_t)BOARD_BOOT_AWAKE_MS); log_str(" mode=2"); log_kd(" sim=", BOARD_CONTACT_SIM);
+        log_kd(" dcdc=", BOARD_DCDC); log_str("/0 trial=0"); log_kd(" test_resets=", BOARD_TEST_RESETS);
+        log_kd(" clockp_drop=", BOARD_TEST_CLOCKP_DROP); log_kd(" jtag_pd_off=", BOARD_JTAG_PD_OFF);
+        log_kd(" guard_ms=", CLOCKP_GUARD_PERIOD * 1000u >> 16));
+#if BOARD_TEST_RESETS
+  EVLOG(log_test_resets());
+#endif
+#if BOARD_TEST_CLOCKP_DROP
+  EVLOG(log_drop_test());
+#endif
+  log_post_mortem();
+}
+
+/* Stats lines (every 60 s): a snapshot of the counters, printed as LOG_STATS_LINES event lines
+   of at most 62 characters (64 with the line end, about 5.6 ms), so a touch waits for at most
+   one of them. The counts are per interval: what each total of `st` grew by since the previous
+   stats lines (about a minute; a skipped snapshot folds into the next one), so the lines do not
+   grow however long the probe runs; the totals stay in `st` for a RAM read-out. rescue (at most
+   one per guard period) and skip are totals since the start; stby_max, fs_max and vdds_min (with
+   the idle reading at the snapshot) are the extremes of the interval. A snapshot whose lines are
+   still waiting is not overwritten: the minute is counted as skipped.
+   Width: "[<uptime>.<ms>] stats " takes 21 characters up to 10^8 s (3 years), which leaves 41
+   for the fields; every line fits with a boot count below 10^6, per-interval counts below 10^5
+   (wfi 10^6; guard, due and sw_guard 10^3, one per guard period), rescue below 10^5, skip below
+   10^4 and a radio start below 1 s (tests/verify_mkimage.py checks it with large totals). */
+#define LOG_STATS_LINES 9u
+static struct {
+  stats_t s;  /* per interval */
+  uint32_t up, skip, rescues, due, guard, pwrctl, stack;
+  uint16_t vdds_min;
+  bool jtag;
+} snap;
+static stats_t st_last;               /* the totals at the last snapshot */
+static uint32_t due_last, guard_last;
+static uint32_t stats_skip;
+static void stats_snapshot(uint32_t up) {
+  if (stats_pending) { stats_skip++; return; }
+  const uint32_t idle_vdds = AONBatMonBatteryVoltageGet();
+  const uint64_t rtc = AONRTCCurrent64BitValueGet();
+  const uintptr_t key = HwiP_disable();
+  const stats_t now = st;
+  const uint32_t due = clockp_due, guard = guard_calls;
+  snap.rescues = clockp_rescues;
+  snap.vdds_min = st_vdds_min;
+  st.stby_max = 0;
+  st.fs_max_us = 0;
+  st_vdds_min = VDDS_NONE;
+  HwiP_restore(key);
+#define ST_DELTA(f) snap.s.f = now.f - st_last.f;
+  ST_COUNTS(ST_DELTA)
+#undef ST_DELTA
+  snap.s.stby_units = now.stby_units - st_last.stby_units;
+  snap.s.stby_max = now.stby_max;
+  snap.s.fs_max_us = now.fs_max_us;
+  snap.due = due - due_last;
+  snap.guard = guard - guard_last;
+  st_last = now;
+  due_last = due;
+  guard_last = guard;
+  if (idle_vdds < snap.vdds_min) snap.vdds_min = (uint16_t)idle_vdds;
+  snap.up = up;
+  snap.skip = stats_skip;
+  snap.pwrctl = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
+  snap.jtag = jtag_pd_on();
+  snap.stack = stack_used();
+  stats_pending = LOG_STATS_LINES;
+  for (uint8_t i = 0; i < LOG_STATS_LINES; ++i) log_push_at(rtc, LOG_K_STATS, NULL, 0u, 0u, i);
+}
+static void log_stats_line(uint8_t line) {
+  const stats_t *s = &snap.s;
+  log_str("stats ");
+  switch (line) {
+    case 0: log_kd("up=", snap.up); log_kd(" boot=", jnl.h.boot); log_str(" jnl="); log_str(jnl_state_name(jnl_state)); break;
+    case 1:  /* the interval's standby time stays far below the 32-bit wrap of its milliseconds */
+      log_kd("stby=", s->stby_n); log_kd(" stby_ms=", (uint32_t)((s->stby_units * 1000u) >> 16));
+      log_kd(" stby_max=", (uint32_t)(((uint64_t)s->stby_max * 1000u) >> 16));
+      break;
+    case 2: log_kd("idle=", s->idle_n); log_kd(" wfi=", s->wfi_n); log_kv(" pwrctl=0x", snap.pwrctl, 8); break;
+    case 3: log_kd("wake_t=", s->wake_t); log_kd(" wake_c=", s->wake_c); log_kd(" sw_rtc=", s->sw_rtc); break;
+    case 4: log_kd("sw_guard=", s->sw_guard); log_kd(" sw_edge=", s->sw_edge); log_kd(" sw_other=", s->sw_other); break;
+    case 5: log_kd("rescue=", snap.rescues); log_kd(" due=", snap.due); log_kd(" guard=", snap.guard); log_kd(" skip=", snap.skip); break;
+    case 6: log_kd("rf_post=", s->rf_post); log_kd(" rf_fs=", s->rf_fs); log_kd(" fs_max=", s->fs_max_us); break;
+    case 7: log_kd("rf_guard=", s->rf_guard); log_kd(" rf_retry=", s->rf_retry); log_kd(" tx_late=", s->tx_late); break;
+    default:
+      log_kd("vdds_min=", ((uint32_t)snap.vdds_min * 1000u) >> 8); log_str(snap.jtag ? " jtag_pd=1" : " jtag_pd=0");
+      log_kd(" stack=", snap.stack); log_kd("/", STACK_BYTES);
+      break;
+  }
+}
+
+#if BOARD_TEST_RESETS
+/* The bench test of this boot (test_reset_boot()), at the first stats minute (60-63 s), inside
+   the debug window, with the radio down. Everything is recorded before acting. A debugger
+   session since the start (JTAG power domain on) cancels it: a reset could stop in the boot
+   ROM. */
+static void test_reset_poll(void) {
+  const uint8_t k = tr_k;
+  if (!k) return;
+  tr_k = 0;
+  if (jtag_pd_on()) {
+    jnl.h.test_state = 0;
+    jnl_seal();
+    log_push(LOG_K_TEXT, TR_TEXT_JTAG, 0u, 0);
+    return;
+  }
+  rf_sleep();
+  jnl.h.test_count++;
+  jnl.h.test_state = k == 1u ? 2u : 3u;
+  jnl_planned_reset(k == 1u ? JNL_CAUSE_WDT_TEST : JNL_CAUSE_TEST, k);
+  log_flush(false, NULL);
+  if (k != 1u) {
+    EVLOG(log_str("test 2: system reset, cause test"));
+    SysCtrlSystemReset();
+    for (;;) {}
+  }
+  EVLOG(log_str("test 1: watchdog test, feeding stopped, reset expected within 4 s"));
+  for (unsigned i = 0; i < 100u; ++i) CPUdelay(BOARD_DELAY_US(100000u));  /* 10 s without a feed */
+  jnl.h.cause = JNL_CAUSE_NONE;
+  jnl.h.detail = 0;
+  jnl.h.test_state = 3;
+  jnl_seal();
+  EVLOG(log_str("test 1 failed: no watchdog reset in 10 s"));
+}
+#endif
 #define LOG_BOOT(r) log_boot(r)
+#define LOG_BOOT_DIAG() log_boot_diag()
 #define LOG_NOTE_MODE() log_note_mode()
 #else
 #define LOG_BOOT(r) ((void)0)
+#define LOG_BOOT_DIAG() ((void)0)
 #define LOG_NOTE_MODE() ((void)0)
 #endif
 
+/* Once a minute, at the start of a sleep the core has scheduled with room to spare (app_step):
+   the uptime into the journal (every build), the stats snapshot (bring-up log) and the bench
+   test resets. */
+static uint32_t minute_next_s = 60u;
+static void minute_poll(void) {
+  const uint32_t up = uptime_s();
+  if (up < minute_next_s) return;
+  minute_next_s = (up / 60u + 1u) * 60u;
+  jnl.h.up_s = up;
+  jnl_seal();
+#if BOARD_UART_LOG
+  stats_snapshot(up);
+#endif
+#if BOARD_TEST_RESETS
+  test_reset_poll();
+#endif
+}
+
 /* Everything up to the BOOT event. */
 static void app_init(probe_event_t *ev) {
-  /* The watchdog first, so a hang in the driver initialisation below resets the chip too
-     (the bootloader may already have started it for a trial boot; this reloads it). */
+  /* The DC/DC bits first, then the watchdog, so a hang in the driver initialisation below
+     resets the chip too (the bootloader may already have started it for a trial boot; this
+     reloads it). The stack is painted and the journal taken over before anything can reset
+     or write the ring. */
+  dcdc_off_at_start();
   wdt_start();
+  stack_paint();
+  running_slot = (uint32_t)(uintptr_t)__slot_base == PIMG_SLOT_B_BASE ? PIMG_SLOT_B : PIMG_SLOT_A;
+  jnl_boot((const uint8_t *)(uintptr_t)pimg_slot_base(running_slot));
   /* SetupTrimDevice() already ran in the bootloader (see bootloader/boot.c): every reset
      goes through ROM -> bootloader -> application, so it is not repeated here. */
   Power_init();
-  if (PIN_init(board_pin_init_table()) != PIN_SUCCESS) SysCtrlSystemReset();
+  if (PIN_init(board_pin_init_table()) != PIN_SUCCESS) fail_reset(1u);
   NoRTOS_start();
   platform_init();
 
-  running_slot = (uint32_t)(uintptr_t)__slot_base == PIMG_SLOT_B_BASE ? PIMG_SLOT_B : PIMG_SLOT_A;
   probe_id = read_probe_id();
   const probe_platform_t plat = {
     .ctx = NULL,
@@ -1212,6 +2023,7 @@ static void app_init(probe_event_t *ev) {
   probe_init(&core, &core_cfg, &plat, &id);
   LOG_BOOT(id.reset_reason);
   boot_awake_start();
+  LOG_BOOT_DIAG();
 #if BOARD_CONTACT_SIM
   sim_start();
 #endif
@@ -1231,13 +2043,19 @@ static void app_step(probe_event_t *ev) {
   const probe_action_t *a = probe_step(&core, ev);
   LOG_STEP(ev, a, &core);
   LOG_NOTE_MODE();
+  /* The minute's journal and stats work (minute_poll()) and the recorded event lines run only
+     at the start of a sleep the core has already scheduled, with room to spare and no contact
+     edge waiting: the wake time is absolute, so the sleep absorbs them. Anywhere else a line
+     would delay a TX, a reply window or a sniff RX, or age the event the core takes as "now"
+     (TRIGGERED age, TX lead estimate). A contact edge stops the printing (log_flush), so a
+     touch is not held up by more than one line, and it ends LOG_LINE_US before the wake-up. */
+  if (a->kind == PROBE_ACT_SLEEP && (int32_t)(a->wake_at_us - now_us()) > LOG_ROOM_US && !(contact_armed && edge_pending)) {
+    minute_poll();
 #if BOARD_UART_LOG
-  /* Recorded event lines are printed only at the start of a sleep the core has already
-     scheduled, with room to spare: the wake time is absolute, so the sleep absorbs them.
-     Anywhere else a line would delay a TX, a reply window or a sniff RX, or age the event
-     the core takes as "now" (TRIGGERED age, TX lead estimate). A contact edge stops the
-     printing (log_flush), so a touch is not held up by more than one line. */
-  if (a->kind == PROBE_ACT_SLEEP && (int32_t)(a->wake_at_us - now_us()) > LOG_ROOM_US) log_flush(true);
+    log_flush(true, &a->wake_at_us);
+#endif
+  }
+#if BOARD_UART_LOG
   const uint32_t step_us = ev->now_us, edge_us = ev->edge_first_us;
   const bool edge = ev->edge_seen;
 #endif

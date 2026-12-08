@@ -43,15 +43,23 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
    - the CC13x0 GenFSK RF patch headers;
    - the CC13x0 driverlib's `aon_wuc.h` and `aux_wuc.h` (AON and AUX wake-up controllers),
      used by the bootloader's shutdown sequence. The CC13x2 has no such modules; the stubs
-     declare the CC13x0 names with empty bodies.
+     declare the CC13x0 names with empty bodies;
+   - the CC13x0 register headers `inc/hw_aon_sysctl.h` (PWRCTL, RESETCTL) and `inc/hw_aon_wuc.h`
+     (CTL1, RECHARGESTAT), read by the application's journal; the CC13x2 has AON_PMCTL instead.
 
    `check_compat.h` is force-included and defines the few CC13x0 names the CC13x2 headers
-   lack, such as `RF_MODE_PROPRIETARY_SUB_1`, `PRCMMcuPowerOff()` and
-   `AON_EVENT_O_AUXWUSEL`.
+   lack, such as `RF_MODE_PROPRIETARY_SUB_1`, `PRCMMcuPowerOff()`,
+   `AON_EVENT_O_AUXWUSEL`, `AON_SYSCTL_BASE`, `AON_WUC_BASE` and `PRCM_O_WARMRESET`.
 3. **Variants** (`check-variants`). The `#if` branches the default build skips are
    compiled, most with `-fsyntax-only`:
    - `BOARD_DEBUG_UART=1`, `BOARD_EDGE_RTC_CAPTURE=0`, `BOARD_FAULT_HALT=1` (`app/main.c`,
      `board/board.c`, `linker/startup_gcc.c` in its application and bootloader variants);
+   - `BOARD_BRINGUP=0` (also with `BOARD_BOOT_AWAKE_MS=0`), `BOARD_CONTACT_SIM=1`,
+     `BOARD_JTAG_PD_OFF=0`;
+   - the bench test variants `BOARD_TEST_RESETS=1` and `BOARD_TEST_CLOCKP_DROP=1` (with
+     `BOARD_BOOT_AWAKE_MS=2147483u`); these must fail to compile: `BOARD_TEST_RESETS` without the
+     event log (`BOARD_BRINGUP=0`) or with a window under 70 s, `BOARD_TEST_CLOCKP_DROP` with the
+     default 120 s window, and both together;
    - `BOARD_TX_POWER_DBM=14` and `=0`;
    - `BOARD_RF_FRONTEND_MODE=1 BOARD_RF_BIAS_MODE=0`: `app/smartrf_settings.c` is compiled
      to an object, and `mkimage.py dump --rf-frontend 1 --rf-bias 0` must find the setup
@@ -67,7 +75,8 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
    - Each application slot is linked against that archive plus `check/sdk_stubs.c`: empty
      PIN, Power, ClockP, HwiP, RF and NoRTOS functions, and empty RF patches.
    - The real linker scripts are used, so their assertions run: SRAM fit, vector table at
-     slot + 0x100, image fits the slot, CCFG exactly 88 bytes at 0x1FFA8.
+     slot + 0x100, image fits the slot, CCFG exactly 88 bytes at 0x1FFA8, the journal (`.noinit`)
+     at 0x20003000, at most 2 KiB, clear of `.bss` and of the stack.
 5. **Images.** `tools/mkimage.py` builds `probe_a.img`, `probe_b.img`, `probe_bundle.bin`
    and `probe_factory.hex` from the linked files. `mkimage.py verify` then checks:
    - header fields and CRCs, link address and vector table of each image;
@@ -82,7 +91,11 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      `CMD_PROP_RADIO_DIV_SETUP` with the configured front end (and 433.92 MHz, 50 kbps,
      25 kHz deviation in the printout).
 6. **Sizes.** `check/size_report.py` prints flash and SRAM use against the limits and fails
-   if an image does not fit.
+   if an image does not fit. Given the bootloader and an application ELF, it also checks from
+   their symbols that the application's journal (`__noinit_start__`..`__noinit_end__`) overlaps
+   neither the bootloader's static RAM (`.data`/`.bss`, empty) nor its stack window, nor the
+   application's `.bss` or stack, and prints the ranges (also in `make sizes`, part of the
+   release build).
 
 ## What it proves
 
@@ -165,8 +178,8 @@ No ARM toolchain and no TI sources are needed.
 |---|---|
 | `host/host_sdk.h` | The driverlib, RF, Power and DPL names the firmware uses (CC13x0 names, model values) |
 | `host/include/` | Redirects `DeviceFamily_constructPath(...)` and `ti/drivers/...` includes to `host_sdk.h` |
-| `host/host_model.c` | Behaviour: time, interrupt mask, watchdog, AON RTC with channel 1 capture, BATMON, flash (the low 128 KiB of the wasm memory), pins, UART, ClockP, radio |
-| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test |
+| `host/host_model.c` | Behaviour: time, interrupt mask, watchdog, AON RTC with channel 1 capture and channel 2 (guard model), BATMON, flash (the low 128 KiB of the wasm memory), pins, UART, ClockP, power notifications, HwiP interrupts, radio |
+| `host/host_app.c`, `host/host_boot.c` | Include `app/main.c` / `bootloader/boot.c` and export entry points for the test (`host_app.c` also the journal's address and size, the firmware's statistics, preloaded stats totals, a burst of recorded log lines and the core's reboot with a given reason) |
 | `host/host_ccfg.c` | Includes `bootloader/ccfg.c` (TI's `ccfg.c` resolves to the model header) and exports the `SET_CCFG_` settings, the board options and pin masks of `board/board.h`, and the power driver configuration of `board/board.c` |
 | `host/host_fault.c` | Includes `linker/startup_gcc.c` (application variant) so the test can run the fault handler |
 
@@ -174,7 +187,9 @@ The PIN, PINCC26XX, ClockP and NoRTOS headers come from `include/`, shared with 
 check`. The model advances time only when the firmware waits (RTC reads, `CPUdelay`,
 flash operations, `Power_idleFunc`); `Power_idleFunc` chooses standby when the radio is
 powered down and no `DISALLOW_STANDBY` constraint is held (power constraints are counted per
-id and cleared by `Power_init`), and the watchdog counts everywhere except in standby. A reset, a watchdog
+id and cleared by `Power_init`), and the watchdog counts everywhere except in standby. With
+nothing left to wake it, a standby hangs (the ClockP hang) while WFI or TI's idle mode ends in
+the watchdog reset. A reset, a watchdog
 reset, the bootloader hand-off and deep sleep end the call with a wasm trap, after which
 the test reads the model state.
 
@@ -194,8 +209,31 @@ Further model features:
 - **Radio log.** Every TX (type, start, `age_us` of TRIGGERED) and RX window (start,
   length) is logged, and the status tail of the last HELLO / HEARTBEAT that carried one is kept.
   `queue_frame` puts any station frame (`frame_buf`) into the next RX window, `queue_wake` a WAKE.
+  A radio start from power-down takes 1 ms plus the CMD_FS (`set_rf_powerup` changes it).
 - **ClockP.** Several instances (the RTC guard timer, the contact simulator's player), told apart
-  by their `ClockP_Struct`.
+  by their `ClockP_Struct`. ClockP programs the compare of its earliest timeout (CH0CMP) and
+  keeps a mirror of it: a compare the firmware moves (`BOARD_TEST_CLOCKP_DROP`) or a match the
+  test drops (`clockp_drop_next`, which also does not end a standby or set the channel 0 event
+  flag) stalls ClockP until the RTC interrupt is posted
+  (`HwiP_post(INT_AON_RTC_COMB)`), as on the chip. `ClockP_getTicksUntilInterrupt()` is 0 while the
+  earliest timeout is overdue and not serviced; `clockp_service_latency` delays every timeout
+  (the time from ClockP's RTC interrupt to its work in the NoRTOS SWI); no standby is chosen while
+  a timeout is overdue, as in TI's policy.
+- **Power notifications.** A standby calls the registered notifications (entry, exit) with
+  interrupts masked, the exit after the event flag of the wake-up source is set (RTC channel 0
+  for a ClockP timeout, 2 for the guard; a contact edge set channel 1 by its capture).
+  `Power_getConstraintMask()` reports the constraints held.
+- **Interrupts and the guard model.** `HwiP_construct` (with `enableInt`), `HwiP_post`,
+  `HwiP_clearInterrupt` and `HwiP_enableInterrupt` keep an enabled and a pending bit per
+  interrupt. With `set_guard_model` on, RTC channel 2 produces events in continuous mode (the
+  hardware adds the increment) and AON_PROG0 follows the source the AON event fabric selects
+  (EVTOMCUSEL, reset default the JTAG event with a settable level), latched pending while that
+  source is high; an interrupt that keeps re-entering stops the model (a storm).
+- **UART.** A character takes 87 us during which due interrupts run, so a contact edge during a
+  log line is seen before the next line.
+- **Reset source and SRAM.** `SysCtrlResetSourceGet()` reads AON_SYSCTL RESETCTL, which the test
+  sets for each boot; a reset that keeps SRAM is modelled by writing the journal bytes of the
+  previous instance into the next one (`noinit_addr`, `noinit_size`).
 - **Contact simulator.** `PIN_setOutputEnable` on the contact DIO is a touch (the simulator
   drives the pin through R1).
 
@@ -218,7 +256,9 @@ The tests prove the platform logic against this model:
 - the bootloader's trial boot and shutdown calls;
 - contact edge times;
 - the battery reading under load;
-- the debug UART pin. They do not prove that the
+- the debug UART pin;
+- the journal, the reset diagnostics, the stats lines and the post-mortem ring, the ClockP guard
+  and the bench test variants (`BOARD_TEST_RESETS`, `BOARD_TEST_CLOCKP_DROP`). They do not prove that the
 model behaves like the CC13x0 or the TI drivers (for example the BATMON update rate, the
 watchdog in standby, the RF driver's events, the PIN driver's interrupt timing, the IO
 latch after a reset, RCOSC_LF's real drift): those need the SDK build and hardware.

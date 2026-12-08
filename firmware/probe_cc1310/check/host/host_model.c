@@ -2,11 +2,24 @@
    bootloader/boot.c in WebAssembly for tests/verify_mkimage.py.
 
    Time is a 64-bit microsecond count since power-on. It advances only when the firmware
-   lets it: each AON RTC read costs 1 us, CPUdelay() its delay, a flash erase 10 ms, and
-   Power_idleFunc() jumps to the next event (timer, radio, scheduled contact change). The
+   lets it: each AON RTC read costs 1 us, CPUdelay() its delay, a UART character 87 us, a
+   flash erase 10 ms, and Power_idleFunc() jumps to the next event (timer, radio, scheduled
+   contact change). The
    idle function decides standby (radio powered down, nothing blocks standby) or idle; the
    watchdog counts everywhere except in standby. Interrupt callbacks (PIN, RF, ClockP) run
-   when the firmware unmasks interrupts, sleeps, or busy-waits in CPUdelay().
+   when the firmware unmasks interrupts, sleeps, or busy-waits in CPUdelay() or on the UART
+   (a contact edge during a log line is seen before the next line, as on the chip). A standby calls
+   the registered power notifications (entry, exit) with interrupts masked, the exit after the
+   RTC event flag of the wake-up source is set.
+
+   ClockP keeps a mirror of the compare it programs (RTC channel 0, CH0CMP). A compare that the
+   firmware moved (BOARD_TEST_CLOCKP_DROP) or a match the test drops (clockp_drop_next) stalls
+   ClockP until the RTC interrupt is posted (HwiP_post(INT_AON_RTC_COMB)), as on the chip;
+   ClockP_getTicksUntilInterrupt() is 0 while the earliest timeout is overdue and not serviced,
+   and a service latency (clockp_service_latency) delays every timeout. The opt-in guard model
+   (set_guard_model) adds RTC channel 2 events in continuous mode, the AON_PROG0 interrupt from
+   the source EVTOMCUSEL selects (reset default: the JTAG event, with a settable level), latched
+   pending as long as that source is high, and a storm detector.
 
    The LF clock (SCLK_LF: RTC, RTC capture, ClockP) may run off by set_lf_ppm() parts per
    million, as an RC oscillator does between calibrations; the CPU clock, the radio timer
@@ -37,15 +50,15 @@ rfc_CMD_PROP_RX_t RF_cmdPropRx;
 const uint8_t __slot_base[4];  /* not at PIMG_SLOT_B_BASE: the application runs as slot A */
 
 /* ---- Halt, registers ------------------------------------------------------------------------ */
-static uint32_t halt_reason, halts[8];
+static uint32_t halt_reason, halts[9];
 
 void host_halt(uint32_t reason) {
   halt_reason = reason;
-  if (reason < 8u) halts[reason]++;
+  if (reason < 9u) halts[reason]++;
   __builtin_trap();
 }
 
-#define NREG 48
+#define NREG 96
 static uint32_t reg_addr[NREG], reg_val[NREG];
 static unsigned nreg;
 
@@ -154,26 +167,117 @@ uint64_t AONRTCCurrent64BitValueGet(void) { advance(1, false); return rtc_value(
 bool AONRTCActive(void) { return rtc_on; }
 void AONRTCEnable(void) { rtc_on = true; }
 void AONRTCModeCh1Set(uint32_t mode) { ch1_capture_mode = mode == AON_RTC_MODE_CH1_CAPTURE; }
-void AONRTCChannelEnable(uint32_t channel) { if (channel & AON_RTC_CH1) ch1_enabled = true; }
+#define RTC_REG(o) HWREG(AON_RTC_BASE + (o))
+static bool ch2_enabled, ch2_continuous, ch2_spent;  /* ch2_spent: a one-shot compare has matched */
+void AONRTCChannelEnable(uint32_t channel) {
+  if (channel & AON_RTC_CH1) ch1_enabled = true;
+  if (channel & AON_RTC_CH2) ch2_enabled = true;
+}
+void AONRTCChannelDisable(uint32_t channel) {
+  if (channel & AON_RTC_CH1) ch1_enabled = false;
+  if (channel & AON_RTC_CH2) ch2_enabled = false;
+}
 bool AONRTCEventGet(uint32_t channel) {
-  return channel == AON_RTC_CH1 && (HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS) & AON_RTC_EVFLAGS_CH1) != 0;
+  return channel == AON_RTC_CH1 && (RTC_REG(AON_RTC_O_EVFLAGS) & AON_RTC_EVFLAGS_CH1) != 0;
 }
 void AONRTCEventClear(uint32_t channel) {
-  if (channel & AON_RTC_CH1) HWREG(AON_RTC_BASE + AON_RTC_O_EVFLAGS) &= ~AON_RTC_EVFLAGS_CH1;
+  uint32_t m = 0;
+  if (channel & AON_RTC_CH0) m |= AON_RTC_EVFLAGS_CH0;
+  if (channel & AON_RTC_CH1) m |= AON_RTC_EVFLAGS_CH1;
+  if (channel & AON_RTC_CH2) m |= AON_RTC_EVFLAGS_CH2;
+  RTC_REG(AON_RTC_O_EVFLAGS) &= ~m;
 }
 void AONEventRtcSet(uint32_t event) { rtc_event = event; }
-/* ClockP guard: configured, never fires in the model (ClockP here cannot stall). */
-void AONRTCChannelDisable(uint32_t channel) { (void)channel; }
-void AONRTCModeCh2Set(uint32_t mode) { (void)mode; }
-void AONRTCIncValueCh2Set(uint32_t inc) { (void)inc; }
-void AONRTCCompareValueSet(uint32_t channel, uint32_t value) { (void)channel; (void)value; }
+void AONRTCModeCh2Set(uint32_t mode) { ch2_continuous = mode == AON_RTC_MODE_CH2_CONTINUOUS; }
+void AONRTCIncValueCh2Set(uint32_t inc) { RTC_REG(AON_RTC_O_CH2CMPINC) = inc; }
+void AONRTCCompareValueSet(uint32_t channel, uint32_t value) {
+  if (channel & AON_RTC_CH0) RTC_REG(AON_RTC_O_CH0CMP) = value;
+  if (channel & AON_RTC_CH1) RTC_REG(AON_RTC_O_CH1CMP) = value;
+  if (channel & AON_RTC_CH2) { RTC_REG(AON_RTC_O_CH2CMP) = value; ch2_spent = false; }
+}
 uint32_t AONRTCCurrentCompareValueGet(void) { return (uint32_t)(AONRTCCurrent64BitValueGet() >> 16); }
-void AONEventMcuSet(uint32_t mcu_event, uint32_t source) { (void)mcu_event; (void)source; }
-void AONEventMcuWakeUpSet(uint32_t wu, uint32_t source) { (void)wu; (void)source; }
-void HwiP_Params_init(HwiP_Params *p) { p->arg = 0; p->priority = ~0u; }
-HwiP_Handle HwiP_construct(HwiP_Struct *s, int n, HwiP_Fxn f, HwiP_Params *p) { (void)n; (void)f; (void)p; return s; }
-void HwiP_post(int n) { (void)n; }
-uint32_t ClockP_getTicksUntilInterrupt(void) { return 1u; }
+/* AON event fabric: one 6-bit source field per programmable event (8 bits apart). */
+void AONEventMcuSet(uint32_t mcu_event, uint32_t source) {
+  const unsigned sh = 8u * mcu_event;
+  HWREG(AON_EVENT_BASE + AON_EVENT_O_EVTOMCUSEL) =
+      (HWREG(AON_EVENT_BASE + AON_EVENT_O_EVTOMCUSEL) & ~(0x3Fu << sh)) | (source & 0x3Fu) << sh;
+}
+void AONEventMcuWakeUpSet(uint32_t wu, uint32_t source) {
+  const unsigned sh = 8u * wu;
+  HWREG(AON_EVENT_BASE + AON_EVENT_O_MCUWUSEL) =
+      (HWREG(AON_EVENT_BASE + AON_EVENT_O_MCUWUSEL) & ~(0x3Fu << sh)) | (source & 0x3Fu) << sh;
+}
+
+/* Full (unwrapped) RTC compare value (16.16 s, 2 per RTC tick) at time t; the registers hold
+   its low 32 bits. */
+static uint64_t cmp_full(uint64_t t) { return 2u * (lf_time(t) * 32768u / 1000000u); }
+/* First time from now at which the RTC reaches the 32-bit compare value v; UINT64_MAX for a
+   value behind the counter (it would match only when the RTC wraps, after 18 h). */
+static uint64_t t_of_cmp(uint32_t v) {
+  const uint64_t now = cmp_full(t_us);
+  const uint32_t ahead = v - (uint32_t)now;
+  if (ahead >= 0x80000000u) return UINT64_MAX;
+  const uint64_t target = now + ahead;
+  uint64_t lo = t_us, hi = t_us + ((uint64_t)(ahead >> 16) + 2u) * 1100000u;
+  while (lo < hi) {
+    const uint64_t mid = lo + (hi - lo) / 2u;
+    if (cmp_full(mid) >= target) hi = mid; else lo = mid + 1u;
+  }
+  return lo;
+}
+
+/* ---- Interrupts the firmware constructs (HwiP), the ClockP guard model -------------------------- */
+#define NIRQ 64
+static struct { HwiP_Fxn fn; uintptr_t arg; bool constructed, enabled, pending; } irq[NIRQ];
+static bool guard_model, jtag_event;    /* set_guard_model: on, level of the JTAG event */
+static uint32_t prog0_calls, comb_posts, ch2_events, storm_n;
+static uint64_t storm_t;
+static unsigned irq_index(int n) { if (n < 0 || n >= NIRQ) host_halt(HOST_HALT_MODEL); return (unsigned)n; }
+void HwiP_Params_init(HwiP_Params *p) { p->arg = 0; p->priority = ~0u; p->enableInt = true; }
+HwiP_Handle HwiP_construct(HwiP_Struct *s, int n, HwiP_Fxn f, HwiP_Params *p) {
+  const unsigned i = irq_index(n);
+  irq[i].fn = f; irq[i].arg = p ? p->arg : 0; irq[i].constructed = true; irq[i].enabled = p ? p->enableInt : true;
+  deliver_due();
+  return s;
+}
+void HwiP_post(int n) { irq[irq_index(n)].pending = true; if (n == INT_AON_RTC_COMB) comb_posts++; deliver_due(); }
+void HwiP_clearInterrupt(int n) { irq[irq_index(n)].pending = false; }
+void HwiP_enableInterrupt(int n) { irq[irq_index(n)].enabled = true; deliver_due(); }
+void HwiP_disableInterrupt(int n) { irq[irq_index(n)].enabled = false; }
+/* Level of the AON_PROG0 source (EVTOMCUSEL bits 5:0): RTC channel 2's event flag, or the JTAG
+   event. Only with the guard model. */
+static bool prog0_level(void) {
+  if (!guard_model) return false;
+  const uint32_t sel = HWREG(AON_EVENT_BASE + AON_EVENT_O_EVTOMCUSEL) & 0x3Fu;
+  if (sel == AON_EVENT_RTC_CH2) return (RTC_REG(AON_RTC_O_EVFLAGS) & AON_RTC_EVFLAGS_CH2) != 0;
+  if (sel == AON_EVENT_JTAG) return jtag_event;
+  return false;
+}
+static bool prog0_ready(void) {
+  return irq[INT_AON_PROG0].constructed && irq[INT_AON_PROG0].enabled && (irq[INT_AON_PROG0].pending || prog0_level());
+}
+/* Next channel 2 match (guard model, channel enabled). The RTC counts in steps of 2 compare units,
+   so an odd compare is passed rather than met: the match time is taken when the compare is set
+   (ch2_at for the value ch2_at_cmp), not recomputed at the match. */
+static uint64_t ch2_at = UINT64_MAX;
+static uint32_t ch2_at_cmp;
+static bool ch2_at_valid;
+static uint64_t ch2_next(void) {
+  if (!guard_model || !ch2_enabled || ch2_spent) return UINT64_MAX;
+  if (!ch2_at_valid || RTC_REG(AON_RTC_O_CH2CMP) != ch2_at_cmp) {
+    ch2_at_cmp = RTC_REG(AON_RTC_O_CH2CMP);
+    ch2_at = t_of_cmp(ch2_at_cmp);
+    ch2_at_valid = true;
+  }
+  return ch2_at;
+}
+static void ch2_fire(void) {
+  RTC_REG(AON_RTC_O_EVFLAGS) |= AON_RTC_EVFLAGS_CH2;
+  ch2_events++;
+  const uint32_t inc = RTC_REG(AON_RTC_O_CH2CMPINC);
+  if (ch2_continuous && inc) RTC_REG(AON_RTC_O_CH2CMP) += inc;  /* the hardware adds the increment */
+  else ch2_spent = true;
+}
 
 /* ---- BATMON ------------------------------------------------------------------------------------ */
 static uint32_t vdds_idle_mv = 3000, vdds_tx_mv = 3000;
@@ -182,7 +286,7 @@ void AONBatMonEnable(void) {}
 uint32_t AONBatMonBatteryVoltageGet(void) { return ((in_tx_end ? vdds_tx_mv : vdds_idle_mv) << 8) / 1000u; }
 
 /* ---- System control, power ---------------------------------------------------------------- */
-static uint32_t reset_source, uart_dep, sysresets;
+static uint32_t uart_dep, sysresets;
 static uint8_t ops[64];   /* bootloader shutdown calls, in order (enum below) */
 static unsigned nops;
 static uint32_t domains_off;
@@ -191,7 +295,10 @@ enum { OP_AON_SYNC = 1, OP_AUX_WAKE, OP_AUX_ALLOW_SLEEP, OP_AUX_POWER_OFF, OP_SH
 static void op(uint8_t o) { if (nops < sizeof ops) ops[nops++] = o; }
 
 void SysCtrlSystemReset(void) { sysresets++; host_halt(HOST_HALT_SYSRESET); }
-uint32_t SysCtrlResetSourceGet(void) { return reset_source; }
+/* RESETCTL.RESET_SRC (0 after a power-on of the model; tests set the register). */
+uint32_t SysCtrlResetSourceGet(void) {
+  return (HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_RESETCTL) & AON_SYSCTL_RESETCTL_RESET_SRC_M) >> AON_SYSCTL_RESETCTL_RESET_SRC_S;
+}
 void SysCtrlAonSync(void) { op(OP_AON_SYNC); }
 /* Power constraints the firmware holds, counted per id like the driver does; RAM state of
    the power driver, so Power_init() at every start clears them. DISALLOW_STANDBY blocks
@@ -200,7 +307,33 @@ void SysCtrlAonSync(void) { op(OP_AON_SYNC); }
 #define NCONSTRAINT 8u
 static uint32_t constraints[NCONSTRAINT];
 #define standby_constraints (constraints[PowerCC26XX_DISALLOW_STANDBY])
-int Power_init(void) { for (unsigned i = 0; i < NCONSTRAINT; ++i) constraints[i] = 0; return Power_SOK; }
+/* Power notifications (standby entry and exit), registered by the firmware. */
+#define NNOTIFY 4u
+static Power_NotifyObj *notify_obj[NNOTIFY];
+static unsigned nnotify;
+static uint32_t notify_enter, notify_awake, standbys;
+int Power_init(void) {
+  for (unsigned i = 0; i < NCONSTRAINT; ++i) constraints[i] = 0;
+  nnotify = 0;
+  return Power_SOK;
+}
+uint_fast32_t Power_getConstraintMask(void) {
+  uint32_t m = 0;
+  for (unsigned i = 0; i < NCONSTRAINT; ++i) if (constraints[i]) m |= 1u << i;
+  return m;
+}
+int_fast16_t Power_registerNotify(Power_NotifyObj *o, uint_fast16_t events, Power_NotifyFxn fxn, uintptr_t arg) {
+  if (nnotify == NNOTIFY) host_halt(HOST_HALT_MODEL);
+  o->eventTypes = events; o->notifyFxn = fxn; o->clientArg = arg;
+  notify_obj[nnotify++] = o;
+  return Power_SOK;
+}
+/* A notification that does not return Power_NOTIFYDONE would cancel the standby: a firmware bug. */
+static void notify(uint_fast16_t event) {
+  for (unsigned i = 0; i < nnotify; ++i)
+    if ((notify_obj[i]->eventTypes & event) &&
+        notify_obj[i]->notifyFxn(event, 0, notify_obj[i]->clientArg) != Power_NOTIFYDONE) host_halt(HOST_HALT_MODEL);
+}
 int Power_setDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0) uart_dep++; return Power_SOK; }
 int Power_releaseDependency(unsigned r) { if (r == PowerCC26XX_PERIPH_UART0 && uart_dep) uart_dep--; return Power_SOK; }
 int Power_setConstraint(unsigned c) { if (c < NCONSTRAINT) constraints[c]++; return Power_SOK; }
@@ -292,7 +425,11 @@ PIN_Status PIN_init(const PIN_Config c[]) {
   io_frozen = pad_sleep = false;
   return PIN_SUCCESS;
 }
-PIN_Handle PIN_open(PIN_State *s, const PIN_Config c[]) { pin_table(c); pin_handle = s; tx_pin_check(); return s; }
+static bool pin_open_fails;  /* fail_pin_open: PIN_open returns NULL (an init failure) */
+PIN_Handle PIN_open(PIN_State *s, const PIN_Config c[]) {
+  if (pin_open_fails) return NULL;
+  pin_table(c); pin_handle = s; tx_pin_check(); return s;
+}
 PIN_Status PIN_registerIntCb(PIN_Handle h, PIN_IntCb cb) { (void)h; pin_cb = cb; return PIN_SUCCESS; }
 uint_t PIN_getInputValue(PIN_Id id) { return id == BOARD_CONTACT_DIO ? contact_level() : id < NPIN ? pin[id].out : 0u; }
 PIN_Status PIN_setOutputValue(PIN_Handle h, PIN_Id id, uint_t v) {
@@ -389,7 +526,7 @@ void host_handoff(uint32_t sp, uint32_t pc) {
 
 /* ---- UART -------------------------------------------------------------------------------------- */
 static bool uart_en;
-static uint8_t uart_out[16384];
+static uint8_t uart_out[65536];
 static uint32_t uart_len, uart_bad;
 void UARTConfigSetExpClk(uint32_t b, uint32_t clk, uint32_t baud, uint32_t cfg) {
   (void)b; (void)clk; (void)baud; (void)cfg;
@@ -402,7 +539,7 @@ void UARTCharPut(uint32_t b, uint8_t c) {
   (void)b;
   if (!uart_dep || !uart_en || pin[BOARD_UART_TX_DIO].mux != IOC_PORT_MCU_UART0_TX) { uart_bad++; return; }
   if (uart_len < sizeof uart_out) uart_out[uart_len++] = c;
-  advance(87, false);  /* one character at 115200 baud */
+  run_until(t_us + 87u, false);  /* one character at 115200 baud; interrupts that come due meanwhile run */
 }
 
 /* ---- ClockP (NoRTOS, 10 us ticks) ----------------------------------------------------------- */
@@ -435,19 +572,56 @@ ClockP_Handle ClockP_construct(ClockP_Struct *s, ClockP_Fxn f, uint32_t timeout,
   return (ClockP_Handle)s;
 }
 void ClockP_setTimeout(ClockP_Handle h, uint32_t ticks) { clks[clk_of(h)].ticks = ticks; }
-/* ClockP counts on the RTC: a timeout of d LF-clock microseconds lasts d / (1 + lf_ppm 1e-6). */
-void ClockP_start(ClockP_Handle h) {
-  const unsigned i = clk_of(h);
-  clks[i].active = true;
-  clks[i].deadline = t_us + (uint64_t)clks[i].ticks * 10u * 1000000u / (uint64_t)(1000000 + lf_ppm);
-}
-void ClockP_stop(ClockP_Handle h) { clks[clk_of(h)].active = false; }
 /* The instance that is due first, or NCLK. */
 static unsigned clk_next(void) {
   unsigned best = NCLK;
   for (unsigned i = 0; i < nclk; ++i)
     if (clks[i].active && (best == NCLK || clks[i].deadline < clks[best].deadline)) best = i;
   return best;
+}
+/* The compare ClockP programs (CH0CMP) for its earliest timeout, and its mirror: a compare the
+   firmware moved, or a match dropped by clockp_drop_next, stalls ClockP (ch0_dropped) until the
+   RTC interrupt is posted. clk_latency_us: RTC interrupt -> ClockP work (the NoRTOS SWI). */
+static uint32_t ch0_mirror, clk_latency_us;
+static bool ch0_dropped, ch0_drop_next;
+static void clk_program(void) {  /* TimerP_setNextTick(): the earliest timeout's compare */
+  const unsigned i = clk_next();
+  if (i < NCLK) RTC_REG(AON_RTC_O_CH0CMP) = (uint32_t)cmp_full(clks[i].deadline);
+  ch0_mirror = RTC_REG(AON_RTC_O_CH0CMP);
+  ch0_dropped = false;
+}
+static void clk_check(void) {
+  if (RTC_REG(AON_RTC_O_CH0CMP) != ch0_mirror) { ch0_dropped = true; ch0_mirror = RTC_REG(AON_RTC_O_CH0CMP); }
+}
+/* ClockP counts on the RTC: a timeout of d LF-clock microseconds lasts d / (1 + lf_ppm 1e-6). A
+   timeout earlier than every other one reprograms the compare. */
+void ClockP_start(ClockP_Handle h) {
+  const unsigned i = clk_of(h);
+  clks[i].active = true;
+  clks[i].deadline = t_us + (uint64_t)clks[i].ticks * 10u * 1000000u / (uint64_t)(1000000 + lf_ppm);
+  if (clk_next() == i) clk_program();
+}
+void ClockP_stop(ClockP_Handle h) { clks[clk_of(h)].active = false; }
+/* 0 while the earliest timeout is overdue and not yet serviced (stalled or in its service
+   latency), else the ClockP ticks (10 us) to it. */
+uint32_t ClockP_getTicksUntilInterrupt(void) {
+  const unsigned i = clk_next();
+  if (i == NCLK) return 0x7FFFFFFFu;
+  if (clks[i].deadline <= t_us) return 0u;
+  return (uint32_t)((clks[i].deadline - t_us + 9u) / 10u);
+}
+/* When the earliest timeout is to be serviced (UINT64_MAX: stalled or none). */
+static uint64_t clk_wake(void) {
+  clk_check();
+  const unsigned i = clk_next();
+  if (i == NCLK || ch0_dropped) return UINT64_MAX;
+  return ch0_drop_next ? clks[i].deadline : clks[i].deadline + clk_latency_us;
+}
+static bool clk_deliverable(void) {
+  const uint64_t w = clk_wake();
+  if (w > t_us) return false;
+  if (ch0_drop_next) { ch0_drop_next = false; ch0_dropped = true; return false; }  /* the match is lost */
+  return true;
 }
 
 /* ---- RF driver and radio ---------------------------------------------------------------- */
@@ -474,12 +648,13 @@ static uint8_t tail_last[LINK_TAIL_LEN];  /* status tail of the last HELLO / HEA
 static uint32_t ntail;
 static uint8_t frame_buf[LINK_FRAME_MAX];  /* queue_frame(): written by the test */
 
+static uint32_t rf_powerup_us = 1000u;  /* radio power-up + XOSC_HF from sleep (set_rf_powerup) */
 void RF_Params_init(RF_Params *p) { p->nInactivityTimeout = 0; }
 RF_Handle RF_open(RF_Object *o, RF_Mode *m, RF_RadioSetup *s, RF_Params *p) { (void)m; (void)s; (void)p; rf.h = o; return o; }
 RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb, RF_EventMask mask) {
   (void)pri; (void)mask;
   if (rf.busy) return -1;
-  uint64_t t = t_us + (rf.powered ? 50u : 1000u);  /* radio power-up + XOSC_HF from sleep */
+  uint64_t t = t_us + (rf.powered ? 50u : rf_powerup_us);  /* radio power-up + XOSC_HF from sleep */
   rf.has_fs = rf.has_rx = rf.tx_pending = rf.rx_frame = false;
   for (unsigned n = 0; op_; ++n) {
     if (n == 4) host_halt(HOST_HALT_MODEL);
@@ -575,6 +750,7 @@ static void deliver_due(void) {
   if (masked || delivering) return;
   delivering = true;
   for (;;) {
+    if (prog0_level()) irq[INT_AON_PROG0].pending = true;  /* the NVIC latches a high source */
     if (nsched && sched[0].t <= t_us) {
       const bool closed = sched[0].closed;
       for (unsigned i = 1; i < nsched; ++i) sched[i - 1] = sched[i];
@@ -584,12 +760,32 @@ static void deliver_due(void) {
       cb_pending = false;
       io_event = false;  /* the PIN driver's HWI clears the IOC edge flag */
       if (pin_cb) pin_cb(pin_handle, BOARD_CONTACT_DIO);
-    } else if (clk_next() < NCLK && clks[clk_next()].deadline <= t_us) {
+    } else if (irq[INT_AON_RTC_COMB].pending) {
+      /* The RTC interrupt (posted by the guard): ClockP services what is due and programs the
+         compare again, which ends a stall. */
+      irq[INT_AON_RTC_COMB].pending = false;
+      clk_program();
+    } else if (clk_deliverable()) {
       const unsigned i = clk_next();
       clks[i].active = false;
+      RTC_REG(AON_RTC_O_EVFLAGS) &= ~AON_RTC_EVFLAGS_CH0;  /* TimerP's interrupt clears the event */
       clks[i].fn(clks[i].arg);
+      clk_program();
     } else if (rf.busy && rf_next() <= t_us) {
       rf_fire();
+    } else if (ch2_next() <= t_us) {
+      ch2_fire();
+    } else if (prog0_ready()) {
+      /* AON_PROG0 (the guard), level-triggered: it pends again while its source stays high. The
+         interrupt control state shows PendSV while a ClockP timeout waits in its service latency. */
+      irq[INT_AON_PROG0].pending = false;
+      if (t_us - storm_t > 1000u) { storm_t = t_us; storm_n = 0; }
+      if (++storm_n > 100u) host_halt(HOST_HALT_STORM);
+      prog0_calls++;
+      const unsigned c = clk_next();
+      HWREG(NVIC_INT_CTRL) = c < NCLK && !ch0_dropped && clks[c].deadline <= t_us ? NVIC_INT_CTRL_PEND_SV : 0u;
+      irq[INT_AON_PROG0].fn(irq[INT_AON_PROG0].arg);
+      HWREG(NVIC_INT_CTRL) = 0u;
     } else {
       break;
     }
@@ -601,9 +797,22 @@ static uint64_t next_event(void) {
   uint64_t next = UINT64_MAX;
   if (nsched) next = sched[0].t;
   if (cb_pending && cb_at < next) next = cb_at;
-  if (clk_next() < NCLK && clks[clk_next()].deadline < next) next = clks[clk_next()].deadline;
+  const uint64_t c = clk_wake();
+  if (c < next) next = c;
   if (rf.busy && rf_next() < next) next = rf_next();
+  const uint64_t g = ch2_next();
+  if (g < next) next = g;
+  if (irq[INT_AON_RTC_COMB].pending || prog0_ready()) next = t_us;
   return next;
+}
+
+/* The source that ends a standby sets its RTC event flag before the exit notification: the
+   ClockP compare (channel 0) or the guard (channel 2); a contact edge set channel 1 already
+   (capture). */
+static void standby_wake_flags(void) {
+  const unsigned i = clk_next();
+  if (i < NCLK && !ch0_dropped && clks[i].deadline <= t_us) RTC_REG(AON_RTC_O_EVFLAGS) |= AON_RTC_EVFLAGS_CH0;
+  if (ch2_next() <= t_us) ch2_fire();
 }
 
 /* Time passes up to `until`; with interrupts unmasked, each callback runs at its due time. */
@@ -617,11 +826,41 @@ static void run_until(uint64_t until, bool standby) {
 }
 
 /* Called with interrupts masked (IDLE_WHILE): sleeps until the next event, then lets the
-   interrupt callbacks run as the real wake-up would after the caller unmasks. */
+   interrupt callbacks run as the real wake-up would after the caller unmasks. Standby (radio
+   powered down, nothing blocks it, more than 1 ms to go, no ClockP timeout overdue) calls the
+   power notifications around it, still masked. With nothing to wake it, standby hangs (the
+   watchdog does not count there: the ClockP hang), while WFI or TI's idle mode ends in a
+   watchdog reset if the watchdog runs. A ClockP match the test drops (clockp_drop_next) does not
+   end a standby: no wake-up, no event flag. */
 void Power_idleFunc(void) {
-  const uint64_t next = next_event();
-  if (next == UINT64_MAX) host_halt(HOST_HALT_IDLE_FOREVER);
-  if (next > t_us) advance(next - t_us, !rf.powered && !standby_blocked && !standby_constraints && next - t_us > 1000u);
+  uint64_t next = next_event();
+  const bool standby = !rf.powered && !standby_blocked && !standby_constraints && next - t_us > 1000u &&
+                       ClockP_getTicksUntilInterrupt() != 0u;
+  if (next == UINT64_MAX) {
+    if (!standby) advance(10000000u, false);  /* the watchdog (reset 4 s after its last feed) halts it here */
+    host_halt(HOST_HALT_IDLE_FOREVER);
+  }
+  if (next > t_us) {
+    if (standby) {
+      notify_enter++;
+      notify(PowerCC26XX_ENTERING_STANDBY);
+      for (;;) {
+        advance(next - t_us, true);
+        if (!ch0_drop_next || clk_wake() > t_us) break;
+        ch0_drop_next = false;  /* the match is lost: the standby goes on until the next source */
+        ch0_dropped = true;
+        next = next_event();
+        if (next == UINT64_MAX) host_halt(HOST_HALT_IDLE_FOREVER);  /* the hang */
+        if (next <= t_us) break;
+      }
+      standbys++;
+      standby_wake_flags();
+      notify_awake++;
+      notify(PowerCC26XX_AWAKE_STANDBY);
+    } else {
+      advance(next - t_us, false);
+    }
+  }
   const bool was = masked;
   masked = false;
   deliver_due();
@@ -645,10 +884,24 @@ HOST_EXPORT(set_edge_latency) void h_set_edge_latency(uint32_t us) { edge_latenc
 HOST_EXPORT(set_capture_disabled) void h_set_capture_disabled(uint32_t off) { capture_disabled = off != 0; }
 HOST_EXPORT(flash_refuse) void h_flash_refuse(uint32_t addr) { flash_refuse = addr; }
 HOST_EXPORT(set_vdds) void h_set_vdds(uint32_t idle_mv, uint32_t tx_mv) { vdds_idle_mv = idle_mv; vdds_tx_mv = tx_mv; }
+HOST_EXPORT(set_rf_powerup) void h_set_rf_powerup(uint32_t us) { rf_powerup_us = us; }
 HOST_EXPORT(set_standby_blocked) void h_set_standby_blocked(uint32_t b) { standby_blocked = b != 0; }
 HOST_EXPORT(constraint) uint32_t h_constraint(uint32_t id) { return id < NCONSTRAINT ? constraints[id] : 0xFFFFFFFFu; }
 HOST_EXPORT(set_probe_id) void h_set_probe_id(uint32_t id) { HWREG(FCFG1_BASE + FCFG1_O_MAC_15_4_0) = id; }
 HOST_EXPORT(set_lf_ppm) void h_set_lf_ppm(int32_t ppm) { lf_ppm = ppm; }
+/* Guard model on (RTC channel 2 events, AON_PROG0) with the JTAG event at this level; the
+   AON_PROG0 routing starts at its reset default (the JTAG event) unless already written. */
+HOST_EXPORT(set_guard_model) void h_set_guard_model(uint32_t on, uint32_t jtag_level) {
+  guard_model = on != 0;
+  jtag_event = jtag_level != 0;
+  if (!HWREG(AON_EVENT_BASE + AON_EVENT_O_EVTOMCUSEL)) HWREG(AON_EVENT_BASE + AON_EVENT_O_EVTOMCUSEL) = 0x002B2B2Bu;
+}
+HOST_EXPORT(irq_pend) void h_irq_pend(uint32_t n) { irq[irq_index((int)n)].pending = true; }
+HOST_EXPORT(set_jtag_pd) void h_set_jtag_pd(uint32_t on) { jtag_pd = on != 0; }
+/* The next ClockP compare match is lost (a stall), until the RTC interrupt is posted. */
+HOST_EXPORT(clockp_drop_next) void h_clockp_drop_next(void) { ch0_drop_next = true; }
+HOST_EXPORT(clockp_service_latency) void h_clockp_service_latency(uint32_t us) { clk_latency_us = us; }
+HOST_EXPORT(fail_pin_open) void h_fail_pin_open(uint32_t f) { pin_open_fails = f != 0; }
 HOST_EXPORT(set_io_frozen) void h_set_io_frozen(uint32_t f) { io_frozen = f != 0; }
 HOST_EXPORT(set_pad_sleep) void h_set_pad_sleep(uint32_t f) { pad_sleep = f != 0; }
 /* DIO state: bit 0 output enabled, 1 output level, 2-3 pull (0 none, 1 up, 2 down), 4 input
@@ -738,6 +991,14 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
     case 29: return frozen_led_writes;
     case 30: return pad_sleep;
     case 31: return ntail;
+    case 32: return standbys;
+    case 33: return notify_enter;
+    case 34: return notify_awake;
+    case 35: return prog0_calls;
+    case 36: return comb_posts;
+    case 37: return ch2_events;
+    case 38: return (uint32_t)irq[INT_AON_PROG0].constructed | (uint32_t)irq[INT_AON_PROG0].enabled << 1 |
+                    (uint32_t)irq[INT_AON_PROG0].pending << 2;
     default: return 0;
   }
 }

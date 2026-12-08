@@ -2063,6 +2063,41 @@ def test_config_bounds():
         s.check_clock()
 
 
+def test_reboot_cause():
+    """The core tells the platform why it reboots (probe_reboot_cause, recorded in the probe's journal):
+    none before, RESET for the station's directive, TRIAL for an expired trial image, OTA after a
+    transfer; a RESET directive while the OTA reboot waits for a closure to end keeps OTA."""
+    s = linked_sim()
+    assert s.u('reboot_cause') == 0
+    w = send(s, dirf(pl.D_RESET, b'', 8))
+    assert s.reboot_t == w.te and s.u('reboot_cause') == 2
+    s.boot(0, reason=6)
+    assert s.u('reboot_cause') == 0  # a new boot starts without one
+    s = new_sim(image=trial_image())
+    s.boot()
+    assert s.run(200 * S) == 2 and s.reboot_t == 120 * S and s.u('reboot_cause') == 3
+    s = ota_sim()
+    s.boot(0)
+    assert s.run(20 * S, OtaStation(new_image())) == 2 and s.u('reboot_cause') == 1
+
+    class ResetDuringClosure(OtaStation):
+        """After the OK results (sent with CONTACT), a CONTACT heartbeat window gets a RESET directive."""
+        def __call__(self, sim, a):
+            if a.type == pl.HEARTBEAT and a.flags & pl.F_CONTACT and len(sim.tx(pl.OTA_RESULT)) >= 3:
+                return 600, dirf(pl.D_RESET, b'', 12), -50
+            return super().__call__(sim, a)
+
+    s = ota_sim()
+    st = ResetDuringClosure(new_image())
+    s.boot(0)
+    while s.pending().type != pl.OTA_RESULT:
+        s.step(st)
+    k = s.pending().t + 1000
+    s.edge(k, k + 12 * S)  # closed from the first OK result for 12 s: the reboot waits for the release
+    assert s.run(k + 14 * S, st) == 2 and s.reboot_t >= k + 12 * S
+    assert dir_state(s)[:3] == (12, pl.D_RESET, pl.DR_ACCEPTED) and s.u('reboot_cause') == 1
+
+
 def test_trial_directive():
     """A DIRECTIVE is a station reply: it confirms a trial image like an ACK (the station never
     sends one to a TRIAL frame; this is the second line of defence)."""
@@ -2155,10 +2190,12 @@ def main():
     test_sim_directive()
     test_directive_duplicate()
     test_trial_directive()
+    test_reboot_cause()
     print('PASS: directives: AWAKE (no sniff, HELLO every slot while unlinked, check-in at its end, AWAKE 0, range, '
           'format, SLEEP, reset, re-sent), RESET (at once with the contact open, after the release and its repeats, '
           'BUSY in OTA, one reboot), SIM (unsupported without the hook, its result otherwise), duplicates harmless, '
-          'dir_id 0 ignored, a DIRECTIVE confirms a trial like an ACK.')
+          'dir_id 0 ignored, a DIRECTIVE confirms a trial like an ACK; the reboot cause for the platform (RESET, '
+          'trial expiry, OTA, an OTA reboot kept OTA by a later RESET).')
 
 
 if __name__ == '__main__':

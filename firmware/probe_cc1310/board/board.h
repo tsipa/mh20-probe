@@ -157,6 +157,39 @@
 #define BOARD_JTAG_PD_OFF      1
 #endif
 
+/* Bench test variants (application only, one per image; never for the field). See README.md,
+   "Bench test variants".
+   BOARD_TEST_RESETS = 1: two planned test resets that prove the journal across a watchdog reset
+   and a system reset. A power-on with a cold journal only arms them; each later boot that is not
+   a power-on and finds a valid, armed journal performs the next one at 60 s, inside the debug
+   window, and records it before acting: test 1 stops feeding the watchdog, test 2 is a system
+   reset with cause "test". At most 2 test resets per arming; an invalid journal disarms; a JTAG
+   power domain that is on (debugger session) or a trial image skips and disarms them.
+   BOARD_TEST_CLOCKP_DROP = 1: fault injection for the ClockP guard: at 300 s or later, the ClockP
+   compare (RTC channel 0) of a sleep chunk is moved behind the counter, so its event never comes
+   (the signature of the hang); the guard must rescue it within 1.04 s. Only in the debug window
+   (WFI), hence the window of at least 310 s. Only a power-on with a cold journal arms it, for that
+   boot, and the journal records it as done first: if the guard fails, the watchdog reset that
+   follows does not repeat it (at most one drop per power cycle); the JTAG power domain on disarms. */
+#ifndef BOARD_TEST_RESETS
+#define BOARD_TEST_RESETS      0
+#endif
+#ifndef BOARD_TEST_CLOCKP_DROP
+#define BOARD_TEST_CLOCKP_DROP 0
+#endif
+#if BOARD_TEST_RESETS && !BOARD_UART_LOG
+#error "BOARD_TEST_RESETS needs the event log"
+#endif
+#if BOARD_TEST_RESETS && BOARD_BOOT_AWAKE_MS < 70000u
+#error "BOARD_TEST_RESETS: the tests run at 60 s inside the debug window"
+#endif
+#if BOARD_TEST_CLOCKP_DROP && BOARD_BOOT_AWAKE_MS < 310000u
+#error "BOARD_TEST_CLOCKP_DROP: the drop at 300 s must be inside the debug window"
+#endif
+#if BOARD_TEST_RESETS && BOARD_TEST_CLOCKP_DROP
+#error "one test per image"
+#endif
+
 /* ---- Timing constants ------------------------------------------------------------------ */
 #define BOARD_CPU_HZ           48000000u /* RCOSC_HF, trimmed by SetupTrimDevice() */
 /* CPUdelay(n) takes 3 cycles per count: counts for a delay in microseconds. */

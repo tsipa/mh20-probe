@@ -215,7 +215,12 @@ typedef struct {
   bool checkin;            /* this slot asks before sniff: the next unanswered window sniffs */
   bool booted;             /* no station reply since reset */
   bool awake;              /* an AWAKE directive runs until awake_end_us */
+  uint8_t reboot_cause;    /* PROBE_REBOOT_*: why reboot_pending / the trial expiry asked for the reset */
 } probe_core_t;
+
+/* Why the core calls probe_platform_t.reboot (probe_reboot_cause): the platform records it
+   before the reset (journal). The first reason that set reboot_pending stays. */
+enum { PROBE_REBOOT_NONE = 0, PROBE_REBOOT_OTA, PROBE_REBOOT_RESET, PROBE_REBOOT_TRIAL };
 
 /* Initialises the core. Reads the running image header (through plat->flash and
    id->running_slot) for fw_version, seq and the trial state (pending && !confirmed). */
@@ -240,6 +245,10 @@ uint8_t probe_cfg_state(const probe_core_t *c);
 /* An AWAKE directive runs (the platform keeps standby off, so a debugger can connect);
    *end_us = its end. */
 bool probe_awake(const probe_core_t *c, uint32_t *end_us);
+/* The reason of the reboot the core asks for (PROBE_REBOOT_*; NONE before any): an OTA that
+   finished, the station's RESET directive or the expiry of a trial image. Read by the platform
+   inside reboot(). */
+uint8_t probe_reboot_cause(const probe_core_t *c);
 
 #ifdef __cplusplus
 }

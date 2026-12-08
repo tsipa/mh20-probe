@@ -17,7 +17,8 @@ enum {
   HOST_HALT_HANDOFF,      /* bootloader jumped to an image */
   HOST_HALT_IDLE_FOREVER, /* Power_idleFunc() with no wake-up source */
   HOST_HALT_MODEL,        /* model misuse (register table full, bad RF chain) */
-  HOST_HALT_TIME_LIMIT    /* model time reached the limit set by the test (set_time_limit) */
+  HOST_HALT_TIME_LIMIT,   /* model time reached the limit set by the test (set_time_limit) */
+  HOST_HALT_STORM         /* an interrupt kept re-entering (its source never dropped): a storm */
 };
 
 /* Model time in microseconds since power-on. */

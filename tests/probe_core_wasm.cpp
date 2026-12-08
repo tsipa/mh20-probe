@@ -414,6 +414,8 @@ EXPORT(cfg_field) unsigned cfg_field(unsigned i, unsigned k) {
 }
 EXPORT(sim_calls) unsigned sim_calls() { return sim_count; }
 EXPORT(sim_last) unsigned sim_last() { return sim_arg_last; }
+// Why the core asked for the reboot (probe_reboot_cause: 0 none, 1 OTA, 2 RESET, 3 trial expiry).
+EXPORT(reboot_cause) unsigned reboot_cause() { return probe_reboot_cause(&core); }
 unsigned stat(unsigned id) {
   const unsigned v[] = {battery_reads, reboots, nprogram, nor_violations, bad_ops, (unsigned)nerase};
   return id < sizeof v / sizeof v[0] ? v[id] : 0;

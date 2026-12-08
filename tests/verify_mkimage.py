@@ -11,6 +11,11 @@ radio and contact input simulated) and checks the watchdog, the fault handler (r
 BOARD_FAULT_HALT halt loop), the bootloader's trial boot and shutdown, the contact edge
 timestamps, the battery reading under TX load, the debug UART pin, and the protocol 4 hooks (the
 AWAKE directive holding the power constraints, the SIM directive driving the contact simulator). It proves the platform logic against the model, not the TI drivers or the hardware.
+
+Section 9 checks the diagnostics: the journal in SRAM across modelled resets (states, boot count,
+raw reset registers, planned causes), the DC/DC bits cleared at the start, the stats lines and
+their timing, the post-mortem ring, the ClockP guard (period, boot race, a lost tick, service
+latency) and the bench test variants BOARD_TEST_RESETS and BOARD_TEST_CLOCKP_DROP.
 """
 from pathlib import Path
 import importlib.util
@@ -406,7 +411,7 @@ FUEL_CONFIG = wasmtime.Config()
 FUEL_CONFIG.consume_fuel = True
 FUEL_ENGINE = wasmtime.Engine(FUEL_CONFIG)
 FUEL_MODULES = {}
-HALT = dict(none=0, sysreset=1, wdt=2, deep_sleep=3, handoff=4, idle_forever=5, model=6, time_limit=7)
+HALT = dict(none=0, sysreset=1, wdt=2, deep_sleep=3, handoff=4, idle_forever=5, model=6, time_limit=7, storm=8)
 EV = dict(boot=0, wake=1, contact=2, tx_done=3, rx_frame=4, rx_timeout=5)
 WDT_HZ = 48000000 // 32
 PROBE_ID = 0x12345678
@@ -415,7 +420,8 @@ PROBE_ID = 0x12345678
 class Host:
     """One power-on of the probe: a fresh instance of the host model with the firmware."""
 
-    def __init__(self, module='probe_host', flash=None, fuel=None):
+    def __init__(self, module='probe_host', flash=None, fuel=None, noinit=None):
+        """noinit: the journal bytes (.noinit) a reset kept in SRAM, from the previous instance."""
         if fuel:
             if module not in FUEL_MODULES:
                 FUEL_MODULES[module] = wasmtime.Module.from_file(FUEL_ENGINE, str(ROOT / 'build/tests' / (module + '.wasm')))
@@ -428,7 +434,26 @@ class Host:
         if flash:
             for addr, data in flash:
                 self.ex['memory'].write(self.store, bytes(data), addr)
+        if noinit is not None:
+            assert len(noinit) == self.noinit_size()
+            self.ex['memory'].write(self.store, bytes(noinit), self.noinit_addr())
         self.set_probe_id(PROBE_ID)
+
+    def journal(self):
+        """The journal as it is in SRAM now (what a reset that keeps SRAM hands to the next boot)."""
+        return self.flash(self.noinit_addr(), self.noinit_size())
+
+    def log(self):
+        return bytes(self.uart_byte(i) for i in range(self.stat(14)))
+
+    def run_to(self, t_ms):
+        """Steps up to t_ms; returns the halt reason (HALT['none'] if it got there)."""
+        try:
+            self.app_run(t_ms, 1 << 30)
+        except (wasmtime.Trap, wasmtime.WasmtimeError) as e:
+            assert 'fuel' not in str(e)
+            return self.stat(0)
+        return HALT['none']
 
     def __getattr__(self, name):
         f = self.ex[name]
@@ -824,7 +849,8 @@ for want in (b'mode ACTIVE, not linked', b'mode TRIGGERED, not linked', b'mode R
              b', JTAG power domain on\r\n',  # banner: the model starts as after flashing
              b'debug window closed: standby allowed, JTAG power domain was on (debugger session since power-on): off'):
     assert want in log, (want, log)
-assert all(l.startswith(b'[') for l in lines) and len(lines) < 30, lines  # events only: no line per step
+# Events only, no line per step (the 8 stats lines per minute are counted apart).
+assert all(l.startswith(b'[') for l in lines) and len([l for l in lines if b'] stats ' not in l]) < 30, lines
 stamps = [float(l[1:l.index(b']')]) for l in lines]
 assert stamps == sorted(stamps), lines  # every line carries its event's time, in order
 closed = next(s for s, l in zip(stamps, lines) if b'debug window closed' in l)
@@ -992,3 +1018,644 @@ assert trig and SIM_PAUSE_US - 150000 <= trig[0] - t3 <= SIM_PAUSE_US + 200000 a
 print('PASS: SIM directive with the contact simulator: stop releases the contact and no touch follows (also past the '
       '15 s first touch), an unknown scenario is RANGE, select 3 and resume start touches after the 3 s pause; the '
       'tail carries the result and the SIM flag.')
+
+
+# ---- 9. Journal, reset diagnostics, stats, post-mortem ring, ClockP guard, bench test variants ------
+# The journal (app/main.c, .noinit at 0x20003000 on the target) is a variable of the host build; a
+# reset that keeps SRAM is modelled by handing its bytes to the next instance (Host(noinit=...)),
+# with the reset source in AON_SYSCTL RESETCTL.
+HOST_J = (('probe_host_tr', ['BOARD_TEST_RESETS=1']),
+          ('probe_host_drop', ['BOARD_TEST_CLOCKP_DROP=1', 'BOARD_BOOT_AWAKE_MS=2147483u']))
+HOST_MODULES.update({name: wasmtime.Module.from_file(engine, str(build_host(name, defs))) for name, defs in HOST_J})
+
+RESETCTL, PWRCTL, CTL1, WARMRESET = 0x40090004, 0x40090000, 0x40091024, 0x40082110
+EVFLAGS, CH2CMPINC, EVTOMCUSEL, MCUWUSEL = 0x40092004, 0x40092024, 0x40093008, 0x40093000
+INT_AON_PROG0 = 45
+JNL_MAGIC, JNL_SIZE = 0x4C4E524A, 1096
+JNL_HDR = ('magic', 'magic_inv', 'layout', 'size', 'boot', 'fw_version', 'up_s', 'cause', 'prev_cause', 'test_state',
+           'test_count', 'detail', 'prev_up_s', 'resetctl', 'ctl1', 'warmreset', 'pwrctl_boot', 'rtc_boot',
+           'evflags_boot', 'dcdc0', 'dcdc1', 'crc')
+JNL_HDR_FMT = '<IIHHIII4B11I'
+PM_FIELDS = ('seq', 'rtc', 'ch0cmp', 'a', 'b', 'c', 'kind', 'evf', 'pwr', 'vdds', 'chk')
+PM_FMT = '<6I4BI'
+PM_KIND = dict(boot=1, sleep=2, stby=3, rescue=4, due=5, reset=6, drop=7)
+JNL = dict(cold=0, lost=1, valid=2, valid_por=3)
+CAUSE = dict(none=0, ota=1, station_reset=2, trial=3, init_fail=4, wdt_test=5, test=6, reboot=7)
+SEC = 65536  # RTC compare units per second
+assert struct.calcsize(JNL_HDR_FMT) == 72 and struct.calcsize(PM_FMT) == 32
+
+
+def jnl_header(b):
+    return dict(zip(JNL_HDR, struct.unpack_from(JNL_HDR_FMT, b, 0)))
+
+
+def jnl_valid(b):
+    h = jnl_header(b)
+    return ((h['magic'], h['magic_inv'], h['layout'], h['size']) == (JNL_MAGIC, ~JNL_MAGIC & 0xFFFFFFFF, 1, JNL_SIZE) and
+            h['crc'] == zlib.crc32(bytes(b[:68])) & 0xFFFFFFFF)
+
+
+def pm_chk(r):
+    return ~(r['seq'] ^ r['rtc'] ^ r['ch0cmp'] ^ r['a'] ^ r['b'] ^ r['c'] ^
+             (r['kind'] | r['evf'] << 8 | r['pwr'] << 16 | r['vdds'] << 24) ^ 0x504D5231) & 0xFFFFFFFF
+
+
+def pm_records(b):
+    """The intact post-mortem records, oldest first."""
+    recs = [dict(zip(PM_FIELDS, struct.unpack_from(PM_FMT, b, 72 + 32 * i))) for i in range(32)]
+    return sorted((r for i, r in enumerate(recs) if r['seq'] and r['seq'] % 32 == i and r['chk'] == pm_chk(r)),
+                  key=lambda r: r['seq'])
+
+
+def boot_host(module='probe_host', noinit=None, src=0, image=None, jtag=None, guard=None, regs=(), pre_us=0, vdds=None):
+    """One boot: a fresh instance with the journal a reset kept (noinit), reset source src, extra
+    registers, the JTAG power domain, the guard model (JTAG event level) and the battery (idle, TX
+    mV) set; then app_init."""
+    h = Host(module, flash=[(mk.SLOT_BASE[0], image or factory_a)], noinit=noinit)
+    h.set_reg(RESETCTL, src << 1)
+    for addr, v in regs:
+        h.set_reg(addr, v)
+    if jtag is not None:
+        h.set_jtag_pd(jtag)
+    if guard is not None:
+        h.set_guard_model(1, guard)
+    if vdds is not None:
+        h.set_vdds(*vdds)
+    while pre_us > 0:  # the RTC kept running since the previous boot
+        h.busy(min(pre_us, 4000000000))
+        pre_us -= min(pre_us, 4000000000)
+    h.app_init()
+    return h
+
+
+def t16(v):
+    """An RTC compare value (16.16 s) as the log prints it (log_t16)."""
+    return b'%d.%03d' % (v >> 16, ((v & 0xFFFF) * 1000) >> 16)
+
+
+def jnl_with(b, **fields):
+    """The journal b with header fields changed and its CRC made valid again."""
+    hd = jnl_header(b)
+    hd.update(fields)
+    out = bytearray(b)
+    struct.pack_into(JNL_HDR_FMT, out, 0, *[hd[k] for k in JNL_HDR])
+    struct.pack_into('<I', out, 68, zlib.crc32(bytes(out[:68])) & 0xFFFFFFFF)
+    return bytes(out)
+
+
+def run_collect(h, t_end_ms, kinds, step_ms=1000, until=None):
+    """Runs to t_end_ms in steps short enough that the 32-record ring cannot move past a record,
+    collecting the records of these kinds (by seq). until(h): stop early once it is true.
+    Returns (records oldest first, the journal at the end)."""
+    got = {}
+    t = h.time_us() // 1000
+    while t < t_end_ms:
+        t = min(t + step_ms, t_end_ms)
+        assert h.run_to(t) == HALT['none']
+        for r in pm_records(h.journal()):
+            if r['kind'] in kinds:
+                got[r['seq']] = r
+        if until and until(h):
+            break
+    return [got[s] for s in sorted(got)], h.journal()
+
+
+def lines_of(log, key):
+    return [l for l in log.split(b'\r\n') if key in l]
+
+
+def line_of(log, key):
+    """The one line containing key, without its time stamp."""
+    m = lines_of(log, key)
+    assert len(m) == 1, (key, m, log[-3000:])
+    return m[0][m[0].index(b'] ') + 2:]
+
+
+def expect_reset(h, fn, *args):
+    try:
+        fn(*args)
+    except (wasmtime.Trap, wasmtime.WasmtimeError):
+        return h.stat(0)
+    raise AssertionError('no reset')
+
+
+trial_a = with_state(img[0], seq=2, pending=0)  # pending, not confirmed: a trial image
+
+# -- J1: journal states and the boot counter --
+h = boot_host()
+log = h.log()
+assert line_of(log, b'journal: ') == b'journal: cold boot=1' and h.app_stat(13) == JNL['cold'], log
+assert line_of(log, b'post-mortem') == b'post-mortem: none (journal cold)'
+j1 = h.journal()
+hd = jnl_header(j1)
+assert jnl_valid(j1) and (hd['boot'], hd['fw_version'], hd['cause'], hd['up_s']) == (1, 42, 0, 0), hd
+recs = pm_records(j1)
+assert len(recs) == 1 and recs[0]['seq'] == 1 and recs[0]['kind'] == PM_KIND['boot'] and recs[0]['c'] == 1, recs
+h = boot_host(noinit=j1, src=1)  # pin reset: SRAM kept
+log = h.log()
+assert line_of(log, b'journal: ') == b'journal: valid boot=2 prev_cause=none prev_up>=0 (unplanned)', log
+assert line_of(log, b'post-mortem: ') == b'post-mortem: 1 records, seq 1..1'
+assert line_of(log, b'] pm 1 ') == b'pm 1 boot t=0.000 resetctl=0x00000000 rtc_start=0.000 boot=1 jnl=cold'
+j2 = h.journal()
+assert jnl_header(j2)['boot'] == 2 and [r['seq'] for r in pm_records(j2)] == [1, 2] and h.app_stat(13) == JNL['valid']
+garbage = bytes(random.Random(3).getrandbits(8) for _ in range(JNL_SIZE))
+h = boot_host(noinit=garbage, src=1)  # SRAM not kept
+assert line_of(h.log(), b'journal: ') == b'journal: lost boot=1' and jnl_header(h.journal())['boot'] == 1
+assert line_of(h.log(), b'post-mortem') == b'post-mortem: none (journal lost)'
+h = boot_host(noinit=j2, src=0)  # a power-on that kept SRAM (short power cut)
+assert line_of(h.log(), b'journal: ') == b'journal: valid-por boot=3 prev_cause=none prev_up>=0'
+bad = bytearray(j2)
+bad[13] ^= 1  # the boot count changes: the CRC no longer matches
+h = boot_host(noinit=bytes(bad), src=1)
+assert line_of(h.log(), b'journal: ') == b'journal: lost boot=1'
+other = bytearray(j2)  # a journal of another layout, with a valid CRC
+struct.pack_into('<H', other, 8, 2)
+struct.pack_into('<I', other, 68, zlib.crc32(bytes(other[:68])) & 0xFFFFFFFF)
+h = boot_host(noinit=bytes(other), src=1)
+assert line_of(h.log(), b'journal: ') == b'journal: lost boot=1 (other layout 2)'
+print('PASS: journal: cold at power-on, valid across a reset that keeps SRAM (boot count, previous boot printed), lost '
+      'with SRAM garbage, a corrupt CRC or another layout (named), valid-por after a power-on that kept it.')
+
+# -- J2: raw reset registers verbatim; the existing banner lines unchanged --
+h = boot_host(src=6, regs=((RESETCTL, 0x0000300C), (CTL1, 0x5), (WARMRESET, 0x4)), pre_us=1234567)
+ls = [l[l.index(b'] ') + 2:] for l in h.log().split(b'\r\n') if l]
+assert ls[0] == b'mh20 probe boot: fw 0000002a, slot A, reset: system reset, id 12345678', ls
+assert ls[1].startswith(b'vdds 3000 mV, chip id ') and ls[1].endswith(b', JTAG power domain on'), ls
+assert ls[2] == b'debug window: no standby for 120 s, a debugger can connect without RST', ls
+assert ls[3] == b'reset: src=6 resetctl=0x0000300c ctl1=0x00000005 warmreset=0x00000004 rtc_start=1.234', ls
+assert ls[4] == b'power: pwrctl_boot=0x00000000 pwrctl=0x00000000 jtag_pd=1', ls
+assert ls[5] == b'journal: lost boot=1' and ls[6].startswith(b'opts: ') and ls[7] == b'post-mortem: none (journal lost)', ls
+hd = jnl_header(h.journal())
+assert (hd['resetctl'], hd['ctl1'], hd['warmreset']) == (0x300C, 5, 4) and abs(hd['rtc_boot'] / SEC - 1.2346) < 0.001, hd
+print('PASS: reset diagnostics: RESETCTL, AON_WUC CTL1, PRCM WARMRESET and the RTC of the previous boot printed raw '
+      'and kept in the journal, after the unchanged banner lines.')
+
+# -- J3: planned reset causes and what the reset source says about them --
+h = boot_host()
+assert expect_reset(h, deliver, h, 1, pl.D_RESET) == HALT['sysreset']
+j = h.journal()
+hd = jnl_header(j)
+assert jnl_valid(j) and (hd['cause'], hd['detail']) == (CAUSE['station_reset'], 2), hd
+assert lines_of(h.log(), b'] reboot with the JTAG power domain on')  # the reboot warning stays
+g = boot_host(noinit=j, src=6)
+log = g.log()
+assert re.fullmatch(rb'journal: valid boot=2 prev_cause=station-reset prev_up=\d', line_of(log, b'journal: ')), log
+assert re.search(rb'\] pm \d+ reset t=[\d.]+ cause=station-reset detail=2 up=\d\r\n', log), log
+g = boot_host(noinit=j, src=1)  # planned, but a pin reset (or the watchdog) came first
+assert line_of(g.log(), b'journal: ').endswith(b' (planned reset did not complete: src 1)')
+h = boot_host(image=trial_a)  # a trial image without a station: reset at 120 s
+assert h.run_to(130000) == HALT['sysreset']
+hd = jnl_header(h.journal())
+assert (hd['cause'], hd['detail'], hd['up_s']) == (CAUSE['trial'], 3, 120), hd
+g = boot_host(noinit=h.journal(), src=6)
+assert line_of(g.log(), b'journal: ') == b'journal: valid boot=2 prev_cause=trial-expiry prev_up=120'
+g = boot_host(noinit=j1, src=6)  # system reset without a planned cause
+assert line_of(g.log(), b'journal: ') == b'journal: valid boot=2 prev_cause=none prev_up>=0 (unplanned: fault handler or debugger)'
+# The core's other reboot reasons, through plat_reboot() as the core calls it: the reboot after an
+# OTA update, and a reboot without a reason (not expected; recorded as "reboot").
+for why, cause, name in ((1, CAUSE['ota'], b'ota'), (0, CAUSE['reboot'], b'reboot')):
+    h = boot_host()
+    assert h.run_to(2000) == HALT['none'] and h.time_us() < 2200000  # HELLO slots of the first 3 s
+    assert expect_reset(h, h.reboot_with, why) == HALT['sysreset']
+    hd = jnl_header(h.journal())
+    assert jnl_valid(h.journal()) and (hd['cause'], hd['detail'], hd['up_s']) == (cause, why, 2), (why, hd)
+    log = boot_host(noinit=h.journal(), src=6).log()
+    assert line_of(log, b'journal: ') == b'journal: valid boot=2 prev_cause=' + name + b' prev_up=2', log
+    assert re.search(rb'\] pm \d+ reset t=2\.\d{3} cause=' + name + rb' detail=%d up=2\r\n' % why, log), log
+# -- J4: an init failure (PIN_open) is a planned reset too --
+h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+h.fail_pin_open(1)
+assert h.halts('app_init') == HALT['sysreset']
+hd = jnl_header(h.journal())
+assert (hd['cause'], hd['detail']) == (CAUSE['init_fail'], 2), hd
+g = boot_host(noinit=h.journal(), src=6)
+log = g.log()
+assert line_of(log, b'journal: ') == b'journal: valid boot=2 prev_cause=init-fail prev_up=0', log
+assert re.search(rb'\] pm 2 reset t=0\.000 cause=init-fail detail=2 up=0\r\n', log), log
+print('PASS: planned resets: the station\'s RESET (station-reset, with the JTAG warning), a trial expiry at 120 s '
+      '(trial-expiry, prev_up=120), the reboot after an OTA update (ota), a core reboot without a reason (reboot) and '
+      'an init failure (init-fail, detail 2) are recorded before the reset and printed at the next boot; a planned '
+      'cause with the wrong reset source and a system reset without one are flagged.')
+
+# -- F2b: the DC/DC bits are cleared at the start --
+h = boot_host(regs=((PWRCTL, 7),))
+assert h.reg(PWRCTL) == 2 and jnl_header(h.journal())['pwrctl_boot'] == 7
+assert line_of(h.log(), b'power: ') == b'power: pwrctl_boot=0x00000007 pwrctl=0x00000002 jtag_pd=1 (DC/DC bits cleared)'
+assert h.run_to(70000) == HALT['none']
+assert re.fullmatch(rb'stats idle=0 wfi=\d+ pwrctl=0x00000002', line_of(h.log(), b'] stats idle=')), h.log()[-2000:]
+print('PASS: PWRCTL 0x7 at the start: DCDC_ACTIVE and DCDC_EN cleared, EXT_REG_MODE kept (0x2), logged in the banner '
+      'and the stats.')
+
+# -- S1: stats lines every minute, counts per interval --
+STATS_KEYS = (b'stats up=', b'stats stby=', b'stats idle=', b'stats wake_t=', b'stats sw_guard=', b'stats rescue=',
+              b'stats rf_post=', b'stats rf_guard=', b'stats vdds_min=')
+STATS_MAX = 62  # characters per line without its CRLF: 64 on the wire, about 5.6 ms
+
+
+def stats_snapshots(log):
+    """[(time, {name: value}, lines)] per snapshot, in order."""
+    groups = {}
+    for l in lines_of(log, b'] stats '):
+        groups.setdefault(l[1:l.index(b']')], []).append(l)
+    out = []
+    for t, ls in sorted(groups.items(), key=lambda kv: float(kv[0])):
+        assert [l[l.index(b'] ') + 2:].split(b'=')[0] + b'=' for l in ls] == list(STATS_KEYS), ls
+        assert all(len(l) <= STATS_MAX for l in ls), ls
+        out.append((float(t), {k.decode(): v.decode() for k, v in re.findall(rb'(\w+)=(\S+)', b' '.join(ls))}, ls))
+    return out
+
+
+# No station: HELLOs in the first 3 s, then sniff (an RX every 60 s, no TX); every TX sags the cell to
+# 2500 mV. The sniff RX at 123 s starts the radio in 1.6 ms instead of 1 ms. At about 243 s a WAKE and
+# an AWAKE 300 s: a HELLO every slot, standby held off.
+h = boot_host(vdds=(3000, 2500))
+assert h.run_to(100000) == HALT['none']
+h.set_rf_powerup(1600)
+assert h.run_to(150000) == HALT['none']
+h.set_rf_powerup(1000)
+assert h.run_to(200000) == HALT['none']
+h.queue_wake(0)
+while h.mode() == 0:
+    h.app_step()
+assert deliver(h, 1, pl.D_AWAKE, bytes([30]))[1] == pl.D_AWAKE << 4 | pl.DR_APPLIED
+assert h.run_to(600000) == HALT['none']
+snaps = stats_snapshots(h.log())
+ts = [t for t, _, _ in snaps]  # at the first sleep with room after each minute (sniff: 63 s, 123 s, ...; AWAKE: 300 s, ...)
+assert len(ts) >= 9 and all(0 <= t - 60 * (i + 1) < 5 for i, t in enumerate(ts)), ts
+v = dict((round(t / 60), v) for t, v, _ in snaps)
+assert (v[1]['up'], v[1]['boot'], v[1]['jnl'], v[1]['skip'], v[1]['stby'], v[1]['stby_ms'], v[1]['idle'],
+        v[1]['jtag_pd'], v[1]['rescue'], v[1]['stack'], v[1]['vdds_min']) == (
+    str(int(ts[0])), '1', 'cold', '0', '0', '0', '0', '1', '0', '512/2048', '2500'), v[1]
+assert int(v[1]['wfi']) > 0 and int(v[1]['wake_t']) > 0 and 1000 <= int(v[1]['fs_max']) < 1600, v[1]
+for m in range(2, 5):  # sniff (the window ends at 120 s): standby; no TX, so the minimum is the idle reading
+    assert int(v[m]['stby']) >= 1 and v[m]['sw_rtc'] == v[m]['stby'] and v[m]['jtag_pd'] == '0', (m, v[m])
+    assert v[m]['vdds_min'] == ('3000' if m < 4 else '2500'), (m, v[m])  # 4: the HELLO after the WAKE
+    assert int(v[m]['stby_max']) <= int(v[m]['stby_ms']), (m, v[m])
+assert 2500 <= int(v[2]['stby_ms']) <= 3500 and int(v[2]['fs_max']) >= 1600, v[2]  # 120..123 s; the slow start
+assert all(59000 <= int(v[m]['stby_ms']) <= 61000 for m in (3, 4)), (v[3], v[4])  # per interval, not a total
+assert 1000 <= int(v[3]['fs_max']) < 1600, v[3]  # the slow start of the minute before is not carried over
+for m in range(5, 9):  # the AWAKE: a HELLO every slot (TX: 2500 mV); standby held off
+    assert v[m]['vdds_min'] == '2500' and int(v[m]['stby_max']) < 1000, (m, v[m])  # not the 60 s of minute 4
+    assert 550 <= int(v[m]['wake_t']) <= 610 and int(v[m]['wfi']) >= int(v[m]['wake_t']), (m, v[m])
+    assert m == 5 or (v[m]['stby'], v[m]['stby_ms'], v[m]['stby_max']) == ('0', '0', '0'), (m, v[m])
+for m, x in v.items():
+    assert int(x['up']) == int(ts[m - 1]) and x['rescue'] == '0' and x['stack'] == '512/2048', (m, x)
+    assert all(x[k] == '0' for k in ('rf_post', 'rf_fs', 'rf_guard', 'rf_retry', 'tx_late', 'skip', 'idle')), (m, x)
+assert sum(int(x['stby']) for x in v.values()) <= h.app_stat(0)  # the intervals add up to the total
+assert h.app_stat(0) == h.stat(32) == h.stat(33) == h.stat(34) > 0  # one notify pair per model standby
+print('PASS: stats: 9 lines of at most %d characters at every minute, counts per interval: in the window stby=0 '
+      'idle=0 jtag_pd=1, then standbys (all woken by ClockP, about 60000 ms per sniff minute) and jtag_pd=0; '
+      'stby_max, fs_max and vdds_min restart every minute (a slow radio start and TX sags do not stick); none in an '
+      'AWAKE; stack=512/2048, no rescue, no radio error.' % STATS_MAX)
+
+# -- S2: the stats never move a slot or hold up a touch more than one line --
+
+
+def awake_probe():
+    """Bring-up build with AWAKE 300 s: linked by the directive, unlinked after 30 s (a HELLO every slot)."""
+    a = boot_host()
+    deliver(a, 1, pl.D_AWAKE, bytes([30]))
+    return a
+
+
+h = awake_probe()
+assert h.run_to(130000) == HALT['none']
+hello = [h.tx_time(i) for i in range(h.stat(2)) if h.tx_type(i) == 0x01]
+for mark in (60e6, 120e6):
+    near = [t for t in hello if mark - 2e6 <= t <= mark + 3e6]
+    gaps = [b - a for a, b in zip(near, near[1:])]
+    assert len(gaps) >= 45 and all(abs(g - 100000) <= 2 * RTC_TICK for g in gaps), (mark, gaps)
+t_snap = int(float(lines_of(h.log(), b'] stats up=')[0][1:].split(b']')[0]) * 1e6)
+delays = []
+for d in range(-4000, 48001, 2500):
+    g = awake_probe()
+    te = t_snap + d
+    g.contact_at(te, 1)
+    g.contact_at(te + 30000, 0)
+    assert g.run_to(te // 1000 + 400) == HALT['none']
+    tr = [g.tx_time(i) for i in range(g.stat(2)) if g.tx_type(i) == 0x03 and g.tx_time(i) >= te]
+    delays.append(tr[0] - te)
+assert max(delays) <= 2600 + 320 + 5600 and max(delays) > 3600, delays
+print('PASS: stats print: unlinked HELLO slots stay on the 100 ms grid across the 60 s and 120 s marks; a touch during '
+      'the printing waits for at most one line (first TRIGGERED %d..%d us after the edge, 21 edges across the window).'
+      % (min(delays), max(delays)))
+
+# -- S4: the lines stay short however long the probe runs --
+# 46 days of uptime (7-digit stamps), boot 999999, the totals preloaded with 5000000 (the standby time
+# past the 32-bit wrap of its milliseconds), rescue and skip 99999; then an AWAKE (a HELLO every slot,
+# the busiest minutes) and sniff minutes.
+h = boot_host(noinit=jnl_with(j2, boot=999998), src=1, pre_us=4000000 * 10**6)
+h.stats_preload(5000000, 99999)
+deliver(h, 1, pl.D_AWAKE, bytes([30]))
+t0 = h.time_us() / 1e6
+assert h.run_to(int(t0 * 1000) + 545000) == HALT['none']
+snaps = stats_snapshots(h.log())  # every line at most STATS_MAX characters
+assert len(snaps) >= 9 and all(len(b'%d' % t) == 7 for t, _, _ in snaps), [t for t, _, _ in snaps]
+assert all((x['boot'], x['rescue'], x['skip']) == ('999999', '99999', '99999') for _, x, _ in snaps), snaps[0]
+awake = [x for t, x, _ in snaps if t0 + 70 < t < t0 + 290]
+assert len(awake) >= 3 and all(550 <= int(x['wake_t']) <= 610 and x['stby'] == '0' for x in awake), awake
+sniff = [x for t, x, _ in snaps if t > t0 + 400]  # the AWAKE ends at 300 s: a check-in, then sniff
+assert len(sniff) >= 2 and all(59000 <= int(x['stby_ms']) <= 61000 and int(x['stby']) <= 2 for x in sniff), sniff
+longest = max(len(l) for _, _, ls in snaps for l in ls)
+print('PASS: stats width: at %d s of uptime with boot 999999 and totals of 5000000 (standby past the 32-bit '
+      'millisecond wrap) the lines carry the counts of the interval (about 600 sleeps per AWAKE minute, 60000 ms of '
+      'standby per sniff minute); longest line %d characters (at most %d).' % (t0, longest, STATS_MAX))
+
+# -- S5: more recorded lines than one sleep can print: the rest waits for the next sleeps --
+h = awake_probe()
+assert h.run_to(40000) == HALT['none']  # unlinked since 30 s: a HELLO every slot
+t_push, n_log = h.time_us(), h.stat(14)
+h.log_events(40)  # about 6 ms each: 13 fit in a 95 ms sleep before the 12 ms margin
+counts = []
+while h.time_us() < t_push + 1500000:
+    h.app_step()
+    counts.append(len(lines_of(h.log()[n_log:], b'] test event, ')))
+ev = lines_of(h.log()[n_log:], b'] test event, ')
+assert [int(l[-8:], 16) for l in ev] == list(range(40)), ev  # all of them, in order
+assert all(abs(float(l[1:l.index(b']')]) - t_push / 1e6) < 0.002 for l in ev), ev[:2]  # stamped when recorded
+partial = sorted({c for c in counts if 0 < c < 40})
+assert len(partial) >= 2, counts  # printed over at least three sleeps
+hello = [h.tx_time(i) for i in range(h.stat(2)) if h.tx_type(i) == 0x01 and t_push - 500000 <= h.tx_time(i) <= t_push + 1500000]
+gaps = [b - a for a, b in zip(hello, hello[1:])]
+assert len(gaps) >= 18 and all(abs(g - 100000) <= 2 * RTC_TICK for g in gaps), gaps
+print('PASS: 40 recorded lines at once: each sleep prints until 12 ms before its end (%s of 40 after the first '
+      'sleeps), the rest follows in order with the time they were recorded; the HELLO slots stay on the 100 ms grid.'
+      % '/'.join(str(c) for c in partial))
+
+# -- S3: the field build: no UART, the journal and the ring are kept anyway --
+q = boot_host('probe_host_prod')
+assert q.run_to(200000) == HALT['none'] and q.stat(14) == 0
+j = q.journal()
+hd = jnl_header(j)
+recs = pm_records(j)
+assert jnl_valid(j) and 180 <= hd['up_s'] <= 200 and hd['boot'] == 1, hd
+assert len(recs) >= 8 and {PM_KIND['sleep'], PM_KIND['stby']} <= {r['kind'] for r in recs}, recs
+print('PASS: field build (BOARD_BRINGUP=0): no UART byte; the journal uptime updated every minute and the ring written.')
+
+# -- R1, R2: standby records, a hang in standby, a corrupt record --
+h = boot_host()
+assert h.run_to(300000) == HALT['none']
+stby = [r for r in pm_records(h.journal()) if r['kind'] == PM_KIND['stby']]
+assert stby and all(r['evf'] & 0x80 and r['b'] != 0xFFFFFFFF and 0 < (r['b'] - r['rtc']) & 0xFFFFFFFF < 61 * SEC
+                    for r in stby), stby
+assert h.app_stat(0) == h.stat(32) > 0
+h = boot_host()
+h.set_time_limit(250000)  # the model stops in the middle of the sniff standby that started at 244 s
+assert h.run_to(300000) == HALT['time_limit']
+j = h.journal()
+recs = pm_records(j)
+assert recs[-1]['kind'] == PM_KIND['stby'] and not recs[-1]['evf'] & 0x80, recs[-1]
+assert recs[-2]['kind'] == PM_KIND['sleep'] and not recs[-2]['evf'] & 0x80, recs[-2]
+g = boot_host(noinit=j, src=1)
+log = g.log()
+assert re.search(rb'\] pm %d stby t=24\d\.\d{3} cmp=[\d.]+ wusel=0x[0-9a-f]{8} out=open evf=\d/- rech=0x[0-9a-f]{8} '
+                 rb'pwr=0x[0-9a-f]{2} vdds=3000\r\n' % recs[-1]['seq'], log), log[-2000:]
+assert re.search(rb'\] pm %d sleep t=24\d\.\d{3} plan=\d+ end=open cmp=' % recs[-2]['seq'], log)
+assert re.search(rb'\] pm \d+ sleep t=[\d.]+ plan=\d+ end=[\d.]+ timer chunks=\d+ cmp=[\d.]+ evf=\d/\d pwr=0x', log)
+n_pm = len(lines_of(log, b'] pm '))
+# The new boot's BOOT record takes the oldest slot before the print: 31 of a full ring are printed.
+assert len(recs) == 32 and n_pm == 31 and line_of(log, b'post-mortem: ') == (
+    b'post-mortem: 31 records, seq %d..%d' % (recs[1]['seq'], recs[-1]['seq'])), (len(recs), n_pm)
+victim = recs[-3]
+bad = bytearray(j)
+bad[72 + 32 * (victim['seq'] % 32) + 12] ^= 0x40  # its a word
+g = boot_host(noinit=bytes(bad), src=1)
+log = g.log()
+assert not lines_of(log, b'] pm %d ' % victim['seq']) and len(lines_of(log, b'] pm ')) == n_pm - 1, log[-3000:]
+# A standby whose exit never came, closed by the next entry (written as the notification does).
+stb = dict(recs[-1], b=0xFFFFFFFF, c=0, evf=recs[-1]['evf'] | 0x80 | 0x10)
+stb['chk'] = pm_chk(stb)
+ab = bytearray(j)
+struct.pack_into(PM_FMT, ab, 72 + 32 * (stb['seq'] % 32), *[stb[k] for k in PM_FIELDS])
+log = boot_host(noinit=bytes(ab), src=1).log()
+assert re.search(rb'\] pm %d stby t=%s cmp=%s wusel=0x%08x out=aborted evf=%d/1 rech=0x00000000 pwr=0x%02x vdds=3000\r\n'
+                 % (stb['seq'], t16(stb['rtc']), t16(stb['ch0cmp']), stb['a'], stb['evf'] & 7, stb['pwr']), log), log[-2000:]
+print('PASS: post-mortem ring: one closed record per standby (as many as the model\'s standbys); a hang in standby '
+      'leaves the standby and its sleep open, printed at the next boot (%d of the 32 records: the new boot record takes '
+      'the oldest slot); a standby closed by the next entry prints out=aborted; a corrupt record is skipped.' % n_pm)
+
+# -- G1..G4: the ClockP guard --
+h = boot_host(guard=0)
+assert h.run_to(600000) == HALT['none']
+assert h.reg(CH2CMPINC) == 67961 and h.reg(EVTOMCUSEL) & 0x3F == 37 and h.reg(MCUWUSEL) >> 16 & 0x3F == 37
+calls = h.app_stat(11)  # one call per period since the start (the run ends in a sniff sleep, past 600 s)
+assert abs(calls - h.time_us() / (67961e6 / SEC)) <= 1.5 and calls == h.stat(35), (calls, h.time_us(), h.stat(35))
+assert h.app_stat(9) == 0 and h.app_stat(6) > 400, (h.app_stat(9), h.app_stat(6))  # no rescue; most wake standby
+assert stats_snapshots(h.log())[-1][1]['rescue'] == '0'
+# Boot race: the routing and channel 2 survive a warm reset (stale event flag), or AON_PROG0 carries
+# its reset default (the JTAG event, high), and its pending bit latched since the reset.
+for sel, flags, jtag in ((0x002B2B25, 0x10000, 0), (0x002B2B2B, 0, 1)):
+    h = Host(flash=[(mk.SLOT_BASE[0], factory_a)])
+    h.set_guard_model(1, jtag)
+    h.set_reg(EVTOMCUSEL, sel)
+    h.set_reg(EVFLAGS, flags)
+    h.irq_pend(INT_AON_PROG0)
+    h.app_init()
+    assert h.app_stat(11) == 0 and h.stat(35) == 0 and h.stat(38) == 3, (sel, h.app_stat(11), h.stat(38))
+    assert jnl_header(h.journal())['evflags_boot'] == flags
+    assert h.run_to(2900) == HALT['none'] and h.time_us() < 3000000 and h.app_stat(11) == 2 and h.app_stat(9) == 0, \
+        (sel, h.time_us(), h.app_stat(11))  # then the guard runs normally (HELLOs until 3 s)
+# A ClockP tick that never comes (the hang): rescued within one guard period, no reset.
+
+
+def rescue_line_ok(log, r):
+    """The rescue's event line and its post-mortem record line as printed at the next boot."""
+    ms = r['a'] * 1000 >> 16
+    return (lines_of(log, b'] clockp rescue: overdue %d ms' % ms) and
+            re.search(rb'\] pm %d rescue t=%s cmp=%s overdue=%d evf=%d icsr=0x%08x n=%d\r\n'
+                      % (r['seq'], t16(r['rtc']), t16(r['ch0cmp']), ms, r['evf'] & 7, r['b'], r['c']), log))
+
+
+h = boot_host(guard=0)
+assert h.run_to(200000) == HALT['none']
+h.clockp_drop_next()  # the next tick is the end of the sniff sleep at 244 s
+assert h.run_to(246000) == HALT['none'] and h.app_stat(9) == 1
+j_rescue = h.journal()
+rescue = [r for r in pm_records(j_rescue) if r['kind'] == PM_KIND['rescue']]
+assert len(rescue) == 1 and 131 < rescue[0]['a'] <= int(1.04 * SEC) and rescue[0]['c'] == 1, rescue
+assert rescue[0]['rtc'] - rescue[0]['ch0cmp'] == rescue[0]['a']
+# The event flags as the guard found them, before it cleared anything: its own channel 2 event, and
+# no channel 0 event (the stall signature: the compare passed without one).
+assert rescue[0]['evf'] & 4 and not rescue[0]['evf'] & 1, rescue
+assert h.run_to(400000) == HALT['none'] and h.app_stat(9) == 1 and h.wdt(8) == 0
+log = h.log() + boot_host(noinit=j_rescue, src=1).log()
+assert rescue_line_ok(log, rescue[0]), log[-3000:]
+# A tick merely in service (1.5 ms from the RTC interrupt to ClockP's work) is "due", never a rescue.
+# The guard meets that 1.5 ms window about once in 100 s: the records are collected as the run goes.
+h = boot_host(guard=0)
+h.clockp_service_latency(1500)
+deliver(h, 1, pl.D_AWAKE, bytes([30]))  # a HELLO every slot: a ClockP tick every 100 ms
+due, j_due = run_collect(h, 300000, (PM_KIND['due'], PM_KIND['rescue']), until=lambda x: x.app_stat(10) >= 1)
+assert due and h.app_stat(9) == 0 and all(r['kind'] == PM_KIND['due'] for r in due), due
+n_due0 = due[-1]
+assert all(r['a'] <= 101 and r['b'] & 0x10000000 and r['evf'] & 4 for r in due), due  # within 1.5 ms (+ RTC steps), PendSV set
+log = boot_host(noinit=j_due, src=1).log()
+assert re.search(rb'\] pm %d due t=%s cmp=%s overdue=%dus evf=%d icsr=0x%08x\r\n'
+                 % (n_due0['seq'], t16(n_due0['rtc']), t16(n_due0['ch0cmp']), n_due0['a'] * 1000000 >> 16,
+                    n_due0['evf'] & 7, n_due0['b']), log), log[-2000:]
+more, _ = run_collect(h, 300000, (PM_KIND['due'], PM_KIND['rescue']))
+due = sorted({r['seq']: r for r in due + more}.values(), key=lambda r: r['seq'])
+assert h.app_stat(10) == len(due) >= 2 and h.app_stat(9) == 0, (h.app_stat(10), h.app_stat(9), due)
+assert all(r['kind'] == PM_KIND['due'] and r['a'] <= 101 and r['b'] & 0x10000000 and r['evf'] & 4 for r in due), due
+# 5 ms in service: past the 2 ms threshold it counts as a rescue (overdue up to 5 ms), below it as due.
+h = boot_host(guard=0)
+h.clockp_service_latency(5000)
+deliver(h, 1, pl.D_AWAKE, bytes([30]))
+near, _ = run_collect(h, 300000, (PM_KIND['due'], PM_KIND['rescue']))
+res5 = [r for r in near if r['kind'] == PM_KIND['rescue']]
+due5 = [r for r in near if r['kind'] == PM_KIND['due']]
+assert h.app_stat(9) == len(res5) >= 2 and h.app_stat(10) == len(due5), (h.app_stat(9), h.app_stat(10), near)
+assert all(131 < r['a'] <= 5000 * SEC // 10**6 + 4 and r['evf'] & 4 for r in res5), res5
+assert all(r['a'] <= 131 for r in due5), due5
+print('PASS: ClockP guard: channel 2 every 1.037 s (67961), routed to AON_PROG0 and WU2, %d calls in 10 min, no '
+      'rescue; no call during start-up with a stale channel 2 event or the JTAG event pending; a lost tick rescued '
+      '(overdue %.0f ms, at most 1.04 s, the event flags taken before the clear) without a reset, its event line and '
+      'record printed in ms; a tick in its 1.5 ms service latency counted as due (%d, each record within 1.5 ms with '
+      'PendSV pending, printed in us), never as a rescue; 5 ms in service: %d rescues of 2..5 ms, %d due below 2 ms.'
+      % (calls, rescue[0]['a'] * 1000 / SEC, len(due), len(res5), len(due5)))
+
+# -- T1..T3: test resets (BOARD_TEST_RESETS) --
+
+
+def tr_boot(noinit, src, jtag=0, image=None, until_ms=70000):
+    b = boot_host('probe_host_tr', noinit=noinit, src=src, jtag=jtag, image=image)
+    return b, b.run_to(until_ms)
+
+
+b1, r = tr_boot(None, 0)  # power-on, cold journal: armed only
+assert r == HALT['none'] and line_of(b1.log(), b'test resets: ') == (
+    b'test resets: armed (power-on, cold journal): test 1 (watchdog) at 60 s of the next boot that is not a power-on')
+b2, r = tr_boot(b1.journal(), 1)  # one deliberate RST: test 1, the watchdog
+log = b2.log()
+assert r == HALT['wdt'] and line_of(log, b'test resets: ') == b'test resets: test 1 at 60 s', (r, log[-2000:])
+assert lines_of(log, b'] test 1: watchdog test, feeding stopped, reset expected within 4 s') and 64000 <= b2.wdt(10) <= 69000
+b3, r = tr_boot(b2.journal(), 1)  # the watchdog reset reads as a pin reset: test 2
+log = b3.log()
+assert r == HALT['sysreset'] and re.fullmatch(rb'journal: valid boot=3 prev_cause=wdt-test prev_up=6\d',
+                                               line_of(log, b'journal: ')), log
+assert line_of(log, b'test resets: ') == b'test resets: test 2 at 60 s' and lines_of(log, b'] test 2: system reset, cause test')
+b4, r = tr_boot(b3.journal(), 6)
+log = b4.log()
+assert r == HALT['none'] and re.fullmatch(rb'journal: valid boot=4 prev_cause=test prev_up=6\d', line_of(log, b'journal: '))
+assert line_of(log, b'test resets: ') == b'test resets: done (2 test resets since the power-on)'
+b5, r = tr_boot(b4.journal(), 1)  # a later RST: nothing more
+assert r == HALT['none'] and line_of(b5.log(), b'test resets: ') == b'test resets: done (2 test resets since the power-on)'
+# Random sequences: any reset source, SRAM kept or garbage. At most 2 test resets per arming; an
+# arming boot and a power-on never reset.
+rnd = random.Random(17)
+seqs = resets = armings = 0
+for _ in range(300):
+    prev, since_arm = None, None
+    for _ in range(8):
+        src = rnd.choice((0, 1, 6))
+        kept = prev is not None and rnd.random() < 0.7
+        b, r = tr_boot(prev if kept else bytes(rnd.getrandbits(8) for _ in range(JNL_SIZE)), src)
+        assert r in (HALT['none'], HALT['wdt'], HALT['sysreset']), r
+        if b.app_stat(13) == JNL['cold']:  # a power-on with a cold journal: the arming boot
+            assert r == HALT['none'] and src == 0 and jnl_header(b.journal())['test_state'] == 1
+            since_arm, armings = 0, armings + 1
+        if src == 0:
+            assert r == HALT['none']
+        if r != HALT['none']:
+            assert since_arm is not None
+            since_arm += 1
+            resets += 1
+            assert since_arm <= 2
+        prev = b.journal()
+    seqs += 1
+assert armings > 100 and resets > 50, (armings, resets)
+# A debugger session (JTAG power domain on) or a trial image: skipped and disarmed.
+b, r = tr_boot(b1.journal(), 1, jtag=1)
+assert r == HALT['none'] and line_of(b.log(), b'test resets: ') == (
+    b'test resets: skipped and disarmed (JTAG power domain on: debugger session since power-on)')
+assert jnl_header(b.journal())['test_state'] == 0
+b, r = tr_boot(b1.journal(), 1, image=trial_a)
+assert r == HALT['none'] and line_of(b.log(), b'test resets: ') == b'test resets: skipped and disarmed (trial image)'
+b, r = tr_boot(b1.journal(), 1, until_ms=30000)  # a debugger connects after the start
+b.set_jtag_pd(1)
+assert b.run_to(70000) == HALT['none'] and jnl_header(b.journal())['test_state'] == 0
+assert len(lines_of(b.log(), b'test resets: skipped and disarmed (JTAG power domain on')) == 1
+b, r = tr_boot(garbage, 6)
+assert r == HALT['none'] and line_of(b.log(), b'test resets: ') == (
+    b'test resets: disarmed (journal lost on reset source 6) until the next power-on')
+b, r = tr_boot(b4.journal(), 0)
+assert r == HALT['none'] and line_of(b.log(), b'test resets: ') == b'test resets: disarmed (power-on with a valid journal)'
+print('PASS: test resets: power-on arms, RST -> watchdog test at 60 s -> system reset test -> done (4 boots, no 5th '
+      'reset); %d random 8-boot sequences: at most 2 test resets per arming (%d armings, %d resets), arming and '
+      'power-on boots never reset; skipped and disarmed with the JTAG domain on (also when it comes on later) or a '
+      'trial image; disarmed by a lost journal or a power-on with a valid one.' % (seqs, armings, resets))
+
+# -- D1: ClockP drop (BOARD_TEST_CLOCKP_DROP): one CH0 event dropped at 300 s, rescued --
+DROPPED = rb'\] clockp drop \(test\): CH0 event of this sleep dropped, tick in \d+ ms\r\n'
+
+
+def drop_line(log):
+    return line_of(log, b'clockp drop: ')
+
+
+h = boot_host('probe_host_drop', guard=0, jtag=0)  # power-on, cold journal: armed for this boot
+assert drop_line(h.log()) == b'clockp drop: armed (power-on, cold journal): one ClockP event dropped at 300 s of this boot'
+assert h.run_to(330000) == HALT['none']
+j_drop = h.journal()
+recs = pm_records(j_drop)
+drop = [r for r in recs if r['kind'] == PM_KIND['drop']]
+resc = [r for r in recs if r['kind'] == PM_KIND['rescue']]
+assert len(drop) == 1 and drop[0]['rtc'] >= 300 * SEC and len(resc) == 1 and resc[0]['seq'] > drop[0]['seq'], (drop, resc)
+assert resc[0]['evf'] & 4 and not resc[0]['evf'] & 1 and jnl_header(j_drop)['test_state'] == 3, (resc, jnl_header(j_drop))
+late = (resc[0]['rtc'] - drop[0]['a']) & 0xFFFFFFFF  # the guard's call after the real tick
+assert 0 < late <= int(1.04 * SEC) and h.app_stat(9) == 1, (late, h.app_stat(9))
+assert h.run_to(420000) == HALT['none'] and h.app_stat(9) == 1 and h.wdt(8) == 0
+log = h.log()
+assert re.search(DROPPED, log), log[-2000:]
+assert len(lines_of(log, b'] clockp rescue: overdue ')) == 1
+g = boot_host('probe_host_drop', noinit=j_drop, src=1)  # a later RST: printed, not repeated
+log += g.log()
+assert rescue_line_ok(log, resc[0]), log[-3000:]
+assert re.search(rb'\] pm %d drop t=%s tick=%s cmp=%s\r\n' % (drop[0]['seq'], t16(drop[0]['rtc']), t16(drop[0]['a']),
+                                                              t16(drop[0]['b'])), log), log[-3000:]
+assert drop_line(g.log()).startswith(b'clockp drop: done ')
+# The guard fails (no channel 2 in this model run): the chunk never ends, the watchdog resets 4 s
+# later. The journal said "done" before the drop: the next boots never drop again.
+h = boot_host('probe_host_drop', jtag=0)
+assert h.run_to(330000) == HALT['wdt'] and 300000 < h.wdt(10) <= h.wdt(9) + 4100, (h.wdt(9), h.wdt(10))
+j_fail = h.journal()
+assert jnl_header(j_fail)['test_state'] == 3 and [r['kind'] for r in pm_records(j_fail)][-1] == PM_KIND['drop']
+g = boot_host('probe_host_drop', noinit=j_fail, src=1)  # the watchdog reset reads as a pin reset
+log = g.log()
+assert drop_line(log) == (b'clockp drop: done (dropped since the power-on), not repeated before a power-on with a '
+                          b'cold journal'), log
+assert line_of(log, b'journal: ').endswith(b' (unplanned)') and re.search(rb'\] pm \d+ drop t=30\d\.', log)
+assert g.run_to(330000) == HALT['none'] and not re.search(DROPPED, g.log()) and g.wdt(8) == 0
+g2 = boot_host('probe_host_drop', noinit=g.journal(), src=1)
+assert drop_line(g2.log()).startswith(b'clockp drop: done ')
+# Disarmed: a power-on that kept a valid journal, a lost journal, the JTAG power domain on (at the
+# start, or a debugger connected before the drop).
+g = boot_host('probe_host_drop', noinit=j_fail, src=0, jtag=0)
+assert drop_line(g.log()) == b'clockp drop: disarmed (power-on with a valid journal)'
+assert g.run_to(310000) == HALT['none'] and not re.search(DROPPED, g.log())
+g = boot_host('probe_host_drop', noinit=garbage, src=1, jtag=0)
+assert drop_line(g.log()) == b'clockp drop: disarmed (journal lost on reset source 1) until the next power-on'
+g = boot_host('probe_host_drop', jtag=1)
+assert drop_line(g.log()) == (b'clockp drop: skipped and disarmed (JTAG power domain on: debugger session since '
+                              b'power-on)') and jnl_header(g.journal())['test_state'] == 0
+g = boot_host('probe_host_drop', guard=0, jtag=0)
+assert g.run_to(200000) == HALT['none']
+g.set_jtag_pd(1)
+assert g.run_to(310000) == HALT['none'] and not re.search(DROPPED, g.log()) and g.app_stat(9) == 0
+assert len(lines_of(g.log(), b'] clockp drop: skipped and disarmed (JTAG power domain on')) == 1
+assert jnl_header(g.journal())['test_state'] == 0
+print('PASS: ClockP drop test: armed only by a power-on with a cold journal; the compare of a sleep chunk moved behind '
+      'the counter at 300 s, rescued %.0f ms after the real tick (at most 1.04 s), once, no reset by 420 s, the drop '
+      'and the rescue printed at the next boot; if the guard fails, one watchdog reset and no second drop (journal '
+      '"done" first); disarmed by a power-on with a valid journal, a lost journal or the JTAG domain on (also when it '
+      'comes on before the drop).' % (late * 1000 / SEC))
+
+# -- D2: the options record per build --
+for module, want in (('probe_host', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_sim', b'window=120000 mode=2 sim=1 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_dbg', b'window=120000 mode=2 sim=0 dcdc=1/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_tr', b'window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=1 clockp_drop=0 jtag_pd_off=1'),
+                     ('probe_host_drop', b'window=2147483 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=1 jtag_pd_off=1')):
+    assert line_of(boot_host(module).log(), b'opts: ') == b'opts: ' + want + b' guard_ms=1037', module
+print('PASS: options record: window, mode, simulator, DC/DC, trial, test variants, JTAG domain off and guard period '
+      'per build.')

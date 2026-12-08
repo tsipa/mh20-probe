@@ -41,6 +41,14 @@ Flash (128 KiB, 4 KiB sectors, see `ProbeImageFormat.h`):
 | 0x1E000–0x1EFFF | NV sector, reserved |
 | 0x1F000–0x1FFFF | Last sector, part of the bootloader image; CCFG in its last 88 bytes (0x1FFA8) |
 
+SRAM (20 KiB): the application's RAM vector table, `.data` and `.bss` from 0x20000000; the
+journal and post-mortem ring at 0x20003000-0x200037FF (`.noinit`: neither copied nor zeroed at
+start, so it survives every reset that keeps SRAM; see
+[Journal, stats and post-mortem ring](#journal-stats-and-post-mortem-ring)); the 2 KiB stack at
+the top (0x20004800-0x20004FFF). The bootloader has no static RAM and uses only the top 1 KiB as
+its stack. `app_common.ld` asserts the placement and `check/size_report.py` (part of `make` and
+`make check`) checks both ELF files for an overlap.
+
 Every reset goes ROM → bootloader. Its reset handler runs `SetupTrimDevice` and sets up
 `.data`/`.bss`; `main()` then parks the unused IOs first (see "Pins"), checks both slots
 (header CRC, body CRC, vector table) and picks one with `pimg_select_boot`. Before a trial
@@ -51,7 +59,8 @@ it over cJTAG.
 
 ### Watchdog
 
-The application starts the CC13x0 watchdog first thing in `main()`, on every boot, and
+The application starts the CC13x0 watchdog first thing in `main()` (right after clearing the
+DC/DC bits of PWRCTL, which on this board's global-LDO CCFG changes nothing), on every boot, and
 feeds it once per main-loop step and around flash erases
 ([board/wdt_ops.h](board/wdt_ops.h)). The reload value is 2 s; the first time-out only sets
 the watchdog's interrupt flag, the second resets the chip, so a hang resets the probe 4 s
@@ -394,6 +403,9 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
 | `BOARD_BOOT_AWAKE_MS` | 120000 with `BOARD_BRINGUP`, else 30000 | Debug window after every start of the application: for this long the chip sleeps only in WFI with the CPU power domain on (the application holds `DISALLOW_STANDBY` and `DISALLOW_IDLE`; standby and TI's idle mode both switch the CPU domain off), so a debugger can always connect then, without the RST line. With the CPU domain off DSLite fails with `Error -242 ... router subpath could not be accessed`. Sleeps inside the window are split into 1 s chunks with a watchdog feed. Costs WFI instead of standby current (about 1-2 mA) for the window. 0 = no window, at most 2147483. The station's stay-awake directive (`probe awake`) holds the same constraints at any time, with or without a window. Application only. |
+| `BOARD_JTAG_PD_OFF` | 1 | At the end of the debug window (or an AWAKE), request the JTAG power domain off: a debugger session leaves it on and standby is not the real one while it is. 0 = leave it (bench A/B tests). Application only. |
+| `BOARD_TEST_RESETS` | 0 | Bench test variant: two planned test resets (watchdog, system reset) that prove the journal; needs the event log and a window of at least 70 s. See "Bench test variants". Never for the field. |
+| `BOARD_TEST_CLOCKP_DROP` | 0 | Bench test variant: one ClockP compare event dropped at 300 s of a boot that a power-on with a cold journal armed, which the ClockP guard must rescue; needs a window of at least 310 s. See "Bench test variants". Never for the field. Only one test variant per image. |
 | `BOOT_WRITE_PROTECT` | 1 | CCFG write protection of sectors 0, 1 and 31 (bootloader and CCFG) |
 
 **Options that live in the CCFG must match the factory image.** The CCFG is part of the
@@ -414,7 +426,8 @@ image:
 - `BOOT_WRITE_PROTECT` only affects the CCFG.
 
 The other options (`BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE`, `BOARD_DEBUG_UART`,
-`BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`, `BOARD_BOOT_AWAKE_MS`, `BOARD_BRINGUP`) are application-only and may differ between
+`BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`, `BOARD_BOOT_AWAKE_MS`, `BOARD_BRINGUP`, `BOARD_JTAG_PD_OFF`,
+`BOARD_TEST_RESETS`, `BOARD_TEST_CLOCKP_DROP`) are application-only and may differ between
 bundles. `make bundle` and `make check` check that the application binary contains a
 `CMD_PROP_RADIO_DIV_SETUP` with the configured front end (`mkimage.py dump --rf-frontend
 --rf-bias`).
@@ -629,13 +642,24 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   3.3 V UART; with the LaunchPad wiring above it is the XDS110's backchannel UART (the
   "Application/User UART" serial port). One timestamped line per event, like `dmesg`:
   ```
-  [0.000] mh20 probe boot: fw 00000008, slot A, reset: pin or watchdog, id 12345678
+  [0.000] mh20 probe boot: fw 0000000b, slot A, reset: pin or watchdog, id 12345678
   [0.006] vdds 3320 mV, chip id 2b9be02f, radio open, contact NC, JTAG power domain off
   [0.011] debug window: no standby for 120 s, a debugger can connect without RST
-  [0.012] mode ACTIVE, not linked
-  [0.410] mode ACTIVE, linked
+  [0.019] reset: src=1 resetctl=0x00000002 ctl1=0x00000000 warmreset=0x00000004 rtc_start=812.345
+  [0.027] power: pwrctl_boot=0x00000000 pwrctl=0x00000000 jtag_pd=0
+  [0.033] journal: valid boot=7 prev_cause=none prev_up>=780 (unplanned)
+  [0.044] opts: window=120000 mode=2 sim=0 dcdc=0/0 trial=0 test_resets=0 clockp_drop=0 jtag_pd_off=1 guard_ms=1037
+  [0.049] post-mortem: 31 records, seq 2146..2176
+  [0.058] pm 2146 sleep t=811.910 plan=95 end=812.005 timer chunks=1 cmp=812.005 evf=0/1 pwr=0x20 vdds=3312
+  ...
+  [0.330] mode ACTIVE, not linked
+  [0.730] mode ACTIVE, linked
+  [60.083] stats up=60 boot=7 jnl=valid
+  ...
   [120.000] debug window closed: standby allowed, JTAG power domain off
   ```
+  The lines from `reset:` to the `pm` records and the `stats` lines are described in
+  [Journal, stats and post-mortem ring](#journal-stats-and-post-mortem-ring).
   The JTAG power domain: a debugger session leaves it on, and standby is not the real one
   while it is; the end of the debug window requests it off (`BOARD_JTAG_PD_OFF`, default 1;
   a debugger that connects later powers it up again). On the bench it was already off
@@ -652,14 +676,16 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   step, so short modes such as RELEASING or OTA appear too), sleeps longer than 2 s with
   their wake-up reason, the end of the debug window, radio errors (`rf post`, `rf fs`,
   `rf guard`, `rf retry`, `tx late`: a scheduled TRIGGERED that started late, its `age_us`
-  short by that many microseconds) and `reboot` are logged; the 10 Hz heartbeats are not.
+  short by that many microseconds), a ClockP guard rescue (`clockp rescue: overdue <n> ms`,
+  see below) and `reboot` are logged; the 10 Hz heartbeats are not.
   Every closure adds one timing line for its first TRIGGERED, e.g.
   `trig edge>step 21 step>tx 2280 cold age sent 2301 true 2282 us`: contact edge -> core
   step, step -> TX start, whether the radio had to start, the `age_us` sent and the real
   edge -> TX start (sent - true is the station's error in placing the edge). Events are recorded in
-  a small ring and printed at the start of the next sleep with at least 30 ms to spare (and
-  before a reboot), so no line delays a TX, a reply window or a sniff RX; a contact edge
-  stops the printing, so a touch waits for at most one line (about 4 ms). On the air, the
+  a small ring (48 lines) and printed at the start of the next sleep with at least 30 ms to spare
+  (and before a reboot), and only until 12 ms before its end, so no line delays a TX, a reply
+  window or a sniff RX; a contact edge stops the printing, so a touch waits for at most one line
+  (about 4 ms, at most 5.6 ms for a 64-character line). On the air, the
   HELLO the probe sends after every start carries the firmware version, the reset reason
   and the battery voltage; the station prints them.
 - **Debug log.** Build with `OPTS="-DBOARD_DEBUG_UART=1"`: in addition, each core step prints
@@ -677,9 +703,142 @@ openocd -f interface/xds110.cfg -f target/ti_cc13x0.cfg \
   | 3 | VDD loss |
   | 4 | VDDR loss (also a DC/DC enabled without its inductor) |
   | 5 | clock loss |
-  | 6 | system reset (OTA reboot, fault handler, debugger) |
+  | 6 | system reset (OTA reboot, station `probe reset`, trial expiry, init failure, fault handler, debugger); the journal names the planned cause: none = the fault handler or a debugger |
   | 7 | warm reset |
   | 8 | wake-up from shutdown |
+
+### Journal, stats and post-mortem ring
+
+The application keeps a journal in SRAM at 0x20003000 (`.noinit`, 1096 of 2048 reserved bytes)
+that every reset keeps unless SRAM itself is lost. A header (magic, its complement, layout 1,
+size, CRC-32 equal to `zlib.crc32` of the 68 header bytes before it) says whether it survived.
+The bring-up log prints it after the debug window line:
+
+- `reset: src=<n> resetctl= ctl1= warmreset= rtc_start=<s>`: the reset source
+  (`SysCtrlResetSourceGet()`, the table above) and the raw AON_SYSCTL RESETCTL, AON_WUC CTL1 and
+  PRCM WARMRESET, and the AON RTC as the boot found it (before the power driver restarts it: the
+  previous boot's uptime if the RTC kept running).
+- `power: pwrctl_boot= pwrctl= jtag_pd=<0|1>`: AON_SYSCTL PWRCTL at the start and now, and the
+  JTAG power domain. The application clears DCDC_ACTIVE and DCDC_EN (bits 2 and 0) as its first
+  statement, whatever a previous image left; `(DC/DC bits cleared)` says that it found them set.
+  With this board's CCFG (global LDO) PWRCTL reads 0.
+- `journal: <state> boot=<n>`, the state found at the start: `cold` (invalid after a power-on),
+  `lost` (invalid after any other reset: SRAM was not kept; `(other layout <n>)` for a journal
+  of another firmware layout), `valid`, or `valid-por` (valid after a power-on that kept SRAM).
+  The boot count goes up by one per boot of a valid journal. For a valid journal it adds the
+  previous boot's planned reset cause and its uptime in seconds: `prev_up=<s>` when a planned
+  reset recorded it, `prev_up>=<s>` (the last minute written) otherwise. A planned reset writes
+  its cause just before the reset:
+
+  | Cause | Written by | Reset source it should give |
+  |---|---|---|
+  | `none` | (no planned reset) | |
+  | `ota` | reboot after an OTA update | 6 |
+  | `station-reset` | the station's `probe reset` (RESET directive) | 6 |
+  | `trial-expiry` | an unconfirmed trial image at 120 s | 6 |
+  | `init-fail` | `PIN_init` (detail 1), `PIN_open` (2) or `RF_open` (3) failed | 6 |
+  | `wdt-test` | `BOARD_TEST_RESETS` test 1 | 1 (a watchdog reset reads as a pin reset) |
+  | `test` | `BOARD_TEST_RESETS` test 2 | 6 |
+  | `reboot` | a core reboot without a reason (not expected) | 6 |
+
+  `(unplanned)`: no planned cause and a reset other than a power-on (RST, the watchdog, a
+  brown-out); `(unplanned: fault handler or debugger)`: a system reset without a planned cause;
+  `(planned reset did not complete: src <n>)`: a planned cause, but another reset came first.
+- `opts: window= mode= sim= dcdc= trial= test_resets= clockp_drop= jtag_pd_off= guard_ms=`: the
+  build options that matter on the bench (`mode=2`: standby allowed after the window, the only
+  power mode so far; `trial=0`: a trial image confirms at the first station reply; `dcdc=<CCFG
+  option>/<runtime: 0>`).
+- `post-mortem: <n> records, seq <first>..<last>` (or `none (journal <state>)`), then the
+  records of the previous boots, oldest first: at most 31, because the new boot's own `boot`
+  record has already taken the oldest slot when they are printed.
+
+The post-mortem ring holds the last 32 records (at 10 Hz about 1 s): every sleep, every standby
+(one record from entry to exit, written by a power notification, so a hang in standby leaves it
+`open`), every ClockP guard event and every planned reset. Each record has its own check word,
+so one cut by a reset is skipped. Times are seconds.milliseconds of the RTC of the boot that
+wrote them; `cmp` is the ClockP compare (AON RTC channel 0), `evf` the RTC event flags of
+channels 0/1/2 (bits 0/1/2) at the record's start / end, `pwr` PWRCTL[2:0] plus JTAG_PD_ON
+(0x08), the debug window or an AWAKE holding the power constraints (0x10) and the contact input
+armed (0x20), `vdds` the BATMON reading:
+
+```
+pm <seq> boot t= resetctl= rtc_start= boot= jnl=        (written before the RTC restarts: t is still the old RTC)
+pm <seq> sleep t= plan=<ms> end=<t> <timer|contact> chunks=<n> cmp= evf=<o>/<c> pwr= vdds=<mV>   (end=open: never ended)
+pm <seq> stby t= cmp= wusel=<MCUWUSEL> out=<t>|open|aborted evf=<o>/<c> rech=<RECHARGESTAT> pwr= vdds=
+pm <seq> rescue t= cmp= overdue=<ms> evf= icsr= n=        (the guard posted an overdue ClockP tick)
+pm <seq> due t= cmp= overdue=<us>us evf= icsr=           (the guard found a tick merely being serviced)
+pm <seq> reset t= cause= detail= up=<s>
+pm <seq> drop t= tick= cmp=                              (BOARD_TEST_CLOCKP_DROP)
+```
+
+Without the log, read the journal with a RAM read-out of 0x20003000-0x200037FF (for example
+`DSLite memory ... -r 0x20003000,0x800`; a debugger session like any other: end it with a pin
+reset, see the bench caution above); the layout is in `app/main.c` (`jnl_hdr_t`, `pm_rec_t`)
+and in `tests/verify_mkimage.py`. The next boot takes the journal over (boot count, one ring
+slot), so read it before the probe boots again if possible.
+
+The ClockP guard (AON RTC channel 2, continuous, every 1.037 s, AON_PROG0 interrupt and MCU
+wake-up WU2) posts the RTC interrupt when ClockP's tick is overdue: a lost tick costs at most
+one period instead of hanging in standby. It counts a rescue only when the compare is more than
+2 ms behind the RTC; a tick that is merely being serviced (the guard runs between ClockP's RTC
+interrupt and its work) counts as `due`. A rescue also logs `clockp rescue: overdue <n> ms`.
+
+Every 60 s, at the start of a scheduled sleep with room, the bring-up log records 9 `stats`
+lines; every build writes the uptime into the journal then. The counts are per interval: what
+happened since the previous stats lines (about a minute; a skipped snapshot folds into the
+next). `rescue` and `skip` are totals since the start; `stby_max`, `fs_max` and `vdds_min` are
+the extremes of the interval. So the lines do not grow with the uptime: each has at most 62
+characters (64 with the line end, about 5.6 ms) up to 10^8 s of uptime at any real rate
+(per-interval counts below 10^5); the totals since the start stay in RAM (`st` in `app/main.c`):
+
+```
+stats up=<s> boot=<n> jnl=<state>
+stats stby=<standbys> stby_ms=<time in standby> stby_max=<longest standby, ms>
+stats idle=<TI idle> wfi=<WFI> pwrctl=<PWRCTL>
+stats wake_t=<sleeps ended by the timer> wake_c=<by a contact> sw_rtc=<standbys woken by RTC channel 0>
+stats sw_guard=<by channel 2, the guard> sw_edge=<by channel 1, a contact edge> sw_other=<by none of them>
+stats rescue=<total> due=<guard calls that found a tick in service> guard=<guard calls> skip=<total>
+stats rf_post= rf_fs= fs_max=<longest radio start, us>      (rf_*: the radio error lines)
+stats rf_guard= rf_retry= tx_late=
+stats vdds_min=<lowest VDDS, mV, under TX or idle> jtag_pd=<0|1> stack=<deepest stack use>/2048
+```
+
+`skip` counts the minutes whose snapshot was not taken because the previous lines were still
+waiting in the ring.
+
+### Bench test variants
+
+Two images for bench steps, never for the field, one test per image (`board.h` refuses the
+combinations that cannot work):
+
+- **`BOARD_TEST_RESETS=1`** proves that the journal survives a watchdog reset and a system
+  reset, and that both are told apart. It cannot loop: a power-on with a cold journal only arms
+  it (`test resets: armed ...`); each later boot that is not a power-on and finds a valid, armed
+  journal performs the next test at 60 s (inside the debug window, radio off), after recording
+  it: test 1 stops feeding the watchdog (`test 1: watchdog test, ...`; a reset within 4 s; if
+  none comes in 10 s it says so and goes on), test 2 is a system reset with cause `test`. Each
+  test counts and moves the state on before the reset, and only an arming resets the count, so
+  there are at most 2 test resets per power cycle that lost SRAM, and a sequence is at most 4
+  boots: power-on (arms), one RST (test 1), the watchdog reset (test 2), the system reset
+  (`done (2 test resets since the power-on)`). An invalid journal disarms until the next
+  power-on with a cold journal (the firmware cannot see a reflash); a valid journal at a power-on
+  disarms. Both tests are skipped and disarmed while the JTAG power domain is on (a debugger
+  session since the power-on: a system reset would stop in the boot ROM) or on a trial image.
+  Procedure: flash, power cycle (arms, `jtag_pd=0`), one RST, then watch the 4 banners.
+- **`BOARD_TEST_CLOCKP_DROP=1`** (with a window of at least 310 s, e.g.
+  `BOARD_BOOT_AWAKE_MS=2147483u`) drops one ClockP compare event: at 300 s or later, the compare
+  of a sleep chunk is moved behind the RTC (the signature of the hang: compare in the past, no
+  event), logged as `clockp drop (test): ...`. The guard must rescue it within one period:
+  exactly `rescue=1` in the stats, a `rescue` record about 1 s or less after the real tick, no
+  reset (the watchdog would reset otherwise: the window is WFI). In standby the power policy
+  reprograms the compare for its own wake-up, which would hide the drop, hence the window. It
+  cannot loop either: only a power-on with a cold journal arms it, for that boot alone
+  (`clockp drop: armed ...`), and the journal says `done` before the compare is moved, so the
+  watchdog reset that follows a failed rescue, and every later boot, does not drop again
+  (`clockp drop: done ...`) until a power cycle that loses SRAM: at most one drop, and at most
+  one watchdog reset, per power cycle. A valid journal at a power-on, a lost journal, or the
+  JTAG power domain on (at the start or before the drop) disarm it. Procedure: flash, power
+  cycle (arms, `jtag_pd=0`), watch the drop and the rescue at 300 s, run 10 min.
 
 ## Factory HEX
 
@@ -769,13 +928,32 @@ rolls it back.
     closure, a closed contact reported as an edge when the input is armed (flagged `edge_at_arm`:
     the core then sends `age_us` 0xFFFF, the closure time being unknown);
   - the battery reading under TX load;
-  - the debug UART pin idling high.
+  - the debug UART pin idling high;
+  - the journal: its states across modelled resets (SRAM handed to the next boot or not, any
+    reset source), the boot count, a corrupt CRC, another layout, the raw reset registers, the
+    planned causes (station RESET, trial expiry, OTA, a reboot without a reason, init failure)
+    and the hints, the DC/DC bits cleared at the start;
+  - the stats lines (every minute, at most 62 characters also after 46 days with large totals,
+    counts per interval against the model, the per-minute extremes restarting), the 100 ms slots
+    unmoved by them, a touch during their printing held up by at most one line, more recorded
+    lines than a sleep can print left for the next sleeps, and the field build writing the
+    journal without a log;
+  - the post-mortem ring (one record per model standby, a hang in standby left open and printed
+    at the next boot, every record kind printed, a corrupt record skipped);
+  - the ClockP guard (period, routing, no call during start-up with a stale event or the JTAG
+    event pending, a lost tick rescued within one period with the event flags taken before the
+    clear, a tick 1.5 ms in service counted as due, 5 ms as a rescue) and both bench test
+    variants (the 4-boot test reset sequence, 300 random reset sequences with at most 2 test
+    resets per arming, skips with the JTAG domain on or a trial image; the ClockP drop rescued
+    once, armed only by a cold power-on, never repeated after the watchdog reset of a failed
+    rescue).
 
   These tests check the platform logic against the model, not the TI drivers or the chip.
 - **`make check`.** This is the SDK-less compile, link and image check. It also checks the
-  CCFG settings of the build options, an `LF_RCOSC=0 DCDC=1` CCFG variant, and the RF front
-  end found in the application binary. See [check/README.md](check/README.md) for what it
-  proves and what it does not.
+  CCFG settings of the build options, an `LF_RCOSC=0 DCDC=1` CCFG variant, the RF front
+  end found in the application binary, the test variants (and the option combinations that must
+  not compile), and that the journal's SRAM is clear of the bootloader and of the application's
+  `.bss` and stack. See [check/README.md](check/README.md) for what it proves and what it does not.
 
 ## History
 
