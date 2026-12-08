@@ -886,6 +886,15 @@ sniff: nothing, sync 0 bad 0, rssi -104..-98 dBm (46)
 sniff: frame, sync 1 bad 0, rssi -103..-57 dBm (12)
 ```
 
+Each stats interval also logs the raw bytes of the first three rejected entries and of the first
+valid frame (the length byte and the next 14 bytes, the CRC computed over the received bytes
+and the CRC received, the appended RSSI), to set against the frame the station sent:
+
+```
+rx bad: crc 5d1e/9a40 rssi -61: 0a 82 00 55 fd 37 41 c8 3f 9a 40
+rx ok: crc 2b7c/2b7c rssi -60: 0a 82 00 55 fd 37 42 c8 40 2b 7c
+```
+
 They tell the causes of a deaf receiver apart: the station repeats its WAKE with gaps of
 3.5 ms, so a window without a frame but with high readings means a station signal that arrives
 and is not decoded (frequency offset, modem settings), low readings throughout mean that nothing

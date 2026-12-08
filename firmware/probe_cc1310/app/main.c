@@ -404,7 +404,7 @@ static const char *mode_name(probe_mode_t m) {
    and counted. The stats lines (LOG_K_STATS, aux = line) print a snapshot taken at the
    minute (log_stats_line()). */
 enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
-       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF };
+       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF, LOG_K_RXDUMP };
 /* LOG_K_HELLO values: the boot HELLO phase started, or how it ended. */
 enum { HELLO_LOG_START, HELLO_LOG_LINKED, HELLO_LOG_SLEEP, HELLO_LOG_OVER };
 typedef struct {
@@ -415,6 +415,9 @@ typedef struct {
 } log_rec_t;
 #define LOG_RING 48u
 static log_rec_t log_ring[LOG_RING];
+#if BOARD_RX_DIAG
+static void log_rx_dump(const log_rec_t *r);  /* LOG_K_RXDUMP, with the radio code */
+#endif
 static volatile uint8_t log_head, log_count;
 static volatile uint16_t log_dropped;
 static volatile uint8_t stats_pending;  /* stats lines of the last snapshot still in the ring */
@@ -496,6 +499,7 @@ static void log_rec(const log_rec_t *r) {
         log_str(", rssi none");
       }
       break;
+    case LOG_K_RXDUMP: log_rx_dump(r); break;
 #endif
     case LOG_K_DROP:
       log_kd("clockp drop (test): CH0 event of this sleep dropped, tick in ", r->value); log_str(" ms");
@@ -606,6 +610,40 @@ static bool rssi_sampling;
 static int8_t win_rssi_min, win_rssi_max;
 static uint16_t win_rssi_n;
 static int8_t st_rssi_min = RSSI_NONE, st_rssi_max = RSSI_NONE;
+/* Raw copies of a few received entries per stats interval for the log (LOG_K_RXDUMP): the bytes
+   of rejected ones, set against the frame the station sent, show where the errors are (scattered
+   bits, the end of the frame, a pattern). RX_DUMP_BAD rejected and RX_DUMP_OK valid entries per
+   interval; a slot is printed within a sleep of its capture, long before it is used again. */
+#define RX_DUMP_BYTES 16u   /* the length byte and the next 14 bytes, then the RSSI byte */
+#define RX_DUMP_SLOTS 4u
+#define RX_DUMP_BAD   3u
+#define RX_DUMP_OK    1u
+static uint8_t rx_dump_buf[RX_DUMP_SLOTS][RX_DUMP_BYTES];
+static uint8_t rx_dump_next, rx_dump_bad_left = RX_DUMP_BAD, rx_dump_ok_left = RX_DUMP_OK;
+static void rx_dump(const uint8_t *d, bool ok, bool crc_known, uint16_t crc_calc) {
+  uint8_t *left = ok ? &rx_dump_ok_left : &rx_dump_bad_left;
+  if (!*left) return;
+  (*left)--;
+  const uint8_t len = d[0];
+  uint8_t *b = rx_dump_buf[rx_dump_next];
+  const unsigned n = len + 1u < RX_DUMP_BYTES - 1u ? len + 1u : RX_DUMP_BYTES - 1u;
+  for (unsigned i = 0; i < n; ++i) b[i] = d[i];
+  b[RX_DUMP_BYTES - 1u] = len <= LINK_MAX_LEN ? d[len + 1u] : 0u;  /* the appended RSSI, inside the entry */
+  const uint16_t crc_rx = crc_known ? (uint16_t)((d[len - 1u] << 8) | d[len]) : 0u;
+  log_push2(LOG_K_RXDUMP, NULL, rx_dump_next | (ok ? 0x80u : 0u) | (uint32_t)n << 8 | (crc_known ? 1u << 16 : 0u),
+            (uint32_t)crc_calc << 16 | crc_rx, 0u);
+  rx_dump_next = (uint8_t)((rx_dump_next + 1u) % RX_DUMP_SLOTS);
+}
+/* "rx bad: crc <computed>/<received> rssi <dBm>: <bytes from the length byte on>" ("rx ok:" for a
+   valid frame; no crc for an entry with an illegal length). */
+static void log_rx_dump(const log_rec_t *r) {
+  const uint8_t *b = rx_dump_buf[(r->value & 0x7Fu) % RX_DUMP_SLOTS];
+  log_str(r->value & 0x80u ? "rx ok:" : "rx bad:");
+  if ((r->value >> 16) & 1u) { log_kv(" crc ", r->value2 >> 16, 4); log_kv("/", r->value2 & 0xFFFFu, 4); }
+  log_str(" rssi "); log_sd((int8_t)b[RX_DUMP_BYTES - 1u]); log_str(":");
+  const unsigned n = (r->value >> 8) & 0xFFu;
+  for (unsigned i = 0; i < n && i < RX_DUMP_BYTES - 1u; ++i) log_kv(" ", b[i], 2);
+}
 #endif
 
 static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
@@ -649,13 +687,20 @@ static bool rx_entry_take(void) {
   if (e->status != DATA_ENTRY_FINISHED) return false;
   const uint8_t *d = &e->data;
   const uint8_t len = d[0];
-  if (len < LINK_HEADER_LEN + LINK_CRC_LEN || len > LINK_MAX_LEN ||
-      link_crc16(d, len - 1u) != (uint16_t)((d[len - 1u] << 8) | d[len])) {
+  const bool len_ok = len >= LINK_HEADER_LEN + LINK_CRC_LEN && len <= LINK_MAX_LEN;
+  const uint16_t crc = len_ok ? link_crc16(d, len - 1u) : 0u;
+  if (!len_ok || crc != (uint16_t)((d[len - 1u] << 8) | d[len])) {
     st.rx_bad++;
+#if BOARD_RX_DIAG
+    rx_dump(d, false, len_ok, crc);
+#endif
     return false;
   }
   const uint32_t id = link_get32(d + 2);
   if (link_from_probe(d[1]) || (id != probe_id && id != LINK_BROADCAST_ID)) { st.rx_fgn++; return false; }
+#if BOARD_RX_DIAG
+  rx_dump(d, true, true, crc);
+#endif
   for (unsigned i = 0; i <= len; ++i) rx_frame[i] = d[i];
   rx_rssi = (int8_t)d[len + 1u];
   return true;
@@ -2161,6 +2206,8 @@ static void stats_snapshot(uint32_t up) {
   snap.rssi_min = st_rssi_min;
   snap.rssi_max = st_rssi_max;
   st_rssi_min = st_rssi_max = RSSI_NONE;
+  rx_dump_bad_left = RX_DUMP_BAD;
+  rx_dump_ok_left = RX_DUMP_OK;
 #endif
   stats_pending = LOG_STATS_LINES;
   for (uint8_t i = 0; i < LOG_STATS_LINES; ++i) log_push_at(rtc, LOG_K_STATS, NULL, 0u, 0u, i);
