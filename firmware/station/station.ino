@@ -519,7 +519,7 @@ String jsonHex(uint32_t value, bool valid) {
   return valid ? String(text) : String("null");
 }
 String statusJson() {
-  StationLink::Link st;
+  static StationLink::Link st;  // static: about 1 KB, kept off the web task's stack
   uint32_t now;
   bool radioAlive;
   snapshot(st, now, radioAlive);
@@ -552,7 +552,7 @@ String statusJson() {
 }
 
 void printProbeStatus() {
-  StationLink::Link st;
+  static StationLink::Link st;  // static: about 1 KB, kept off the loop task's stack
   uint32_t now;
   bool radioAlive;
   snapshot(st, now, radioAlive);
@@ -637,7 +637,7 @@ bool probeExtraCommand(const char *line, String &out) {
   const StationLink::ParsedCommand p = StationLink::parse(line);
   static char text[2304];
   ProbeParamText::Out o(text, sizeof(text));
-  StationLink::Link st;
+  static StationLink::Link st;  // static: about 1 KB, kept off the loop task's stack
   uint32_t now;
   bool radioAlive;
   switch (p.cmd) {
@@ -868,7 +868,7 @@ void loop() {
   // Waking pauses only in maintenance (outputs off until restart); never for Wi-Fi.
   const bool suspend = ServiceWeb::policy.maintenance;
   const bool service = ServiceWeb::policy.serviceMode();
-  StationLink::Link st;
+  static StationLink::Link st;  // static: about 1 KB, kept off the loop task's stack (loop() only)
   portENTER_CRITICAL(&linkLock);
   probeLink.setSuspended(suspend);
   probeLink.setService(service);  // LINK_R_SERVICE in the next ACKs: the probe blinks fast
