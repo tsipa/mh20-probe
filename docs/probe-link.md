@@ -148,9 +148,9 @@ when a set is applied, kept across sniff and lost at a reset. HELLO grows from 4
 
 **RX quality block** (protocol 5, `link_rxq_t`): 23 bytes directly after the status tail of a
 HELLO (body offset 19) or HEARTBEAT (offset 13), never without the tail and never with the contact
-closed. The probe sends it after an ACK with LINK_R_RXQ, in the next HELLO or tailed heartbeat and in
-every one after it until a station reply follows a frame that carried it (like the pending report),
-and in every check-in once a station has asked since boot. Its totals are cumulative and wrap, so a
+closed. The probe sends it once per ACK with LINK_R_RXQ, in the next HELLO or tailed heartbeat (the
+station asks again until it has one), and, once a station has asked since boot, in every check-in
+and in the first HELLO after its own sniff. Its totals are cumulative and wrap, so a
 lost or repeated block changes nothing: the station takes differences. A HELLO with the block is L
 50 (9.44 ms), a heartbeat L 44 (8.48 ms; 4.80 ms with the tail alone); the CC1101 FIFO holds the 53
 bytes, and the station's sync hold (10.26 ms) covers it.
@@ -247,9 +247,9 @@ with a newer station:
 
   | Probe \ station | Station protocol 5 | Station protocol 4 |
   |---|---|---|
-  | 5 | Asked every `Config::rxqPeriodUs` (10 s), at once after a relink or a probe restart; the block in the next HELLO or tailed heartbeat. | Never asked: frames as in version 15 except the pflag bit and the protocol byte. |
+  | 5 | Asked every `Config::rxqPeriodUs` (10 s), at once after a relink or a probe restart (in fixed-latency mode only by `probe rxq`); the block once in the next HELLO or tailed heartbeat. | Never asked: frames as in version 15 except the pflag bit and the protocol byte. |
   | 4 or older | Never asked (no LINK_P_RXQ in the tail, or no tail). | As before. |
-  | 5, moved from a station 5 to a station 4 | - | Its check-ins (and the HELLO after a sniff) may still carry the block until a reply follows one; the tolerant decoding ignores the extra bytes. |
+  | 5, moved from a station 5 to a station 4 | - | Its check-ins and the first HELLO after its own sniff still carry the block; the tolerant decoding ignores the extra bytes. |
 
   `Config::rxqPeriodUs = 0` makes a protocol 5 station behave like a protocol 4 one.
 - **Parameter layouts.** A change of the parameter set, its order or a unit gets a new layout
@@ -595,6 +595,14 @@ its flashes in service mode.
   - A closure in a window of about 1.8 ms just before such a calibration can lose its first
     TRIGGERED, as with a random frame loss: about 8.4 ms when the probe was asleep (1 ms
     radio cold start).
+  - RX quality block (protocol 5, see [Link metrics](#link-metrics)), only with fixed-latency
+    mode off: a closure that cuts a block-carrying frame (heartbeat L 44, 8.48 ms; HELLO L 50,
+    9.44 ms) after its sync word leaves the station receiving it to its declared end, so the
+    first two TRIGGEREDs can be lost and the third trips, after about 11.3 ms in the
+    co-simulation (about 11-12 ms with the CC1310's TX leads), below the 20 ms late-trip limit.
+    The window is about 2 ms of each block frame, and the probe sends one block per request:
+    one every 10 s on a clean link (about one closure in 5000). A station in fixed-latency mode
+    does not ask (only `probe rxq`, once), so there the worst case stays at about 7.7 ms.
 - **Service mode** (the 3-byte ACK, 3.20 ms instead of 3.04 ms). A closure whose first
   TRIGGERED starts while the station sends its ACK loses that frame, as without the flag; the
   window in which this happens is 0.16 ms longer. The worst case stays at about 7.7 ms: the
@@ -642,7 +650,11 @@ its flashes in service mode.
   and air time from a fixed budget (default 9 ms). The budget must exceed the worst case
   above: 9 ms (`probe latency 9000`, the chosen setting) covers a first TRIGGERED lost to
   the station's ACK; 12 ms would also cover a second lost TRIGGERED and the recalibration
-  case (2 of 18798 trips in a 6 h bench run, before the receiver fix of version 15).
+  case (2 of 18798 trips in a 6 h bench run, before the receiver fix of version 15). In this
+  mode the station asks for no RX quality block on its own (a cut block frame could cost a
+  second TRIGGERED, see [Link metrics](#link-metrics)); `probe rxq` asks once. A probe that a
+  station asked since its boot still sends the block in a check-in and in the first HELLO
+  after its own sniff (link trouble already, at most one frame each).
   For the machine a constant latency L is an overtravel of feed × L in the probing
   direction: calibration sees it as a smaller effective stylus radius (or shifted trigger
   points) and removes it, as long as measuring uses the same feed as calibrating (another
@@ -823,6 +835,7 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | `probe latency off` | Trip as soon as a frame arrives (default). |
   | `probe stats save` | Write the touch lengths to NVS now (READY is held low during the write). |
   | `probe stats reset` | Clear the touch lengths and write them to NVS. |
+  | `probe rxq` | Ask the probe for its RX quality block once (see [Link metrics](#link-metrics)), also in fixed-latency mode, where the station never asks on its own; `probe status` shows the report. |
   | `probe config` | The parameter table: name, unit, desired value, the probe's value (when known), default, range; the desired and reported IDs, the state and the directive slots. |
   | `probe config set <name> <value>` | Set one desired parameter (natural units: s, ms, frames; range checked, clear errors). Saved in NVS (READY low for the write); sent in the probe's next reply window. |
   | `probe config default [<name>]` | One parameter, or all, back to the probe's own default. |
@@ -1017,12 +1030,14 @@ The core counts, from the events the platform delivers anyway (no clock read, no
 The report period ends when a block is delivered (`rseq` + 1); the interval when the platform's
 stats snapshot reads it (`probe_rxq_interval()`). About 70 bytes of RAM, a few compares per step.
 
-The block (see [Frames](#frames)) goes out only after an ACK with LINK_R_RXQ: in the next HELLO or
-tailed heartbeat, repeated until a reply follows a frame that carried it, and in every check-in once
-a station has asked since boot (and in the HELLO after a sniff: the request survives sniff, so the
-station learns what happened before the loss). Never on TRIGGERED, RELEASED, OTA frames or with the
-contact closed. Until a protocol 5 station asks, every frame is that of version 15 except the pflag
-bit and the protocol byte.
+The block (see [Frames](#frames)) goes out only after an ACK with LINK_R_RXQ, once per request: in
+the next HELLO or tailed heartbeat (a station that did not get it asks again in its next ACK). Once
+a station has asked since boot, also in every check-in and in the first HELLO after the probe's own
+sniff (an unanswered check-in), so the station learns what happened before the loss. Never on
+TRIGGERED, RELEASED, OTA frames or with the contact closed. Until a protocol 5 station asks, every
+frame is that of version 15 except the pflag bit and the protocol byte. Once per request keeps the
+long frame rare also when the downlink fails (see "Cost and risks" below): a lossy downlink adds no
+blocks, an unlinked AWAKE does not put one in every HELLO.
 
 The bring-up log (BOARD_RX_DIAG, default with the log) prints the interval in four more stats lines
 (firmware/probe_cc1310/README.md, "Receiver diagnostics"), a "link lost" / "link up" line at every
@@ -1047,7 +1062,8 @@ path) and up to 3 bad frames with their bytes.
 
 **The report.** The station asks a probe that advertises LINK_P_RXQ (`Config::rxqPeriodUs`, 10 s; at
 once after a relink or a probe restart; repeated in every ACK until a block arrives: a lossy downlink
-is exactly when it matters). The first block after a restart, a counter that went back or an
+is exactly when it matters). Never on its own in fixed-latency mode; there `probe rxq` asks once (the
+same repetition until a block arrives), and `probe status` shows the last report. The first block after a restart, a counter that went back or an
 inconsistent block only sets a baseline; then each block's differences against the previous one,
 set against our own counts in between (windows heard, replies sent = built - dropped, both counted
 before the frame that carries the block, as the probe counts), give:
@@ -1089,15 +1105,23 @@ gains `linkMin`, `linkTotal`, `probeRx` (null until a report) and `lastLoss` (nu
 READY low and stall the radio task).
 
 **Cost and risks.** A block costs 4.96 ms more TX every 10 s (about 1 % of the probe's active TX
-charge); during a one-way outage every ACKWIN heartbeat and HELLO carries it until a reply gets
-through (`rxqPeriodUs` is the knob). An ACK that asks is 1 byte longer (160 us). A closure that
-cuts a block-carrying heartbeat early leaves the station receiving that frame for its whole length
-(the CC1101 reads L bytes after the sync word): up to two TRIGGEREDs are lost and the third trips,
-about 11.3 ms after the edge instead of at most 7.6 ms (co-simulation), below the 20 ms late-trip
-limit, but above a 9 ms fixed-latency budget; it takes a closure in the 4.9 ms of one frame every 10
-s (about one closure in 2000). `nRxNok` on the CC1310 with `bUseCrc` 0 is not verified on the bench
-(it only moves windows between bad and other). A noise sample may still catch the start of a frame
-that never produced a sync word.
+charge). The probe sends one block per request it receives: with a lossy downlink the station's
+repeated request gets through now and then and each one that does costs one block (one per poll
+once the uplink delivers it); an unlinked AWAKE sends at most its first HELLO with it
+(`rxqPeriodUs` is the knob). An ACK that asks is 1 byte longer (160 us). A closure that cuts a
+block-carrying frame early leaves the station receiving that frame for its whole length (the CC1101
+reads L bytes after the sync word): up to two TRIGGEREDs are lost and the third trips, about 11.3 ms
+after the edge instead of at most 7.7 ms (co-simulation; about 11-12 ms with the CC1310's TX leads),
+below the 20 ms late-trip limit. The window is about 2 ms of each block frame (from its sync word
+until #2 would start after the frame's end): with one block every 10 s about one closure in 5000.
+Above a fixed-latency budget of 9 ms that would be a late trip, a position error of feed x about
+3 ms, so a station in fixed-latency mode never asks on its own (only `probe rxq`, once; the
+co-simulation sweeps closures across an ACKWIN heartbeat and the ACK in that mode with the default
+poll configuration: every trip at the budget). What remains there is a probe that a station asked
+since its boot: its check-in and the first HELLO after its own sniff carry the block (each at most
+once per event, and only while the link is already failing). `nRxNok` on the CC1310 with
+`bUseCrc` 0 is not verified on the bench (it only moves windows between bad and other). A noise
+sample may still catch the start of a frame that never produced a sync word.
 
 ## Remote parameters and directives
 

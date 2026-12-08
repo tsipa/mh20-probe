@@ -222,6 +222,8 @@ inline void statusLines(Out &o, const StationLink::Link &l, const StationLink::R
   } else {
     o.add("\nProbe report none");
   }
+  // Link::rxqWanted: a fixed-latency station asks only when the operator does.
+  if (l.cfg.fixedLatency && l.cfg.rxqPeriodUs) o.add(" (not polled in fixed-latency mode: probe rxq asks once)");
   if (l.lastLoss.known) {
     const LossRecord &x = l.lastLoss;
     o.add("\nLast loss %lu s ago: cause=%s last=%s seq=%u rssi=", static_cast<unsigned long>(Link::ageOf(now, x.atUs) / 1000000u),

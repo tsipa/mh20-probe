@@ -81,8 +81,9 @@ struct Config {
   // behave like a protocol 3 station (the tests model an older station with it).
   bool directives = true;
   // Protocol 5: how often the station asks a probe that advertises LINK_P_RXQ for its RX quality
-  // block (LINK_R_RXQ in an ACK, repeated until a block arrives; at once after a relink). 0 =
-  // never: behave like a protocol 4 station.
+  // block (LINK_R_RXQ in an ACK, repeated until a block arrives; at once after a relink); never
+  // on its own in fixed-latency mode (see Link::rxqWanted). 0 = never: behave like a protocol 4
+  // station.
   uint32_t rxqPeriodUs = 10000000u;
 };
 
@@ -382,7 +383,8 @@ enum Command : uint8_t {
   CMD_CONFIG_ERROR,    // a `probe config` line with an error (ParsedCommand::error)
   CMD_RESET,           // RESET directive
   CMD_AWAKE,           // arg = units of LINK_AWAKE_UNIT_S (0 = end now)
-  CMD_SIM              // arg = scenario 0..253, LINK_SIM_RESUME or LINK_SIM_STOP
+  CMD_SIM,             // arg = scenario 0..253, LINK_SIM_RESUME or LINK_SIM_STOP
+  CMD_RXQ              // `probe rxq`: ask for the probe's RX quality block once (also in fixed-latency mode)
 };
 enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID, RES_UNCHANGED };
 // Errors of `probe config set|default` (ParsedCommand::error).
@@ -458,7 +460,7 @@ inline ParsedCommand parse(const char *line) {
     {"help", CMD_HELP}, {"status", CMD_STATUS}, {"sleep", CMD_SLEEP}, {"wake", CMD_WAKE}, {"hold", CMD_HOLD},
     {"pair", CMD_PAIR}, {"update", CMD_UPDATE}, {"update off", CMD_UPDATE_OFF}, {"latency off", CMD_LATENCY_OFF},
     {"stats save", CMD_STATS_SAVE}, {"stats reset", CMD_STATS_RESET}, {"reset", CMD_RESET},
-    {"config", CMD_CONFIG_SHOW}, {"config retry", CMD_CONFIG_RETRY}};
+    {"config", CMD_CONFIG_SHOW}, {"config retry", CMD_CONFIG_RETRY}, {"rxq", CMD_RXQ}};
   for (const auto &w : words) if (sameText(line, w.text)) { r.cmd = w.cmd; return r; }
   r.cmd = CMD_INVALID;
   const char *a;
@@ -561,6 +563,7 @@ class Link {
   LossRecord lastLoss;
   RelinkRecord lastRelink;
   bool rxqWant = false;          // ask in every ACK until a block arrives (set at a relink)
+  bool rxqAsk = false;           // ... asked for by the operator (`probe rxq`), also in fixed-latency mode
 
   void begin(const Config &c = Config()) {
     *this = Link();
@@ -946,6 +949,9 @@ class Link {
       case CMD_RESET: return command(SLOT_RESET, 0);
       case CMD_AWAKE: return command(SLOT_AWAKE, arg);  // sleep mode stays: see awakeOverride()
       case CMD_SIM: return command(SLOT_SIM, arg);
+      case CMD_RXQ:  // RES_INFO: the probe has not shown LINK_P_RXQ (yet); asked once it does
+        rxqAsk = true;
+        return probe.tailKnown && (probe.tail.pflags & LINK_P_RXQ) ? RES_OK : RES_INFO;
       default: return RES_INVALID;
     }
   }
@@ -991,10 +997,13 @@ class Link {
   // The next ACK to the paired probe asks for its RX quality block: a protocol 5 probe (its tail
   // carries LINK_P_RXQ), and no block yet, one asked for after a relink, or the last one at least
   // rxqPeriodUs old. Repeated in every ACK until a block arrives: a lossy downlink is exactly when
-  // the report matters.
+  // the report matters (the probe sends one block per request it receives). Never on our own in
+  // fixed-latency mode: a closure that cuts the 8.48 ms block heartbeat early can cost two
+  // TRIGGEREDs and trip after about 11-12 ms, beyond the budget (docs/probe-link.md, "Link
+  // metrics"); the operator's `probe rxq` (rxqAsk) asks once anyway.
   bool rxqWanted(uint32_t now) const {
     return cfg.rxqPeriodUs && probe.tailKnown && (probe.tail.pflags & LINK_P_RXQ) &&
-           (rxqWant || !prx.known || since(now, prx.atUs) >= int32_t(cfg.rxqPeriodUs));
+           (rxqAsk || (!cfg.fixedLatency && (rxqWant || !prx.known || since(now, prx.atUs) >= int32_t(cfg.rxqPeriodUs))));
   }
   // Microseconds since the last RX quality block (saturating at AGE_MAX_US; 0 if none).
   uint32_t reportAgeUs(uint32_t now) const { return prx.known ? ageOf(now, prx.atUs) : 0u; }
@@ -1123,7 +1132,7 @@ class Link {
     if (q.gap > cur.pGapMax) cur.pGapMax = q.gap;
     prx.known = prx.baseline = true;
     prx.last = q; prx.atUs = endUs; prx.heard = heardNow; prx.sent = sentNow;
-    rxqWant = false;
+    rxqWant = rxqAsk = false;
     ++stats.rxqReports; ++cur.reports;
   }
 
@@ -1132,7 +1141,7 @@ class Link {
     hasRx = false;
     touchKnown = false;
     prx = ProbeRx();
-    seqKnown = everLinked = rxqWant = lastCheckin = lastReplySleep = false;
+    seqKnown = everLinked = rxqWant = rxqAsk = lastCheckin = lastReplySleep = false;
     contactState = tripPending = holding = tripRecent = holdRun = false;
     lateTimer = false;  // a late-trip error stays; its wait restarts at the next frame showing the contact open
     if (otaState != OTA_DONE && otaState != OTA_FAILED) otaState = OTA_IDLE;

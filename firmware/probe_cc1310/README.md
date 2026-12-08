@@ -909,8 +909,8 @@ else from the syndrome kept at capture; for an illegal length only the flipped l
 These lines are about 100 characters (8.7 ms):
 
 ```
-rx bad: crc 5d1e/9a40 rssi -61: 0a 8a 00 55 fd 37 41 c8 3f 9a 40 fix=1.3
-rx ok: crc 2b7c/2b7c rssi -60: 0a 82 00 55 fd 37 42 c8 40 2b 7c
+rx bad: crc b9b6/a76c rssi -61: 0a 8a 00 55 fd 37 41 c8 3f a7 6c fix=1.3
+rx ok: crc 7144/7144 rssi -60: 0a 82 00 55 fd 37 42 c8 40 71 44
 ```
 
 **RX quality** (protocol 5; the counts in every build, the lines with `BOARD_RX_DIAG`). The core
@@ -926,10 +926,12 @@ link up: down 120.114 s, first reply 0.110 s, rssi -60, win 1 ok 1 bad 0 sil 0
 ```
 
 `lost` is an unanswered check-in (the probe sniffs on its own; a SLEEP is none); the counts are
-those since the last stats lines; `down` is measured on the RTC between the two lines, `-` for the
-first link since boot, `first reply` from boot or WAKE. In every build (field images too, without a
+those since the last stats lines; `down` is measured on the RTC from the `link lost` line, `-` if no
+loss was recorded since the last link (the first link since boot, a link after a SLEEP or after an
+AWAKE that ended unlinked), `first reply` from boot or WAKE. In every build (field images too, without a
 log) the station can ask for these counts over the radio: after an ACK with `LINK_R_RXQ` the next
-HELLO or tailed heartbeat carries the 23-byte RX quality block (docs/probe-link.md, "Link metrics").
+HELLO or tailed heartbeat carries the 23-byte RX quality block, once per request
+(docs/probe-link.md, "Link metrics").
 
 They tell the causes of a deaf receiver apart: the station repeats its WAKE with gaps of
 3.5 ms, so a window without a frame but with high readings means a station signal that arrives

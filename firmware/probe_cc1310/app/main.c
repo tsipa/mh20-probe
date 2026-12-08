@@ -1993,10 +1993,10 @@ static bool noted_hello;  /* the boot HELLO phase runs */
    quality counts after every step: "lost" when the probe sniffed on its own (an unanswered
    check-in, probe_rxq()->losses), "up" when it linked. Two slots: printed within a sleep. The
    counts are those since the last stats snapshot (rq_last, also the base of the stats lines).
-   "down" is measured on the 64-bit RTC between the records, so it has no reach limit. */
+   "down" is measured on the 64-bit RTC from the loss record (so it has no reach limit), once. */
 typedef struct {
   uint32_t ms;                /* lost: age of the last reply; up: time to the first reply (last_gap_us) */
-  uint32_t down_s;            /* up: since the previous loss record (down_known) */
+  uint32_t down_s;            /* up: since the loss record not yet used by an "up" (down_known) */
   uint16_t down_ms;
   bool down_known;
   int8_t rssi;                /* the last station frame for this probe */
@@ -2026,6 +2026,8 @@ static void link_note(uint32_t now, bool up) {
       e->down_s = (uint32_t)(d >> 32);
       e->down_ms = (uint16_t)((((uint64_t)(uint32_t)d) * 1000u) >> 32);
     }
+    link_lost_seen = false;  /* one "down" per loss: a later link without a new loss record (after a
+                                SLEEP, or an AWAKE that ended unlinked) prints "-" */
   } else {
     const int32_t age = (int32_t)(now - q->last_ok_us);
     e->ms = age > 0 ? (uint32_t)age / 1000u : 0u;

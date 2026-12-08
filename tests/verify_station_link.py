@@ -36,7 +36,7 @@ US_PER_BYTE = 160
 def airtime(L): return (4 + 4 + 1 + L) * US_PER_BYTE
 WAKE_GAP, READY_TIMEOUT, REWAKE, TX_TIMEOUT = 3500, 350000, 1000000, 15000
 CMD = dict(none=0, help=1, status=2, sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, invalid=11,
-           stats_save=12, stats_reset=13)
+           stats_save=12, stats_reset=13, rxq=22)
 RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID = 0, 1, 2, 3
 OTA_IDLE, OTA_OFFERED, OTA_TRANSFER, OTA_VERIFY, OTA_DONE, OTA_FAILED = range(6)
 ST_RESTARTED, ST_OLD_VERSION = 0xFE, 0xFD
@@ -1272,6 +1272,7 @@ def parse_commands():
     # The older commands keep their codes.
     for word in ('status', 'sleep', 'wake', 'hold', 'pair', 'update'): assert p('probe ' + word)[0] == CMD[word]
     assert p('probe latency 6500')[:2] == (CMD['latency'], 6500) and p('probe stats reset')[0] == CMD['stats_reset']
+    assert p('probe rxq')[0] == CMD['rxq'] and p('probe rxq 1')[0] == CMD['invalid'] and p('probe rxqs')[0] == CMD['invalid']
 
 def desired_blob():
     call('init')
@@ -2348,6 +2349,42 @@ def rxq_poll_rules(base):
         r = m.hb(win=k % 5 == 4, tail=T5 if k == 14 else None, block=pl.rxq(win=3, ok=3) if k == 14 else b'')
         if r: asked.append(bool(r['rflags'] & R_RXQ))
     assert asked == [True, True, False, False, False, False, True, True, True, True, True, True], asked
+    # Fixed-latency mode: never on our own (a cut block heartbeat can cost two TRIGGEREDs, beyond the
+    # budget): not at the first HELLO, not after 15 s, not after a relink. `probe rxq` asks in every ACK
+    # until a block arrives, then no more; latency off resumes the period.
+    s = Station(base, PID)
+    assert call('command', CMD['rxq'], 0) == RES_INFO  # no tail with LINK_P_RXQ seen yet
+    s = Station(base, PID)
+    assert call('command', CMD['latency'], 9000) == RES_OK
+    m = M5(s)
+    asked = [m.hello()['rflags'] & R_RXQ]
+    for k in range(150):
+        r = m.hb(win=k % 5 == 4)
+        if r: asked.append(r['rflags'] & R_RXQ)
+    t_last = m.t  # a link loss, the WAKE cycle, then a relink
+    s.poll(t_last + READY_TIMEOUT + 1)
+    t = t_last + REWAKE
+    for _ in range(3):
+        assert s.poll(t)['type'] == WAKE
+        s.done(t + 1500); t += WAKE_GAP + 1500
+    m.t = t
+    asked.append(m.hello(pf=0, dt=1000)['rflags'] & R_RXQ)
+    for k in range(10):
+        r = m.hb(win=k % 5 == 4)
+        if r: asked.append(r['rflags'] & R_RXQ)
+    assert not any(asked) and met('rxqPolls') == 0 and met('relinks') == 1 and len(asked) == 34, asked
+    assert call('command', CMD['rxq'], 0) == RES_OK
+    asked = []
+    for k in range(20):
+        r = m.hb(win=k % 5 == 4, tail=T5 if k == 14 else None, block=pl.rxq(win=3, ok=3) if k == 14 else b'')
+        if r: asked.append(bool(r['rflags'] & R_RXQ))
+    assert asked == [True, True, False, False] and met('rxqPolls') == 2 and met('rxqReports') == 1, asked
+    for k in range(150):
+        r = m.hb(win=k % 5 == 4)
+        assert not r or not r['rflags'] & R_RXQ, k
+    assert call('command', CMD['latency_off'], 0) == RES_OK
+    r = m.hb(win=True)
+    assert r['rflags'] == R_RXQ and met('rxqPolls') == 3  # the last block is 15 s old
 
 def link_text(base):
     s = Station(base, PID)
@@ -2412,6 +2449,11 @@ def link_text(base):
     assert len(lines) == 5 and lines[0].startswith('Link last minute (') and lines[1].startswith('Link totals frames=')
     assert lines[2].startswith('Probe report #1 (') and ' sniff=5/3 | totals win=38 ' in lines[2]
     assert lines[3].startswith('Last loss 1 s ago: cause=silent last=HEARTBEAT') and lines[4].startswith('Last relink 0 s ago: first=HELLO')
+    assert 'not polled' not in st
+    call('command', CMD['latency'], 9000)
+    lines = ltext(5, now()).split('\n')
+    assert len(lines) == 5 and lines[2].endswith(' (not polled in fixed-latency mode: probe rxq asks once)'), lines[2]
+    call('command', CMD['latency_off'], 0)
     j = json.loads('{' + ltext(6, now())[1:] + '}')
     assert j['lastLoss'] == {'ageS': 1, 'cause': 'silent', 'lastType': 'HEARTBEAT', 'rssi': -60, 'lqi': 32}  # 2 s - 350 ms ago
     # Cut to the buffer like the sketch's: always terminated.

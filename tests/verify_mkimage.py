@@ -1611,9 +1611,21 @@ up = lines_of(h.log(), b'] link up: ')
 t_lost = float(lost[0][1:lost[0].index(b']')])
 m = re.fullmatch(rb'\[(\d+\.\d{3})\] link up: down (\d+\.\d{3}) s, first reply 0\.\d{3} s, rssi -60, win \d+ ok \d+ bad \d+ sil 0', up[1])
 assert len(up) == 2 and m and abs(float(m.group(2)) - (float(m.group(1)) - t_lost)) < 0.01, up
+# A SLEEP and a WAKE: no loss since the last link, so "down -" (not the time since the old loss).
+answer_once(h, pl.sleep(PROBE_ID))
+assert h.mode() == 0
+h.queue_wake(0)
+while h.mode() == 0:
+    h.app_step()
+answer_windows(h, ACK, h.time_us() + 2000000)
+h.app_run(h.time_us() // 1000 + 3000, 100000)
+up = lines_of(h.log(), b'] link up: ')
+assert len(up) == 3 and re.fullmatch(rb'\[\d+\.\d{3}\] link up: down - s, first reply 0\.\d{3} s, rssi -60, win \d+ ok \d+ bad \d+ sil 0', up[2]), up
+assert len(lines_of(h.log(), b'] link lost: ')) == 1
 print('PASS: RX quality on the platform: a minute of ACKs (rq_ok = rq_win, -60 dBm, 500 ms gaps), then ACKs with one '
       'flipped bit (rq_bad = rq_win = rx_bad, bad_rssi -60, "rx bad:" dumps ending fix=1.3) until the check-in (a loss); '
-      '"link up" at the first reply and after the WAKE (down %s s), "link lost" at the check-in.' % m.group(2).decode())
+      '"link up" at the first reply and after the WAKE (down %s s), "link lost" at the check-in; after a SLEEP and a '
+      'WAKE "down -".' % m.group(2).decode())
 # The dump locator: one flip (fix=1.3), two flips (fix=none: never one bit), the length byte (fix=0.0, the
 # whole frame in the dump: 11 bytes of the ACK and one more).
 h = boot_host()
@@ -1625,8 +1637,25 @@ h.app_run(h.time_us() // 1000 + 2000, 100000)
 bad = lines_of(h.log()[n0:], b'] rx bad: ')
 assert [l.rsplit(b' ', 1)[1] for l in bad] == [b'fix=1.3', b'fix=none', b'fix=0.0'], bad
 assert bad[2].split(b': ', 2)[2].startswith(b'0b 82 78 56 34 12'), bad[2]
+# Entries longer than the dump (a CONFIG DIRECTIVE, L 30; 15 bytes kept): the locator works from the
+# syndrome kept at capture, for a flip beyond the dump and one inside it; the CRC pair as computed.
+h = boot_host()
+answer_once(h, ACK)
+n0 = len(h.log())
+cfg = pl.directive(PROBE_ID, op=pl.D_CONFIG, args=pl.cfg_block(trigger_burst=3))
+long_bad = [flipped(cfg, 20 << 3 | 5), flipped(cfg, 6 << 3 | 2)]
+assert cfg[0] == 30 and [pl.crc_fix_reference(f) for f in long_bad] == [20 << 3 | 5, 6 << 3 | 2]
+for f in long_bad:
+    answer_once(h, f)
+h.app_run(h.time_us() // 1000 + 2000, 100000)
+bad = lines_of(h.log()[n0:], b'] rx bad: ')
+assert [l.rsplit(b' ', 1)[1] for l in bad] == [b'fix=20.5', b'fix=6.2'], bad
+for l, f in zip(bad, long_bad):
+    crc = b'crc %04x/%04x rssi ' % (pl.crc16(f[:f[0] - 1]), f[f[0] - 1] << 8 | f[f[0]])
+    assert crc in l and l.split(b': ', 2)[2].startswith(b' '.join(b'%02x' % x for x in f[:15]) + b' fix='), l
 print('PASS: dump locator: "rx bad:" lines end with fix=1.3 (one flipped bit), fix=none (two), fix=0.0 (the length byte, '
-      'with the whole frame in the dump).')
+      'with the whole frame in the dump); a CONFIG DIRECTIVE (L 30, longer than the dump) from the syndrome kept at '
+      'capture: fix=20.5 (beyond the dump) and fix=6.2, with the computed / received CRC pair.')
 # Sniff RSSI: the first reading of each RX (the receiver start) is skipped, a reading of 0 dBm dropped.
 h = boot_host()
 h.set_rssi_first(1, 0)

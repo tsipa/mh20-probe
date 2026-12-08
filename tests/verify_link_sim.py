@@ -22,10 +22,11 @@ check-in rescue, stay-awake with the station gone, RESET during a closure, closu
 CONFIG and SIM replies, an update with a desired set, protocol 1 / 3 probes and an older station.
 Protocol 5: the station polls the probe's RX quality block every 10 s (the default); the link metrics
 against the channel's ground truth (a clean channel, the version 14 fault as P_DOWN_BAD, muted replies,
-missed probe frames), older images and an older station never polled, the trip path with the poll on.
-Scenarios that aim closures at frame boundaries computed for plain heartbeats, or check exact ACK
-lengths, run with a protocol 4 station (ST_RXQ_S 0); test_link_metrics sweeps closures across
-block-carrying frames with the poll on.
+missed probe frames), older images and an older station never polled, the trip path with the poll on,
+fixed-latency mode never polled on its own. Scenarios that aim closures at frame boundaries computed
+for plain heartbeats, or check exact ACK lengths, run with a protocol 4 station (ST_RXQ_S 0);
+test_link_metrics sweeps closures across block-carrying frames with the poll on, and across plain
+heartbeats and ACKs in fixed-latency mode with the default poll configuration.
 Writes build/tests/link-sim-validation.json."""
 from collections import namedtuple
 from pathlib import Path
@@ -76,7 +77,7 @@ WINK = {n: i for i, n in enumerate(
     'pGapMax foreign'.split())}
 LATE_HOLD = 120 * S  # LINK_STATION_LATE_HOLD_US
 CMD = dict(sleep=3, wake=4, hold=5, pair=6, update=7, update_off=8, latency=9, latency_off=10, config_set=15,
-           config_default=16, config_retry=17, reset=19, awake=20, sim=21)
+           config_default=16, config_retry=17, reset=19, awake=20, sim=21, rxq=22)
 R_TX, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT, R_SVC, R_LED, R_TAIL = range(1, 15)
 PROBE, STATION, INTF, STATION2 = 0, 1, 2, 3
 M_SNIFF, M_ACTIVE, M_TRIGGERED, M_RELEASING, M_OTA = range(5)
@@ -2223,7 +2224,9 @@ def test_link_metrics():
     up_lost and sequence losses, exactly those the channel lost. Protocol 1, 3 and 4 probes are never
     asked, a protocol 4 station never asks (no frame longer than the tail). The trip path keeps its
     bounds: TRIGGERED and CONTACT heartbeats never longer, closures across a block-carrying heartbeat
-    and its ACK within the radio-on worst case."""
+    and its ACK within the radio-on worst case (two TRIGGEREDs lost for an early cut). In fixed-latency
+    mode (9 ms) with the default poll the station never asks on its own: no block frame, closures swept
+    across an ACKWIN heartbeat and its ACK all trip at the budget; `probe rxq` gets one block."""
     import random
     def W(s, k):
         return s.u('station_window', WINK[k])
@@ -2233,7 +2236,8 @@ def test_link_metrics():
     hot_max = IRQ_LAT + LEAD_HOT + TRIG_AIR + LEAD_HOT + TRIG_AIR + ST_FEED + 10
     # A closure that cuts a block-carrying heartbeat early leaves the station receiving it for its whole
     # length (the CC1101 reads L bytes after the sync word): up to two TRIGGEREDs are lost, the third trips.
-    # About once in 2000 closures (4.9 ms of one frame every 10 s); still far below the 20 ms late limit.
+    # A window of about 2 ms of one frame every 10 s (about once in 5000 closures), below the 20 ms late
+    # limit; never in fixed-latency mode, where the station does not ask (f).
     hot2_max = hot_max + LEAD_HOT + TRIG_AIR
     # (a) Clean channel.
     s = linked_pair(seed=401)
@@ -2365,15 +2369,52 @@ def test_link_metrics():
         if name == 'proto4':
             assert s.ss('rxqPolls') == 0 and s.ss('proto') == 4
         lat, rel, _ = closure_cycle(s, 4, random.Random(442))
+    # (f) Fixed-latency mode (9 ms, the bench setting) with the default poll: the station never asks on its
+    # own (a cut block heartbeat could cost two TRIGGEREDs, beyond the budget), so no probe frame is longer
+    # than the tail; closures swept across an ACKWIN heartbeat and the station's ACK all trip at the budget,
+    # none late. `probe rxq` asks once: one block, one report.
+    s = linked_pair(seed=451)
+    assert s.cmd('latency', 9000) == 0
+    s.runfor(1 * S)  # a request already on its way is answered
+    t0, polls0, rep0 = s.now(), s.ss('rxqPolls'), s.ss('rxqReports')
+    s.runfor(30 * S)
+    assert s.ss('rxqPolls') == polls0 and all(x.L <= 27 for x in s.tx(PROBE, since=t0)), s.ss('rxqPolls') - polls0
+    fixed = []
+    for off in range(0, HB_AIR + ST_REPLY + ACK_SVC_AIR + 600, 250):
+        s.runfor(1 * S)
+        win = [x for x in s.tx(PROBE, [pl.HEARTBEAT]) if x.flags & pl.F_ACKWIN][-1]
+        nxt = win.t + 500 * MS
+        while nxt < s.now() + 20 * MS:
+            nxt += 500 * MS
+        tc = nxt + off
+        s.contact(tc, tc + 50 * MS)
+        s.run(tc + 1 * S)
+        hb = s.tx(PROBE, [pl.HEARTBEAT], since=nxt - 1000, until=nxt + 1000, whole=False)
+        assert len(hb) == 1 and hb[0].flags & pl.F_ACKWIN and hb[0].L <= 27, (off, hb)
+        trip = s.first_out(TRIP, tc) - tc
+        assert 0 <= trip - 9000 <= 120, (off, trip)
+        fixed.append(trip)
+    assert s.ss('lateTrips') == 0 and s.ss('lateErrors') == 0 and s.ss('rxqPolls') == polls0 and len(fixed) >= 28
+    assert all(x.L <= 27 for x in s.tx(PROBE, since=t0))
+    t1 = s.now()
+    assert s.cmd('rxq') == 0
+    s.runfor(3 * S)
+    blk = [x for x in s.tx(PROBE, since=t1) if x.L > 27]
+    assert len(blk) == 1 and blk[0].L == BLOCK_HB_L and s.ss('rxqReports') == rep0 + 1, blk
+    s.runfor(30 * S)
+    assert s.ss('rxqReports') == rep0 + 1 and all(x.L <= 27 for x in s.tx(PROBE, since=t1 + 3 * S))
+    report['link_metrics_fixed_latency_sweep_us'] = [min(fixed), max(fixed)]
     print('PASS: link metrics end to end (protocol 5): clean channel %d windows = heard = sent = ok in a minute (reports '
           'every 10 s); P_DOWN_BAD 89 %%: down_lost %d of %d sent, bad %d, silent %d; then a check-in loss (cause '
           'checkin) and %d of %d sniff windows with a corrupted WAKE in the report after the wake; muted replies '
           'silent and lost down; missed probe frames exactly up_lost %d and seq_lost %d; protocol 1/3/4 probes and a '
           'protocol 4 station: no poll, no longer frame; the trip path: TRIGGERED and CONTACT heartbeats never longer, '
           'closures across a block-carrying heartbeat and its ACK within %d us (bound %d), an early cut of it %d us '
-          '(two TRIGGEREDs lost, bound %d, below the 20 ms late limit).'
+          '(two TRIGGEREDs lost, bound %d, below the 20 ms late limit); fixed-latency mode (9 ms): no poll, no block '
+          'frame, %d closures across a heartbeat and its ACK at %d..%d us, none late; probe rxq: one block.'
           % (d[0], down, report['link_metrics_down_bad']['sent'], bad, sil, snf_bad, snf, up,
-             len(lost), max(t for two, t in aimed if not two), hot_max, max(t for two, t in aimed if two), hot2_max))
+             len(lost), max(t for two, t in aimed if not two), hot_max, max(t for two, t in aimed if two), hot2_max,
+             len(fixed), min(fixed), max(fixed)))
 
 
 def main():

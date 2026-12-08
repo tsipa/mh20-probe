@@ -282,10 +282,11 @@ static void apply_config(probe_core_t *c, const uint8_t *a, uint32_t now) {
    sniff timing and wakes with defaults. sleep_cmd: the station sent SLEEP (no failure). */
 static void enter_sniff(probe_core_t *c, uint32_t now, bool sleep_cmd) {
   /* RX quality: the running gap ends here (frozen in sniff); a sniff the probe starts itself is
-     an unanswered check-in (both callers with sleep_cmd false are check-in expiries). rxq.req
-     survives, so the HELLO after the next WAKE carries the block. */
+     an unanswered check-in (both callers with sleep_cmd false are check-in expiries). After one,
+     the HELLO after the next WAKE carries the block once a protocol 5 station has asked since
+     boot, so the station learns what happened before the loss. */
   if (c->rxq.gap_run) { rxq_gap(&c->rxq, rxq_gap_now(c, now)); c->rxq.gap_run = false; }
-  if (!sleep_cmd) c->rxq.losses++;
+  if (!sleep_cmd) { c->rxq.losses++; if (c->rxq.peer) c->rxq.req = true; }
   if (c->cfg_src != LINK_SRC_DEFAULTS)
     revert(c, sleep_cmd ? LINK_RV_SLEEP : c->cfg_src == LINK_SRC_PROBATION ? LINK_RV_LINK_LOST : LINK_RV_LINK_TIMEOUT);
   c->awake = c->checkin = c->force_win = false;
@@ -508,7 +509,7 @@ static bool on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
      status tail delivers the pending report. Any reply also answers a check-in. The same holds
      for the RX quality block: delivered, it closes the report period. */
   if (c->tail_out) c->report = false;
-  if (c->rxq.out) { c->rxq.req = false; c->rxq.rseq++; rxq_period_reset(&c->rxq); }
+  if (c->rxq.out) { c->rxq.rseq++; rxq_period_reset(&c->rxq); }
   c->tail_out = c->checkin = c->booted = c->rxq.out = false;
   /* A station set is proven when the station still answers once the probation time is up. */
   if (c->cfg_src == LINK_SRC_PROBATION && c->cfg_ripe) { c->cfg_src = LINK_SRC_CONFIRMED; c->report = true; }
@@ -528,8 +529,9 @@ static bool on_frame(probe_core_t *c, const probe_event_t *ev, uint32_t now) {
     }
     c->service = service;
     if (m.u.ack.rflags & LINK_R_QUERY) c->report = true;  /* a station that restarted asks for the tail */
-    /* A protocol 5 station asks for the RX quality block: it rides with the tail of the next HELLO
-       or tailed heartbeat (and of every check-in from now on) until a reply follows it. */
+    /* A protocol 5 station asks for the RX quality block: it rides once with the tail of the next
+       HELLO or tailed heartbeat (and of every check-in from now on); the station asks again in its
+       next ACK if it did not get it. */
     if (m.u.ack.rflags & LINK_R_RXQ) c->rxq.req = c->rxq.peer = true;
   }
   switch (m.type) {
@@ -681,7 +683,10 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
   /* Status tail: always in HELLO; in a heartbeat only with a reply window, the contact open and
      a check-in, a pending report or a requested RX quality block, so the steady state and the
      trip path cost nothing. The block (protocol 5) rides only with the tail and never with the
-     contact closed: it is never on TRIGGERED, RELEASED, OTA or CONTACT frames. */
+     contact closed: it is never on TRIGGERED, RELEASED, OTA or CONTACT frames. It goes out once
+     per request: a closure that cuts a frame this long early costs the station up to two
+     TRIGGEREDs (docs/probe-link.md, "Link metrics"), so a lossy downlink must not put it on every
+     window, nor an unlinked AWAKE on every HELLO. */
   const bool tail = hello || (ackwin && !c->contact && (c->checkin || c->report || c->rxq.req));
   const bool block = tail && c->rxq.req && !c->contact;
   if (tail) {
@@ -704,6 +709,7 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
   const probe_action_t *a = act_tx(c, now, cold, n, ackwin ? k->ack_window_us : 0u, !(c->contact && c->unsettled), led);
   c->tail_out = tail;
   c->rxq.out = block;
+  if (block) c->rxq.req = false;
   return a;
 }
 

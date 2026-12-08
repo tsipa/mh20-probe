@@ -38,8 +38,8 @@
 //     type, and a dropped reply leaves its link unrefreshed.
 //   - Protocol 5 probes set LINK_P_RXQ in every status tail and, after an ACK with LINK_R_RXQ,
 //     append the RX quality block (link_rxq_t) after the tail of the next HELLO or tailed
-//     HEARTBEAT. A station sets LINK_R_RXQ only for a probe whose tail carries LINK_P_RXQ;
-//     older stations never ask and ignore a longer body.
+//     HEARTBEAT, once per request. A station sets LINK_R_RXQ only for a probe whose tail
+//     carries LINK_P_RXQ; older stations never ask and ignore a longer body.
 // HELLO carries the probe's protocol (LINK_PROTO_VERSION of its image).
 #ifndef LINK_PROTOCOL_H
 #define LINK_PROTOCOL_H
@@ -368,8 +368,10 @@ typedef struct {
   uint8_t cfg_state, pflags, dir_id, dir_res, dir_det;
 } link_tail_t;
 
-/* RX quality block (protocol 5): the probe's view of the station's replies, sent after an ACK
-   with LINK_R_RXQ, directly after the status tail of a HELLO or HEARTBEAT (never without it).
+/* RX quality block (protocol 5): the probe's view of the station's replies, sent once after an
+   ACK with LINK_R_RXQ (and in a check-in and the HELLO after a probe-initiated sniff, once a
+   station has asked since boot), directly after the status tail of a HELLO or HEARTBEAT (never
+   without it, never with the contact closed).
    Totals since the probe's boot are cumulative and wrap, so a lost or repeated block changes
    nothing: the station takes differences. 23 bytes, u16 little-endian:
      q0      layout (LINK_RXQ_LAYOUT; a receiver decodes the first 23 bytes of any layout >= 1)

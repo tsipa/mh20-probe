@@ -2476,23 +2476,26 @@ def test_rxq_report():
     send(s, pl.ack(ID))
     plain = send(s, pl.ack(ID))
     assert not plain.m['has_tail'] and not rxq(s, 'peer')
-    # LINK_R_RXQ: the next window's heartbeat carries tail + block (L 44); repeated until answered.
+    # LINK_R_RXQ: the next window's heartbeat carries tail + block (L 44), once per request (a closure that
+    # cuts it early costs the station two TRIGGEREDs); a station that did not get it asks again.
     w0 = rxq(s, 'win')
     send(s, pl.ack(ID, rflags=pl.R_RXQ))
     assert rxq(s, 'req') and rxq(s, 'peer')
     b1 = send(s, None)
     assert b1.tx[0] == 44 and pl.airtime(b1.tx) == TAIL_HB_RXQ_AIR and b1.m['has_rxq'] and b1.win == 3000
-    assert tail_of(b1)['pflags'] == pl.P_RXQ
+    assert tail_of(b1)['pflags'] == pl.P_RXQ and not rxq(s, 'req') and rxq(s, 'rseq') == 0  # sent, not delivered
     q1 = b1.m['rxq']
     assert (q1['layout'], q1['rseq'], q1['win'], q1['ok'], q1['links'], q1['snf']) == (1, 0, w0 + 1, rxq(s, 'ok'), 1, 0)
     assert (q1['rssi_min'], q1['rssi_max']) == (-50, -47) and -50 <= q1['rssi_avg'] <= -47 and q1['bad_rssi'] == pl.RSSI_NONE
-    b2 = send(s, pl.ack(ID))  # still requested (the last one was not answered): this one is answered
-    q2 = b2.m['rxq']
-    assert b2.m['has_rxq'] and q2['rseq'] == 0 and q2['win'] == q1['win'] + 1 and q2['silent'] == q1['silent'] + 1
-    assert q2['gap'] >= 99 and q2['gap'] > q1['gap'] >= 49  # the ongoing gap (10 ms units) grew by a window
+    b2 = send(s, pl.ack(ID, rflags=pl.R_RXQ))  # not again unasked; the station asks again
+    assert not b2.m['has_tail'] and b2.tx[0] == 13 and rxq(s, 'req') and rxq(s, 'rseq') == 0
+    b3 = send(s, pl.ack(ID))  # this one is answered
+    q3 = b3.m['rxq']
+    assert b3.m['has_rxq'] and q3['rseq'] == 0 and q3['win'] == q1['win'] + 2 and q3['silent'] == q1['silent'] + 1
+    assert q3['gap'] >= 99 and q3['gap'] > q1['gap'] >= 49  # the period's longest gap (10 ms units): over b1's window
     assert rxq(s, 'rseq') == 1 and not rxq(s, 'req') and rxq(s, 'p_rssi_n') == 1  # the delivering reply opens the period
-    b3 = send(s, pl.ack(ID))
-    assert not b3.m['has_tail'] and b3.tx[0] == 13
+    b4 = send(s, pl.ack(ID))
+    assert not b4.m['has_tail'] and b4.tx[0] == 13
     # Never on TRIGGERED, RELEASED, CONTACT heartbeats, OTA_REQ or OTA_RESULT (lengths too), even requested.
     send(s, pl.ack(ID, rflags=pl.R_RXQ))
     T = s.now() + 1000
@@ -2505,8 +2508,8 @@ def test_rxq_report():
             assert a.tx[0] == 15, a
     first = [a for a in s.tx(pl.HEARTBEAT, since=T + 1200 * MS) if a.win][0]
     assert first.m['has_rxq'] and first.tx[0] == 44  # the request goes out at the first window after the release
-    send(s, pl.offer(ID, 1, V2, 9000, 0))  # a reply: delivers the block; OTA mode
-    assert s.u('mode') == M_OTA and not rxq(s, 'req')
+    o = send(s, pl.offer(ID, 1, V2, 9000, 0))  # the block went out once (unanswered), not here; OTA mode
+    assert s.u('mode') == M_OTA and not rxq(s, 'req') and not o.m['has_rxq']
     send(s, pl.ack(ID, rflags=pl.R_RXQ))  # asked again in an OTA_REQ window (an OTA miss)
     assert rxq(s, 'req')
     t_ota = s.now()
@@ -2521,7 +2524,8 @@ def test_rxq_report():
     b = send(s, pl.ack(ID, rflags=pl.R_SERVICE))
     assert s.u('service') and b.m['has_rxq'] and tail_of(b) and not send(s, pl.ack(ID)).m['has_tail']
     # After a station asked once: the check-in frame carries the block, and the HELLO after the sniff
-    # and the WAKE (the request survives sniff), with the sniff windows that led to it.
+    # and the WAKE (the probe's own sniff entry asks again), with the sniff windows that led to it;
+    # only that HELLO, not the ones after it.
     last = [a for a in s.acts if a.ev == EV_RX_FRAME][-1].te
     slot = -(-(last + 30 * S) // (100 * MS)) * 100 * MS
     s.run(slot + 1 * S)
@@ -2530,21 +2534,35 @@ def test_rxq_report():
     assert ci.m['rxq']['checkins'] == 1 and ci.m['rxq']['losses'] == 0 and ci.m['rxq']['gap'] >= 2990
     sniff_t = [a for a in s.all() if a.mode == M_SNIFF][0].t
     s.cycle(sniff_t + 119 * S, sniff_t + 121 * S, 6380, pl.wake(ID))
-    s.run(sniff_t + 121 * S)
-    h = s.tx(pl.HELLO, since=sniff_t)[0]
+    s.run(sniff_t + 122 * S)
+    hs = s.tx(pl.HELLO, since=sniff_t)
+    h = hs[0]
     q = h.m['rxq']
     assert h.tx[0] == 50 and pl.airtime(h.tx) == HELLO_RXQ_AIR and (q['losses'], q['checkins'], q['snf'], q['snf_bad']) == (1, 1, 2, 0)
     assert q['gap'] >= 2990 and q['gap_boot'] >= 2990 and q['links'] == 1  # the period's gap: the one before the sniff
+    assert len(hs) >= 9 and all(a.tx[0] == 27 for a in hs[1:]), [a.tx[0] for a in hs]
     wake_t = [a for a in s.acts if a.kind == RX_A and a.ev == EV_RX_FRAME][-1].te
     assert rxq(s, 'gap_run') and rxq(s, 'last_ok_us') == s.clock(wake_t)  # restarted at the WAKE
+    # A request and then a lost downlink in an AWAKE: the block goes out once, not in every window until
+    # a reply gets through, nor in the HELLO of every slot once the probe counts as unlinked.
+    s = linked_sim()
+    send(s, dirf(pl.D_AWAKE, bytes([12]), 3))  # 120 s
+    send(s, pl.ack(ID, rflags=pl.R_RXQ))
+    t0 = s.now()
+    s.run(t0 + 60 * S)
+    blk = [a for a in s.tx(since=t0) if a.m and a.m['has_rxq']]
+    hellos = s.tx(pl.HELLO, since=t0)
+    assert len(blk) == 1 and blk[0].tx[0] == 44 and s.u('awake_on') and not s.u('linked'), blk
+    assert len(hellos) >= 250 and all(a.tx[0] == 27 for a in hellos), len(hellos)
     # A station that never asks (protocol 4): frames as in version 15 apart from the pflag and the proto.
     s = linked_sim()
     s.run(40 * S, acker())
     assert all(not a.m['has_rxq'] for a in s.tx()) and not rxq(s, 'peer')
     print('PASS: RX quality block: only after an ACK with LINK_R_RXQ, in the next HELLO or ACKWIN heartbeat (L 44, '
-          '8.48 ms; HELLO L 50), repeated until a reply follows (rseq +1, period restarted), never on TRIGGERED, '
+          '8.48 ms; HELLO L 50), once per request (a reply after it: rseq +1, period restarted), never on TRIGGERED, '
           'RELEASED, CONTACT, OTA_REQ or OTA_RESULT frames; with QUERY and SERVICE; once asked, every check-in and the '
-          'HELLO after a loss carry it; a station that never asks sees version 15 frames.')
+          'first HELLO after a loss carry it; a lost downlink in an AWAKE: one block, not in the HELLO of every slot; '
+          'a station that never asks sees version 15 frames.')
 
 
 def test_rxq_wire():

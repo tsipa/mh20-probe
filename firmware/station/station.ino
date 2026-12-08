@@ -624,7 +624,7 @@ void printProbeStatus() {
   ProbeParamText::statusLine(o, st, now);
   Serial.println(line);
   // Link metrics (LinkStatsText.h): the last minute, totals, the probe's last report, loss, relink.
-  static char metrics[1280];
+  static char metrics[1536];
   ProbeParamText::Out m(metrics, sizeof(metrics));
   LinkStatsText::statusLines(m, st, lastRadio, now);
   Serial.println(metrics);
@@ -694,7 +694,7 @@ bool probeCommand(const char *line) {
   if (c == StationLink::CMD_HELP) {
     Serial.println("probe status | probe sleep | probe wake | probe hold | probe pair");
     Serial.println("probe update | probe update off | probe latency <1000-60000 us> | probe latency off");
-    Serial.println("probe stats save | probe stats reset");
+    Serial.println("probe stats save | probe stats reset | probe rxq");
     Serial.println("probe config | probe config set <name> <value> | probe config default [<name>] | probe config retry");
     Serial.println("probe reset | probe awake <1-1800 s>|off | probe sim <n>|on|off");
     return true;
@@ -732,6 +732,10 @@ bool probeCommand(const char *line) {
       if (c == StationLink::CMD_STATS_RESET) Serial.println("Touch statistics cleared.");
       Serial.println(storeTouchStats() ? "Touch statistics saved (READY is held low during the write)."
                                        : "Could not save the touch statistics.");
+      break;
+    case StationLink::CMD_RXQ:
+      if (r == StationLink::RES_OK) Serial.println("RX quality report requested: the probe sends it with its next reply window (probe status shows it).");
+      else Serial.println("RX quality report requested: the probe has not shown support for it (protocol 5) yet; asked when it does.");
       break;
     default: break;
   }

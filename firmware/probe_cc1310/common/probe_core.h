@@ -197,7 +197,7 @@ typedef struct {
   uint16_t win, ok, bad, silent;            /* reply windows: ended / valid reply / rejected entries / no sync (wrap) */
   uint8_t losses, checkins, links, rseq;    /* unanswered check-ins, check-ins, links (wrap); report period number */
   uint8_t snf_cur, snf_bad_cur, snf_last, snf_bad_last;  /* sniff windows of this / the last sniff period (saturating) */
-  bool req;                                 /* the block is requested (until a reply follows a frame that carried it) */
+  bool req;                                 /* the block is requested: the next frame with the tail carries it once */
   bool out;                                 /* the last transmission carried the block */
   bool peer;                                /* a protocol 5 station has asked since boot */
   bool gap_run;                             /* active: a gap from last_ok_us is running */
