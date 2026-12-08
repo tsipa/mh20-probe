@@ -225,6 +225,8 @@ check-variants: | $(CHK_SHIM)
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=2000 app/main.c
 	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=2001 app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_BOOT_HELLO_S=120 -DBOARD_BRINGUP=0 app/main.c
+	$(CC) $(CFLAGS) -Werror -c $(INC) $(CHK_INC) -DBOARD_RX_DIAG=0 app/main.c -o $(CHK)/main_rxdiag0.o
+	! $(CC) $(CFLAGS) -fsyntax-only $(INC) $(CHK_INC) -DBOARD_RX_DIAG=1 -DBOARD_BRINGUP=0 app/main.c 2>/dev/null
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_BOOT_HELLO_S=130 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=1 -DBOARD_BOOT_HELLO_S=130 -DBOARD_CONTACT_SIM=1 app/main.c
 	$(CC) $(CFLAGS) -Werror -fsyntax-only $(INC) $(CHK_INC) -DBOARD_POWER_MODE=0 -DBOARD_TRIAL_CONFIRM_S=NEVER -DBOARD_TRIAL_EXPIRE_S=600 app/main.c

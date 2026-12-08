@@ -289,6 +289,8 @@ static uint32_t vdds_idle_mv = 3000, vdds_tx_mv = 3000;
 static bool in_tx_end;  /* the RF driver is reporting the end of a TX */
 void AONBatMonEnable(void) {}
 uint32_t AONBatMonBatteryVoltageGet(void) { return ((in_tx_end ? vdds_tx_mv : vdds_idle_mv) << 8) / 1000u; }
+static int32_t temp_c = 25;  /* set_temp */
+int32_t AONBatMonTemperatureGetDegC(void) { return temp_c; }
 
 /* ---- System control, power ---------------------------------------------------------------- */
 static uint32_t uart_dep, sysresets;
@@ -738,6 +740,10 @@ static void rf_fire(void) {
       d[rx_queued[0] + 1u] = (uint8_t)rx_rssi;
       e->status = DATA_ENTRY_FINISHED;
       rx_is_queued = false;
+      if (RF_cmdPropRx.pOutput) {  /* the radio core's packet count (bUseCrc 0: every packet is "OK") */
+        rfc_propRxOutput_t *o = (rfc_propRxOutput_t *)RF_cmdPropRx.pOutput;
+        o->nRxOk++; o->lastRssi = rx_rssi;
+      }
       RF_cmdPropRx.status = 0x3400u;
     } else {
       RF_cmdPropRx.status = 0x3402u;  /* PROP_DONE_RXTIMEOUT */
@@ -756,6 +762,15 @@ RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode) {
   return RF_StatSuccess;
 }
 void RF_yield(RF_Handle h) { (void)h; if (!rf.busy) rf.powered = false; }
+/* CMD_GET_RSSI: the channel level (set_rssi_air) while an RX runs; the driver's error value
+   while the radio is not receiving (off, CMD_FS, or a TX still in front of the RX). */
+static int8_t rssi_air = -100;
+static uint32_t rssi_reads;
+int8_t RF_getRssi(RF_Handle h) {
+  (void)h;
+  rssi_reads++;
+  return rf.busy && rf.has_rx && !rf.tx_pending ? rssi_air : (int8_t)RF_GET_RSSI_ERROR_VAL;
+}
 /* Radio timer (4 MHz) from the RTC, as the driver computes it while the radio is off. */
 uint32_t RF_getCurrentTime(void) {
   const uint64_t v = AONRTCCurrent64BitValueGet();
@@ -903,6 +918,9 @@ HOST_EXPORT(set_capture_disabled) void h_set_capture_disabled(uint32_t off) { ca
 HOST_EXPORT(flash_refuse) void h_flash_refuse(uint32_t addr) { flash_refuse = addr; }
 HOST_EXPORT(set_vdds) void h_set_vdds(uint32_t idle_mv, uint32_t tx_mv) { vdds_idle_mv = idle_mv; vdds_tx_mv = tx_mv; }
 HOST_EXPORT(set_rf_powerup) void h_set_rf_powerup(uint32_t us) { rf_powerup_us = us; }
+HOST_EXPORT(set_rssi_air) void h_set_rssi_air(int32_t dbm) { rssi_air = (int8_t)dbm; }
+HOST_EXPORT(rssi_reads) uint32_t h_rssi_reads(void) { return rssi_reads; }
+HOST_EXPORT(set_temp) void h_set_temp(int32_t c) { temp_c = c; }
 HOST_EXPORT(set_standby_blocked) void h_set_standby_blocked(uint32_t b) { standby_blocked = b != 0; }
 HOST_EXPORT(constraint) uint32_t h_constraint(uint32_t id) { return id < NCONSTRAINT ? constraints[id] : 0xFFFFFFFFu; }
 /* Constraint event log: the number of events (may exceed the NCONS_LOG kept), and event i: k 0 time

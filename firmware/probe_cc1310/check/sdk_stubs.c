@@ -67,6 +67,7 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op, RF_Priority pri, RF_Callback cb,
 RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode) { (void)h; (void)ch; (void)mode; return RF_StatSuccess; }
 void RF_yield(RF_Handle h) { (void)h; }
 uint32_t RF_getCurrentTime(void) { return 0u; }
+int8_t RF_getRssi(RF_Handle h) { (void)h; return (int8_t)RF_GET_RSSI_ERROR_VAL; }
 
 void rf_patch_cpe_genfsk(void) {}
 void rf_patch_rfe_genfsk(void) {}

@@ -419,6 +419,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
 | `BOARD_BRINGUP` | 1 | Bring-up mode while new hardware is brought up: event log ("dmesg") on DIO3 (J2 pad TXD) at 115200 8N1, one timestamped line per event (boot banner, debug window, mode and link changes, long sleeps, radio errors, reboots), and a 120 s debug window after start. Set to 0 once the hardware runs reliably (DIO3 parked, 30 s window). Application only. See "After programming". |
 | `BOARD_DEBUG_UART` | 0 | 1 = in addition, one log line per core step on DIO3. Bench use only: it changes the timing. |
+| `BOARD_RX_DIAG` | with the log | Receiver diagnostics: RSSI polled during each sniff RX (CPU awake for those 12 ms), a `sniff:` line per sniff window, four more stats lines. 0 = the log and timing of version 12. Needs the log. Application only. See "Receiver diagnostics". |
 | `BOARD_CONTACT_NC` | 1 | 1 = normally closed probe switch (opens on a touch); 0 = normally open (closes on a touch). Application only. |
 | `BOARD_EDGE_RTC_CAPTURE` | 1 | Contact edges timestamped in hardware by AON RTC channel 1 |
 | `BOARD_FAULT_HALT` | 0 | 1 = halt in fault handlers, for a debugger: the CPU spins there and feeds a running watchdog every 100 ms, so the chip is not reset and the fault state waits for the debugger. Bench use only: a faulted image never resets, so a trial image is not rolled back. 0 = reset. |
@@ -451,7 +452,7 @@ image:
 
 The other options (`BOARD_RF_FRONTEND_MODE`, `BOARD_RF_BIAS_MODE`, `BOARD_DEBUG_UART`,
 `BOARD_EDGE_RTC_CAPTURE`, `BOARD_FAULT_HALT`, `BOARD_BOOT_AWAKE_MS`, `BOARD_BRINGUP`, `BOARD_JTAG_PD_OFF`,
-`BOARD_POWER_MODE`, `BOARD_TRIAL_CONFIRM_S`, `BOARD_TRIAL_EXPIRE_S`, `BOARD_BOOT_HELLO_S`,
+`BOARD_POWER_MODE`, `BOARD_TRIAL_CONFIRM_S`, `BOARD_TRIAL_EXPIRE_S`, `BOARD_BOOT_HELLO_S`, `BOARD_RX_DIAG`,
 `BOARD_TEST_RESETS`, `BOARD_TEST_CLOCKP_DROP`) are application-only and may differ between
 bundles. `make bundle` and `make check` check that the application binary contains a
 `CMD_PROP_RADIO_DIV_SETUP` with the configured front end (`mkimage.py dump --rf-frontend
@@ -845,8 +846,8 @@ one period instead of hanging in standby. It counts a rescue only when the compa
 2 ms behind the RTC; a tick that is merely being serviced (the guard runs between ClockP's RTC
 interrupt and its work) counts as `due`. A rescue also logs `clockp rescue: overdue <n> ms`.
 
-Every 60 s, at the start of a scheduled sleep with room, the bring-up log records 9 `stats`
-lines; every build writes the uptime into the journal then. The counts are per interval: what
+Every 60 s, at the start of a scheduled sleep with room, the bring-up log records 13 `stats`
+lines (9 with `BOARD_RX_DIAG=0`); every build writes the uptime into the journal then. The counts are per interval: what
 happened since the previous stats lines (about a minute; a skipped snapshot folds into the
 next). `rescue` and `skip` are totals since the start; `stby_max`, `fs_max` and `vdds_min` are
 the extremes of the interval. So the lines do not grow with the uptime: each has at most 62
@@ -863,10 +864,33 @@ stats rescue=<total> due=<guard calls that found a tick in service> guard=<guard
 stats rf_post= rf_fs= fs_max=<longest radio start, us>      (rf_*: the radio error lines)
 stats rf_guard= rf_retry= tx_late=
 stats vdds_min=<lowest VDDS, mV, under TX or idle> jtag_pd=<0|1> stack=<deepest stack use>/2048
+stats rx_win=<RX windows> rx_frm=<frames for this probe> rx_bad=<entries with a bad length or CRC>
+stats rx_fgn=<valid frames not for this probe> rx_sync=<sync words found> rx_stop=<dropped by the radio>
+stats snf_win=<RX-only windows (sniff)> snf_frm=<their frames> temp=<chip temperature, C>
+stats snf_rssi=<lowest>/<highest RSSI read in the RX-only windows, dBm, or none>
 ```
 
 `skip` counts the minutes whose snapshot was not taken because the previous lines were still
 waiting in the ring.
+
+**Receiver diagnostics** (`BOARD_RX_DIAG`, on with the log). `rx_win` counts every window the
+probe listened in (the reply window after a frame with ACKWIN, the sniff RX); `rx_frm` the frames
+it delivered to the core. `rx_sync` and `rx_stop` are the radio core's own packet counts
+(`rfc_propRxOutput_t` of `CMD_PROP_RX`, cleared before and read after every RX command): every
+packet whose sync word it found, and those it dropped for an illegal length or a full buffer.
+In an RX-only window (sniff) the probe reads the RSSI about every 250 us instead of sleeping in
+WFI, and logs one line per window:
+
+```
+sniff: nothing, sync 0 bad 0, rssi -104..-98 dBm (46)
+sniff: frame, sync 1 bad 0, rssi -103..-57 dBm (12)
+```
+
+They tell the causes of a deaf receiver apart: the station repeats its WAKE with gaps of
+3.5 ms, so a window without a frame but with high readings means a station signal that arrives
+and is not decoded (frequency offset, modem settings), low readings throughout mean that nothing
+arrives (the station's transmitter, the antenna path), and a high lowest reading means a busy
+channel. `rx_sync` above `rx_frm` with `rx_bad` growing means corrupted frames.
 
 ### Bench test variants
 

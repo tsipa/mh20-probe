@@ -70,6 +70,8 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      `BOARD_TRIAL_EXPIRE_S` without `NEVER`, and a misspelt `NEVR` (with and without
      `BOARD_TRIAL_EXPIRE_S`);
    - `BOARD_BOOT_HELLO_S=0`, `=120` (also with `BOARD_BRINGUP=0`) and `=2000`; `=2001` must fail;
+   - `BOARD_RX_DIAG=0` compiled to an object (so an unused function fails), and
+     `BOARD_RX_DIAG=1` with `BOARD_BRINGUP=0` (no log) must fail;
    - the bench option sets of the plan: power mode 0 with the boot HELLO phase of 130 s, power
      mode 1 with it and the contact simulator, power mode 0 with a never-confirm trial;
    - `BOARD_TX_POWER_DBM=14` and `=0`;

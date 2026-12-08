@@ -93,6 +93,7 @@ void AONRTCEventClear(uint32_t channel);
 void AONEventRtcSet(uint32_t event);
 void AONBatMonEnable(void);
 uint32_t AONBatMonBatteryVoltageGet(void);  /* VDDS in volts, 3.8 fixed point */
+int32_t AONBatMonTemperatureGetDegC(void);
 
 /* ---- CPU, system control, watchdog -------------------------------------------------------- */
 void CPUdelay(uint32_t count);              /* 3 CPU cycles per count */
@@ -209,7 +210,14 @@ typedef struct {
   struct { uint8_t triggerType; } endTrigger;
   uint32_t endTime;
   dataQueue_t *pQueue;
+  uint8_t *pOutput;
 } rfc_CMD_PROP_RX_t;
+typedef struct {
+  uint16_t nRxOk, nRxNok;
+  uint8_t nRxIgnored, nRxStopped, nRxBufFull;
+  int8_t lastRssi;
+  uint32_t timeStamp;
+} rfc_propRxOutput_t;
 typedef struct {
   uint8_t *pNextEntry;
   uint8_t status;
@@ -244,6 +252,8 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op, RF_Priority pri, RF_Callback cb,
 RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode);
 void RF_yield(RF_Handle h);
 uint32_t RF_getCurrentTime(void);  /* radio timer, 4 MHz */
+#define RF_GET_RSSI_ERROR_VAL (-128)
+int8_t RF_getRssi(RF_Handle h);
 
 /* ---- Power driver, DPL HwiP ------------------------------------------------------------------ */
 #define Power_SOK                  0

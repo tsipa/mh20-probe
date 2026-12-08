@@ -424,7 +424,10 @@ def build_host(name, defines):
 # version 11 (power mode 2, trial confirmed at the first reply): the golden digests below prove it,
 # and the tests of this section run on them unchanged. probe_host_hello is the default build.
 NO_HELLO = 'BOARD_BOOT_HELLO_S=0'
+# probe_host_v11 also leaves out the receiver diagnostics of version 13 (RSSI polling in the sniff
+# window, "sniff:" lines, four more stats lines), which change the log and its timing on purpose.
 HOST_BUILDS = (('probe_host', [NO_HELLO]),
+               ('probe_host_v11', [NO_HELLO, 'BOARD_RX_DIAG=0']),
                ('probe_host_dbg', ['BOARD_DEBUG_UART=1', 'BOARD_EDGE_RTC_CAPTURE=0', 'BOARD_FAULT_HALT=1',
                                    'BOARD_LF_RCOSC=0', 'BOARD_DCDC=1', 'BOARD_CONTACT_NC=0', NO_HELLO]),
                ('probe_host_prod', ['BOARD_BRINGUP=0', NO_HELLO]))  # the build once bring-up mode is switched off
@@ -954,8 +957,8 @@ def held_by(h):
 # and of the journal. The model charges 1 us per AON RTC read and 87 us per UART character, so a build
 # that made one RTC read more or printed one character more moves every later time stamp. Recorded
 # with `verify_mkimage.py --record-v11` from the version 11 sources (8355183, which ignore the new -D
-# options) with this model; the version 12 builds with BOARD_POWER_MODE=2, BOARD_TRIAL_CONFIRM_S=0 and
-# BOARD_BOOT_HELLO_S=0 must give the same digests.
+# options) with this model; the builds with BOARD_POWER_MODE=2, BOARD_TRIAL_CONFIRM_S=0,
+# BOARD_BOOT_HELLO_S=0 and BOARD_RX_DIAG=0 must give the same digests.
 def v11_trace(h, halt):
     n_tx, n_rx, n_cons = h.stat(2), h.stat(26), h.cons_log_n()
     t = dict(tx=[(h.tx_time(i), h.tx_type(i)) for i in range(n_tx)],
@@ -974,7 +977,7 @@ def v11_scenarios():
     ack = pl.ack(PROBE_ID)
     out = {}
 
-    def boot(module='probe_host', image=None):
+    def boot(module='probe_host_v11', image=None):
         b = Host(module, flash=[(mk.SLOT_BASE[0], image or factory_a)])
         b.app_init()
         return b
@@ -1364,7 +1367,8 @@ print('PASS: PWRCTL 0x7 at the start: DCDC_ACTIVE and DCDC_EN cleared, EXT_REG_M
 
 # -- S1: stats lines every minute, counts per interval --
 STATS_KEYS = (b'stats up=', b'stats stby=', b'stats idle=', b'stats wake_t=', b'stats sw_guard=', b'stats rescue=',
-              b'stats rf_post=', b'stats rf_guard=', b'stats vdds_min=')
+              b'stats rf_post=', b'stats rf_guard=', b'stats vdds_min=', b'stats rx_win=', b'stats rx_fgn=',
+              b'stats snf_win=', b'stats snf_rssi=')
 STATS_MAX = 62  # characters per line without its CRLF: 64 on the wire, about 5.6 ms
 
 
@@ -1416,13 +1420,31 @@ for m in range(5, 9):  # the AWAKE: a HELLO every slot (TX: 2500 mV); standby he
     assert m == 5 or (v[m]['stby'], v[m]['stby_ms'], v[m]['stby_max']) == ('0', '0', '0'), (m, v[m])
 for m, x in v.items():
     assert int(x['up']) == int(ts[m - 1]) and x['rescue'] == '0' and x['stack'] == '512/2048', (m, x)
-    assert all(x[k] == '0' for k in ('rf_post', 'rf_fs', 'rf_guard', 'rf_retry', 'tx_late', 'skip', 'idle')), (m, x)
+    assert all(x[k] == '0' for k in ('rf_post', 'rf_fs', 'rf_guard', 'rf_retry', 'tx_late', 'skip')), (m, x)
+    # The sniff RX polls the RSSI (BOARD_RX_DIAG) and ends up to 250 us after the radio command, which
+    # moves the sniff sleep against ClockP's tick: its last few ms may be one TI idle call.
+    assert int(x['idle']) <= 1, (m, x)
 assert sum(int(x['stby']) for x in v.values()) <= h.app_stat(0)  # the intervals add up to the total
 assert h.app_stat(0) == h.stat(32) == h.stat(33) == h.stat(34) > 0  # one notify pair per model standby
-print('PASS: stats: 9 lines of at most %d characters at every minute, counts per interval: in the window stby=0 '
+# Receiver lines: windows and frames per interval; the model's channel reads -100 dBm in every RX.
+for m, x in v.items():
+    assert x['temp'] == '25' and (x['rx_bad'], x['rx_fgn'], x['rx_stop']) == ('0', '0', '0'), (m, x)
+    assert int(x['rx_frm']) <= int(x['rx_sync']) and int(x['snf_frm']) <= int(x['snf_win']) <= int(x['rx_win']), (m, x)
+for m in (2, 3):  # sniff without a station: one RX-only window a minute, nothing received
+    assert (v[m]['snf_win'], v[m]['snf_frm'], v[m]['rx_frm'], v[m]['snf_rssi']) == ('1', '0', '0', '-100/-100'), (m, v[m])
+for m in range(6, 9):  # the AWAKE: a HELLO with a reply window every slot, no sniff
+    assert int(v[m]['rx_win']) >= 550 and (v[m]['snf_win'], v[m]['snf_rssi']) == ('0', 'none'), (m, v[m])
+sn = lines_of(h.log(), b'] sniff: ')
+assert len(sn) >= 3 and all(re.fullmatch(rb'\[\d+\.\d{3}\] sniff: nothing, sync 0 bad 0, rssi -100\.\.-100 dBm \(\d+\)', l)
+                            for l in sn[:-1]), sn
+assert re.fullmatch(rb'\[\d+\.\d{3}\] sniff: frame, sync 1 bad 0, rssi -100\.\.-100 dBm \(\d+\)', sn[-1]), sn
+assert all(30 <= int(l.split(b'(')[1][:-1]) <= 60 for l in sn[:-1]), sn  # a reading about every 250 us of 12 ms
+print('PASS: stats: 13 lines of at most %d characters at every minute, counts per interval: in the window stby=0 '
       'idle=0 jtag_pd=1, then standbys (all woken by ClockP, about 60000 ms per sniff minute) and jtag_pd=0; '
       'stby_max, fs_max and vdds_min restart every minute (a slow radio start and TX sags do not stick); none in an '
-      'AWAKE; stack=512/2048, no rescue, no radio error.' % STATS_MAX)
+      'AWAKE; stack=512/2048, no rescue, no radio error; receiver: one sniff window a minute with its RSSI '
+      '(snf_rssi=-100/-100), a reply window per AWAKE HELLO, a "sniff:" line per sniff window (nothing, then the WAKE).'
+      % STATS_MAX)
 
 # -- S2: the stats never move a slot or hold up a touch more than one line --
 

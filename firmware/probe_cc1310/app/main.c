@@ -166,11 +166,18 @@ typedef struct {
                                                     1 (contact edge capture), none of them */
   uint32_t rf_post, rf_fs, rf_guard, rf_retry, tx_late;  /* the radio error lines of the event log */
   uint32_t fs_max_us;       /* longest radio start (power-up, setup, CMD_FS) this minute */
+  /* Receiver (do_radio, main context): RX windows (reply windows and RX-only windows), frames
+     delivered to the core, entries rejected for their length or software CRC, valid frames not
+     for this probe (another probe's, a station's for another id); the radio core's own packet
+     counts (rfc_propRxOutput_t): every packet whose sync word it found, and those it dropped for
+     their length or a full buffer; the RX-only windows (sniff) and the frames they delivered. */
+  uint32_t rx_win, rx_frm, rx_bad, rx_fgn, rx_sync, rx_stop, snf_win, snf_frm;
 } stats_t;
 static stats_t st;
 /* The counts of stats_t the stats lines print per interval (X-macro: one X(field) each). */
 #define ST_COUNTS(X) X(stby_n) X(idle_n) X(wfi_n) X(wake_t) X(wake_c) X(sw_rtc) X(sw_guard) X(sw_edge) \
-                     X(sw_other) X(rf_post) X(rf_fs) X(rf_guard) X(rf_retry) X(tx_late)
+                     X(sw_other) X(rf_post) X(rf_fs) X(rf_guard) X(rf_retry) X(tx_late)               \
+                     X(rx_win) X(rx_frm) X(rx_bad) X(rx_fgn) X(rx_sync) X(rx_stop) X(snf_win) X(snf_frm)
 
 /* ---- Contact input ----------------------------------------------------------------------- */
 static PIN_State pin_state;
@@ -346,6 +353,12 @@ static void log_dec(uint32_t v) {
   while (n) UARTCharPut(UART0_BASE, (uint8_t)d[--n]);
 }
 static void log_kd(const char *k, uint32_t v) { log_str(k); log_dec(v); }
+#if BOARD_RX_DIAG
+static void log_sd(int32_t v) {
+  if (v < 0) log_str("-");
+  log_dec(v < 0 ? 0u - (uint32_t)v : (uint32_t)v);
+}
+#endif
 /* "seconds.milliseconds" */
 static void log_sms(uint32_t s, uint32_t ms) {
   log_dec(s);
@@ -391,7 +404,7 @@ static const char *mode_name(probe_mode_t m) {
    and counted. The stats lines (LOG_K_STATS, aux = line) print a snapshot taken at the
    minute (log_stats_line()). */
 enum { LOG_K_MODE, LOG_K_WAKE, LOG_K_SLEEP, LOG_K_WINDOW, LOG_K_RF, LOG_K_SIM, LOG_K_SIM_DONE, LOG_K_TRIG,
-       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO };
+       LOG_K_STATS, LOG_K_DROP, LOG_K_RESCUE, LOG_K_TEXT, LOG_K_TRIAL, LOG_K_HELLO, LOG_K_SNIFF };
 /* LOG_K_HELLO values: the boot HELLO phase started, or how it ended. */
 enum { HELLO_LOG_START, HELLO_LOG_LINKED, HELLO_LOG_SLEEP, HELLO_LOG_OVER };
 typedef struct {
@@ -472,6 +485,18 @@ static void log_rec(const log_rec_t *r) {
       log_str(" true "); log_dec(r->value2 & 0xFFFFu); log_str(" us");
       break;
     case LOG_K_STATS: log_stats_line(r->aux); break;
+#if BOARD_RX_DIAG
+    case LOG_K_SNIFF:  /* see do_radio(): value = frame | bad << 8 | sync << 16, value2 = rssi min | max << 8 | n << 16 */
+      log_str(r->value & 1u ? "sniff: frame" : "sniff: nothing");
+      log_kd(", sync ", r->value >> 16); log_kd(" bad ", (r->value >> 8) & 0xFFu);
+      if (r->value2 >> 16) {
+        log_str(", rssi "); log_sd((int8_t)(uint8_t)r->value2); log_str(".."); log_sd((int8_t)(uint8_t)(r->value2 >> 8));
+        log_kd(" dBm (", r->value2 >> 16); log_str(")");
+      } else {
+        log_str(", rssi none");
+      }
+      break;
+#endif
     case LOG_K_DROP:
       log_kd("clockp drop (test): CH0 event of this sleep dropped, tick in ", r->value); log_str(" ms");
       break;
@@ -562,6 +587,26 @@ static uint8_t rx_entry[sizeof(rfc_dataEntryGeneral_t) + RX_ENTRY_DATA] __attrib
 static dataQueue_t rx_queue;
 static uint8_t rx_frame[LINK_FRAME_MAX];
 static int8_t rx_rssi;
+/* Packet counts of the radio core for the current RX command (CMD_PROP_RX pOutput): cleared
+   before each RX command, added to the stats after it (rx_out_take()), so it does not matter
+   whether the radio core starts them from zero or adds to them. */
+static rfc_propRxOutput_t rx_out __attribute__((aligned(4)));
+static void rx_out_take(void) {
+  st.rx_sync += (uint32_t)rx_out.nRxOk + rx_out.nRxNok + rx_out.nRxIgnored + rx_out.nRxStopped + rx_out.nRxBufFull;
+  st.rx_stop += (uint32_t)rx_out.nRxStopped + rx_out.nRxBufFull;
+  __builtin_memset(&rx_out, 0, sizeof rx_out);
+}
+#if BOARD_RX_DIAG
+/* RSSI sampled while an RX-only window (sniff) runs (rssi_poll()): the station repeats its WAKE
+   with short gaps, so a window with high readings but no frame means a signal that arrives and
+   is not decoded, low readings throughout mean nothing arrives, and a high minimum means a busy
+   channel. Per window (logged with its outcome) and per stats interval. RSSI_NONE: no sample. */
+#define RSSI_NONE INT8_MIN
+static bool rssi_sampling;
+static int8_t win_rssi_min, win_rssi_max;
+static uint16_t win_rssi_n;
+static int8_t st_rssi_min = RSSI_NONE, st_rssi_max = RSSI_NONE;
+#endif
 
 static void rf_cb(RF_Handle h, RF_CmdHandle ch, RF_EventMask e) {
   (void)h; (void)ch;
@@ -604,14 +649,36 @@ static bool rx_entry_take(void) {
   if (e->status != DATA_ENTRY_FINISHED) return false;
   const uint8_t *d = &e->data;
   const uint8_t len = d[0];
-  if (len < LINK_HEADER_LEN + LINK_CRC_LEN || len > LINK_MAX_LEN) return false;
-  if (link_crc16(d, len - 1u) != (uint16_t)((d[len - 1u] << 8) | d[len])) return false;
+  if (len < LINK_HEADER_LEN + LINK_CRC_LEN || len > LINK_MAX_LEN ||
+      link_crc16(d, len - 1u) != (uint16_t)((d[len - 1u] << 8) | d[len])) {
+    st.rx_bad++;
+    return false;
+  }
   const uint32_t id = link_get32(d + 2);
-  if (link_from_probe(d[1]) || (id != probe_id && id != LINK_BROADCAST_ID)) return false;
+  if (link_from_probe(d[1]) || (id != probe_id && id != LINK_BROADCAST_ID)) { st.rx_fgn++; return false; }
   for (unsigned i = 0; i <= len; ++i) rx_frame[i] = d[i];
   rx_rssi = (int8_t)d[len + 1u];
   return true;
 }
+
+#if BOARD_RX_DIAG
+/* The wait of an RX-only window with RSSI sampling: instead of sleeping in WFI it reads the
+   RSSI about every 250 us (CMD_GET_RSSI, an immediate command the driver refuses while the
+   radio is not receiving: those readings are skipped) until the command ends, the guard time
+   runs out or (if abortable) a contact edge comes. Only for the sniff RX (not abortable, about
+   once a minute, 12 ms): the CPU stays awake for the window instead of sleeping in WFI. */
+static void rssi_poll(bool abortable) {
+  while (!rf_done && !contact_abort_pending(abortable) && !clk_fired) {
+    const int8_t r = RF_getRssi(rf);
+    if (r != (int8_t)RF_GET_RSSI_ERROR_VAL) {
+      if (!win_rssi_n || r < win_rssi_min) win_rssi_min = r;
+      if (!win_rssi_n || r > win_rssi_max) win_rssi_max = r;
+      win_rssi_n++;
+    }
+    CPUdelay(BOARD_DELAY_US(250u));
+  }
+}
+#endif
 
 /* Posts op and waits for its end, a contact edge (if abortable) or the guard time. On the
    edge or the guard everything queued is aborted hard (the callback reports it). Returns 0
@@ -628,6 +695,10 @@ static int rf_exec(RF_Op *op, uint32_t guard_us, bool abortable) {
   if (ch < 0) { st.rf_post++; LOG_RF("rf post", (uint32_t)ch); return 2; }
   Power_setConstraint(PowerCC26XX_DISALLOW_IDLE);
   timer_start(guard_us);
+#if BOARD_RX_DIAG
+  if (rssi_sampling && op == (RF_Op *)&RF_cmdPropRx) rssi_poll(abortable);
+  else
+#endif
   IDLE_WHILE(!rf_done && !contact_abort_pending(abortable) && !clk_fired);
   ClockP_stop(clk);
   Power_releaseConstraint(PowerCC26XX_DISALLOW_IDLE);
@@ -684,7 +755,9 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
     op->startTrigger.pastTrig = 1;
     op->startTime = rat + (ahead > 0 ? (uint32_t)ahead * RAT_PER_US : 0u);
   }
-  switch (rf_exec(op, expected_us + RF_STARTUP_US + RF_GUARD_US, abortable)) {
+  const int ran = rf_exec(op, expected_us + RF_STARTUP_US + RF_GUARD_US, abortable);
+  rx_out_take();  /* the radio core's packet counts of an RX in op (zeros without one) */
+  switch (ran) {
     case 0: return true;
     case 1: *aborted = true; return false;
     default:  /* guard time-out or post error: a fault, start the radio again next time */
@@ -696,7 +769,7 @@ static bool rf_run(RF_Op *op, uint32_t expected_us, bool abortable, bool *aborte
 }
 
 /* Executes a TX (with optional reply window) or an RX action. */
-static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
+static probe_ev_kind_t radio_action(const probe_action_t *a, bool *got_frame) {
   const bool tx = a->kind == PROBE_ACT_TX;
   const bool rx = !tx || a->rx_window_us > 0;
   const bool abortable = a->abort_on_contact && contact_armed;
@@ -730,6 +803,7 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     rx_entry_reset();
     RF_cmdPropRx.status = IDLE;
     RF_cmdPropRx.pQueue = &rx_queue;
+    RF_cmdPropRx.pOutput = (uint8_t *)&rx_out;
     RF_cmdPropRx.pNextOp = NULL;
     RF_cmdPropRx.condition.rule = COND_NEVER;
     RF_cmdPropRx.endTrigger.triggerType = TRIG_REL_START;
@@ -777,6 +851,45 @@ static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
     if (!rf_run((RF_Op *)&RF_cmdPropRx, (uint32_t)left + link_airtime_us(LINK_MAX_LEN), abortable, &aborted, NULL))
       return aborted ? PROBE_EV_CONTACT : PROBE_EV_RX_TIMEOUT;
   }
+}
+
+/* radio_action() with the receiver statistics: the windows and their frames (reply windows and
+   RX-only windows, the latter = sniff), and in the bring-up log the RSSI of each RX-only window
+   and one line per such window with its outcome (LOG_K_SNIFF: about one a minute in sniff). */
+static probe_ev_kind_t do_radio(const probe_action_t *a, bool *got_frame) {
+  const bool rx_only = a->kind != PROBE_ACT_TX;
+  const bool rx = rx_only || a->rx_window_us > 0;
+  const uint32_t sync0 = st.rx_sync, bad0 = st.rx_bad;
+  __builtin_memset(&rx_out, 0, sizeof rx_out);
+#if BOARD_RX_DIAG
+  rssi_sampling = rx_only;
+  win_rssi_n = 0;
+#endif
+  const probe_ev_kind_t k = radio_action(a, got_frame);
+#if BOARD_RX_DIAG
+  rssi_sampling = false;
+#endif
+  if (!rx || k == PROBE_EV_CONTACT) return k;
+  const bool frm = k == PROBE_EV_RX_FRAME;
+  st.rx_win++;
+  if (frm) st.rx_frm++;
+  if (rx_only) {
+    st.snf_win++;
+    if (frm) st.snf_frm++;
+#if BOARD_RX_DIAG
+    if (win_rssi_n) {
+      if (st_rssi_min == RSSI_NONE || win_rssi_min < st_rssi_min) st_rssi_min = win_rssi_min;
+      if (st_rssi_max == RSSI_NONE || win_rssi_max > st_rssi_max) st_rssi_max = win_rssi_max;
+    }
+    const uint32_t ds = st.rx_sync - sync0, db = st.rx_bad - bad0;
+    log_push2(LOG_K_SNIFF, NULL, (frm ? 1u : 0u) | (db > 0xFFu ? 0xFFu : db) << 8 | (ds > 0xFFFFu ? 0xFFFFu : ds) << 16,
+              (uint32_t)(uint8_t)win_rssi_min | (uint32_t)(uint8_t)win_rssi_max << 8 | (uint32_t)win_rssi_n << 16, 0u);
+#endif
+  }
+#if !BOARD_RX_DIAG
+  (void)sync0; (void)bad0;
+#endif
+  return k;
 }
 
 /* Lets the RF driver power the radio down (and release XOSC_HF) before sleeping. */
@@ -1998,12 +2111,17 @@ static void log_boot_diag(void) {
    for the fields; every line fits with a boot count below 10^6, per-interval counts below 10^5
    (wfi 10^6; guard, due and sw_guard 10^3, one per guard period), rescue below 10^5, skip below
    10^4 and a radio start below 1 s (tests/verify_mkimage.py checks it with large totals). */
-#define LOG_STATS_LINES 9u
+/* With BOARD_RX_DIAG four more lines: receiver counts, sniff windows and RSSI, temperature. */
+#define LOG_STATS_LINES (BOARD_RX_DIAG ? 13u : 9u)
 static struct {
   stats_t s;  /* per interval */
   uint32_t up, skip, rescues, due, guard, pwrctl, stack;
   uint16_t vdds_min;
   bool jtag;
+#if BOARD_RX_DIAG
+  int32_t temp;                /* chip temperature at the snapshot, degrees C (BATMON) */
+  int8_t rssi_min, rssi_max;   /* RSSI extremes of the RX-only windows of the interval */
+#endif
 } snap;
 static stats_t st_last;               /* the totals at the last snapshot */
 static uint32_t due_last, guard_last;
@@ -2038,6 +2156,12 @@ static void stats_snapshot(uint32_t up) {
   snap.pwrctl = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
   snap.jtag = jtag_pd_on();
   snap.stack = stack_used();
+#if BOARD_RX_DIAG
+  snap.temp = AONBatMonTemperatureGetDegC();
+  snap.rssi_min = st_rssi_min;
+  snap.rssi_max = st_rssi_max;
+  st_rssi_min = st_rssi_max = RSSI_NONE;
+#endif
   stats_pending = LOG_STATS_LINES;
   for (uint8_t i = 0; i < LOG_STATS_LINES; ++i) log_push_at(rtc, LOG_K_STATS, NULL, 0u, 0u, i);
 }
@@ -2056,10 +2180,24 @@ static void log_stats_line(uint8_t line) {
     case 5: log_kd("rescue=", snap.rescues); log_kd(" due=", snap.due); log_kd(" guard=", snap.guard); log_kd(" skip=", snap.skip); break;
     case 6: log_kd("rf_post=", s->rf_post); log_kd(" rf_fs=", s->rf_fs); log_kd(" fs_max=", s->fs_max_us); break;
     case 7: log_kd("rf_guard=", s->rf_guard); log_kd(" rf_retry=", s->rf_retry); log_kd(" tx_late=", s->tx_late); break;
+#if BOARD_RX_DIAG
+    case 8:
+#else
     default:
+#endif
       log_kd("vdds_min=", ((uint32_t)snap.vdds_min * 1000u) >> 8); log_str(snap.jtag ? " jtag_pd=1" : " jtag_pd=0");
       log_kd(" stack=", snap.stack); log_kd("/", STACK_BYTES);
       break;
+#if BOARD_RX_DIAG
+    case 9: log_kd("rx_win=", s->rx_win); log_kd(" rx_frm=", s->rx_frm); log_kd(" rx_bad=", s->rx_bad); break;
+    case 10: log_kd("rx_fgn=", s->rx_fgn); log_kd(" rx_sync=", s->rx_sync); log_kd(" rx_stop=", s->rx_stop); break;
+    case 11: log_kd("snf_win=", s->snf_win); log_kd(" snf_frm=", s->snf_frm); log_str(" temp="); log_sd(snap.temp); break;
+    default:  /* "none": no RSSI reading in an RX-only window this interval */
+      log_str("snf_rssi=");
+      if (snap.rssi_min == RSSI_NONE) log_str("none");
+      else { log_sd(snap.rssi_min); log_str("/"); log_sd(snap.rssi_max); }
+      break;
+#endif
   }
 }
 

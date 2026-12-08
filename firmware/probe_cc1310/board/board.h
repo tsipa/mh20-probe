@@ -105,6 +105,17 @@
 #endif
 /* The debug UART TX pin (DIO3) is used by the per-step log or the bring-up event log. */
 #define BOARD_UART_LOG         (BOARD_DEBUG_UART || BOARD_BRINGUP)
+/* Receiver diagnostics in the log (default: with the log). The RSSI of every RX-only window
+   (sniff: the CPU polls it instead of sleeping in WFI for those 12 ms), one "sniff:" line per
+   such window and four more stats lines (RX windows, frames, rejected entries, the radio's
+   sync and length counts, sniff windows and RSSI, chip temperature). 0 = none of it: the log
+   and the timing are those of version 12. Application only. */
+#ifndef BOARD_RX_DIAG
+#define BOARD_RX_DIAG          BOARD_UART_LOG
+#endif
+#if BOARD_RX_DIAG && !BOARD_UART_LOG
+#error "BOARD_RX_DIAG needs the log (BOARD_BRINGUP=1 or BOARD_DEBUG_UART=1)"
+#endif
 
 /* 1 = contact simulator, bench only: the probe "touches" its own contact by driving DIO0 high
    (overriding the closed NC switch through R1) in a loop of scenarios (clean touches, bounce
