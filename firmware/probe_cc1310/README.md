@@ -1436,7 +1436,7 @@ runs no controller and answers a DCDC directive UNSUPPORTED/BUILD; the core's di
 the block decoding cost it 724 bytes of flash (body 47580 bytes against 46856). The remote controller
 costs about 3.4 KiB over the F8 controller with the log (real: body 55988 bytes, 1100 bytes or 1.9 %
 left of a slot; dry run 55696) and about 3.6 KiB over the default without it (`BOARD_BRINGUP=0`: 39864
-bytes against 36160). The rig build with the remote controller (`BOARD_CONTACT_SIM=1
+bytes against 36152). The rig build with the remote controller (`BOARD_CONTACT_SIM=1
 BOARD_DCDC_REMOTE=1`, either runtime) does not fit a slot with the receiver diagnostics (556 bytes over
 with the real controller, 268 with the dry run); built with `BOARD_RX_DIAG=0` it does (54616 bytes, real).
 The F8 builds (`REMOTE=0`) behave as in version 17. The journal layout (one reserved bit now used),
