@@ -446,10 +446,13 @@ A remote image with the contact simulator (the rig) fits a slot only with `BOARD
 attempt that is on closes in the same step (after the closure frame, when one is next). `DCDC on` (mode 1,
 lease 0..2000 s, flag keep_in_sniff) first has its arguments checked (see below), then, in this order: REFUSED (reason
 = the gate's or the failure record's, or a failure close in this boot) for the rest of the boot; BUSY with
-the core's reason (closure, release debounce or repeats: `mode`; `ota`; `reboot`; `trial`); while on or
+the core's reason (closure, release debounce or repeats: `mode`; `ota`; `trial`); while on or
 pending the lease restarts now and the attempt moves to this directive's id (ACCEPTED); otherwise BUSY
 for the first unmet condition (`uptime`, `trial` also for 10 s after a confirmation, `vdds` idle now or
-at a TX end since the last step, `mode`, `reboot`, `ota`, `gap` = less than 10 s after the last switch),
+at a TX end since the last step, `mode`, `reboot`, `ota`, `gap` = less than 10 s after the last switch,
+`awake` = power modes 1 and 2, less than 10 s before or after the end of a stay-awake hold: that end
+allows idle or standby again and switches the JTAG domain off, a power transition like a switch; the
+debug window's end is that far from `AT_S` by the compile check, a station's AWAKE can end at any time),
 else ACCEPTED: the request (REQ) switches at the next step that accepted a reply with the radio about to
 sleep for at least 20 ms and no contact edge waiting, or lapses after 2 s. Bad arguments, in this order:
 RANGE det 0 (mode 2 or more), FORMAT (an on shorter than 4 bytes, an off of 0 bytes),
@@ -457,10 +460,17 @@ RANGE det 1 (lease over 2000), RANGE det 3 (an unknown flag bit), UNSUPPORTED/BU
 build with `KEEP_IN_SNIFF=0`). A flash write or a planned reboot cancels a pending request.
 
 **Reverts** are F8's (lease = the shorter of the station's and `BOARD_DCDC_LEASE_S`; keep from the station's
-flag), plus `station`. A benign close (lease, link, sniff, ota, flash, reboot, trial, station, lost)
-re-arms: the station may ask again after the 10 s gap. A failure close (vdds, rf, readback, unexpected,
-stuck; an unexpected DC/DC bit while armed) writes the failure record as in F8 and refuses for the rest
-of the boot; later boots refuse by the record.
+flag), plus `station`. A benign close (lease, link, sniff, ota, flash, reboot, trial, station) re-arms: the
+station may ask again after the 10 s gap. A failure close (vdds, rf, readback, unexpected, stuck, and
+lost: `DCDC_ACTIVE` cleared outside the controller, which nothing in the image explains; an unexpected
+DC/DC bit while armed or pending) writes the failure record as in F8 (lost as `unexpected`) and refuses
+for the rest of the boot; later boots refuse by the record. In F8 (`REMOTE=0`) lost stays benign: there
+no close re-arms anyway.
+
+**Reports.** A change of the block is reported (a tailed heartbeat at the next reply window): at once for
+the state class, the close, the refusal, the attempt and the flags, at most every 10 s for a WAIT/READY
+flip or another wait reason. WAIT/mode (a closure, its release, sniff) is transient and reports nothing of
+its own, so a touch on a READY probe adds no longer tailed heartbeat after its release.
 
 **Journal**: `dcdc[0]` bit 3 (a reserved zero before) marks an attempt the station commanded, close reason
 14 = `station`; no other change. Each attempt rewrites the attempt word (open, then closed).
@@ -476,6 +486,7 @@ and the F8 gate line. At run time one line per DCDC directive (no "waiting" line
     dcdc: station on id=17: busy (uptime 95 s < 180 s)
     dcdc: station on id=17: busy (vdds 2350 mV < 2400 mV)
     dcdc: station on id=17: busy (6 s after the last switch, 10 s apart)
+    dcdc: station on id=17: busy (stay-awake end 4 s away, 10 s apart)
     dcdc: station on id=17: refused (failure record from boot 3: vdds)
     dcdc: station on id=17: refused (failed in this boot: rf)
     dcdc: station on id=17: refused (at boot: reset src 4 VDDR loss)
@@ -487,6 +498,7 @@ and the F8 gate line. At run time one line per DCDC directive (no "waiting" line
     dcdc: on pwrctl=0x00000004 at 1234 s: reply 0 ms ago, vdds 3000 mV, image confirmed, station id 17, lease none
     dcdc: off reason=station pwrctl=0x00000000 after 75 s, LDO until the next station request
     dcdc: off reason=vdds pwrctl=0x00000000 after 20 s, failure record written, refused for this boot
+    dcdc: off reason=lost pwrctl=0x00000000 after 10 s (DCDC_ACTIVE cleared outside the controller), failure record written, refused for this boot
 
 The DC/DC stats line keeps its form with `st=<ref|fail|wait|arm|req|on>` (refused by the gate, a failure in
 this boot, an on now would be busy, ready, accepted and pending, on), and one more line follows it, the
@@ -1421,11 +1433,11 @@ layout, the image format, the bootloader and the CCFG did not change.
 Version 18 (protocol 6) added the station-commanded DC/DC (`BOARD_DCDC_REMOTE`, default 0, see
 "Station-commanded"): the DCDC directive, the DC/DC block and the result REFUSED. The default build
 runs no controller and answers a DCDC directive UNSUPPORTED/BUILD; the core's directive handling and
-the block decoding cost it 732 bytes of flash (body 47588 bytes against 46856). The remote controller
-costs about 3.2 KiB over the F8 controller with the log (real: body 55812 bytes, 1276 bytes or 2.2 %
-left of a slot; dry run 55476) and about 3.5 KiB over the default without it (`BOARD_BRINGUP=0`: 39724
+the block decoding cost it 724 bytes of flash (body 47580 bytes against 46856). The remote controller
+costs about 3.4 KiB over the F8 controller with the log (real: body 55988 bytes, 1100 bytes or 1.9 %
+left of a slot; dry run 55696) and about 3.6 KiB over the default without it (`BOARD_BRINGUP=0`: 39864
 bytes against 36160). The rig build with the remote controller (`BOARD_CONTACT_SIM=1
-BOARD_DCDC_REMOTE=1`, either runtime) does not fit a slot with the receiver diagnostics (380 bytes over
-with the real controller, 48 with the dry run); built with `BOARD_RX_DIAG=0` it does (54436 bytes, real).
+BOARD_DCDC_REMOTE=1`, either runtime) does not fit a slot with the receiver diagnostics (556 bytes over
+with the real controller, 268 with the dry run); built with `BOARD_RX_DIAG=0` it does (54616 bytes, real).
 The F8 builds (`REMOTE=0`) behave as in version 17. The journal layout (one reserved bit now used),
 the image format, the bootloader and the CCFG did not change.

@@ -1034,6 +1034,9 @@ static bool stby_held, idle_held;  /* DISALLOW_STANDBY / DISALLOW_IDLE held by t
 static bool boot_window;           /* the debug window after start is open */
 static uint64_t boot_window_end_us;  /* 64-bit uptime (now_us64()) */
 static uint64_t hold_end_us;       /* the later end of the window and an AWAKE */
+#if BOARD_DCDC_REMOTE && BOARD_POWER_MODE >= 1
+static uint64_t hold_off_us;       /* when the hold last ended (a power transition; 0 = not yet), 64-bit uptime */
+#endif
 static probe_core_t core;          /* the main loop's core (defined again with it below) */
 
 static void boot_awake_start(void) {
@@ -1095,6 +1098,9 @@ static void boot_awake_poll(void) {
 #endif
     boot_awake = false;
 #if BOARD_POWER_MODE >= 1
+#if BOARD_DCDC_REMOTE
+    hold_off_us = now64;  /* no DC/DC switch-on within DCDC_SWITCH_GAP_US of it (dcdc_remote_wait()) */
+#endif
     LOG_EVENT(LOG_K_WINDOW, NULL, jtag_was_on ? 1u : 0u, 0);
     (void)jtag_was_on;  /* builds without the log */
 #endif
@@ -1396,10 +1402,11 @@ static void dcdc_off_at_start(void) {
    (protocol 6, plat_dcdc() inside the core step) is accepted only while armed (refused for the boot after
    the gate or a failure) and with every run-time condition met (dcdc_remote_wait(): uptime from
    BOARD_DCDC_AT_S, the image confirmed at least DCDC_CONFIRM_GAP_US ago, VDDS, mode ACTIVE, no reboot or
-   OTA, DCDC_SWITCH_GAP_US after the last switch); the switch follows in dcdc_poll() at the same quiet reply
-   step (REQ). Its off is applied in every state; a benign close re-arms (another station request may follow
-   after the gap), a failure close refuses for the rest of the boot. The DC/DC block (plat_dcdc_block())
-   tells the station the state; a change of it is reported (probe_report()). */
+   OTA, DCDC_SWITCH_GAP_US after the last switch and away from the end of a stay-awake hold); the switch
+   follows in dcdc_poll() at the same quiet reply step (REQ). Its off is applied in every state; a benign close
+   re-arms (another station request may follow after the gap), a failure close (lost included) refuses for the
+   rest of the boot. The DC/DC block (plat_dcdc_block()) tells the station the state; a change of it is
+   reported (probe_report()), except the transient WAIT/mode of a closure. */
 #define DCDC_VDDS_MIN_MV      2400u      /* LINK_LOWBAT_MV */
 #define DCDC_REPLY_MAX_US     2000000u   /* a station reply within 2 s */
 #define DCDC_LINK_LOST_US     5000000u   /* no reply for 5 s while on: back to the LDO */
@@ -1487,7 +1494,9 @@ static void dcdc_record(uint8_t ref, uint32_t src) {
 static void dcdc_ring(uint32_t a, uint32_t pwrctl) {
   pm_event(PM_K_DCDC, a, pwrctl, dcdc_up() | (BOARD_DCDC_RUNTIME == 1 ? DCE_DRY : 0u));
 }
-/* The failure record a close reason writes (0: a benign close). */
+/* The failure record a close reason writes (0: a benign close). Station-commanded: lost too (DCDC_ACTIVE cleared
+   outside the controller, which nothing in this image explains: the SDK never writes PWRCTL), recorded as an
+   unexpected PWRCTL state, so the boot refuses instead of re-arming for the station's next on. */
 static uint8_t dcdc_fail_ref(uint8_t why) {
   switch (why) {
     case DCDC_OFF_VDDS: return DCDC_REF_VDDS;
@@ -1495,6 +1504,9 @@ static uint8_t dcdc_fail_ref(uint8_t why) {
     case DCDC_OFF_READBACK: return DCDC_REF_READBACK;
     case DCDC_OFF_UNEXPECTED: return DCDC_REF_UNEXPECTED;
     case DCDC_OFF_STUCK: return DCDC_REF_STUCK;
+#if BOARD_DCDC_REMOTE
+    case DCDC_OFF_LOST: return DCDC_REF_UNEXPECTED;
+#endif
     default: return 0u;
   }
 }
@@ -1879,7 +1891,10 @@ static uint32_t dcdc_vdds_peek(void) {
   return ((tx < idle ? tx : idle) * 1000u) >> 8;
 }
 /* Why a station on cannot be taken now (LINK_DCW_*, 0 = it can), in this order; *ctx: the number the log
-   line shows (uptime s, VDDS mV, the mode, s since the last switch). */
+   line shows (uptime s, VDDS mV, the mode, s since the last switch, s to or since the end of the stay-awake hold).
+   The end of the hold (power modes 1 and 2: idle or standby allowed again, the JTAG domain off) is a power
+   transition like a switch: one at a time, DCDC_SWITCH_GAP_US apart. The debug window's end is already that far
+   from BOARD_DCDC_AT_S (board.h); a station's AWAKE can end at any time. */
 static uint8_t dcdc_remote_wait(uint32_t mv, uint32_t *ctx) {
   const probe_mode_t m = probe_mode(&core);
   const bool trial = probe_trial(&core);
@@ -1896,6 +1911,14 @@ static uint8_t dcdc_remote_wait(uint32_t mv, uint32_t *ctx) {
     *ctx = (uint32_t)((dcdc_t64 - dcdc_switch64) / 1000000u);
     return LINK_DCW_GAP;
   }
+#if BOARD_POWER_MODE >= 1
+  if (boot_awake ? (hold_end_us < dcdc_t64 + DCDC_SWITCH_GAP_US)
+                 : (hold_off_us != 0u && dcdc_t64 - hold_off_us < DCDC_SWITCH_GAP_US)) {
+    const uint64_t d = boot_awake ? (hold_end_us > dcdc_t64 ? hold_end_us - dcdc_t64 : 0u) : dcdc_t64 - hold_off_us;
+    *ctx = (uint32_t)(d / 1000000u);
+    return LINK_DCW_AWAKE;
+  }
+#endif
   return 0u;
 }
 static uint8_t dcdc_ref_now(void) { return dcdc_by_rec ? (uint8_t)(dcdc_rec0 & 0xFu) : dcdc_ref; }
@@ -1987,14 +2010,17 @@ static uint8_t plat_dcdc(void *ctx, uint8_t id, const uint8_t *a, uint8_t n, uin
 }
 /* A change of the block is reported (probe_report(): a status tail at the next reply window): at once for the
    state class (refused, armed, pending, on), the close, the refusal, the attempt and the flags; at most every
-   DCDC_REPORT_GAP_US for a WAIT/READY flip or another wait reason. */
+   DCDC_REPORT_GAP_US for a WAIT/READY flip or another wait reason. WAIT/mode (a closure, its release, sniff) is
+   no report of its own: it is transient, the station gates on the contact itself, and a report would put a
+   longer tailed heartbeat right after each release, where the next closure is most likely. */
 static void dcdc_report_poll(void) {
   link_dcdc_t d;
   dcdc_block_fill(&d);
   const uint32_t cls = d.state == LINK_DCS_READY ? LINK_DCS_WAIT : d.state;
   const uint32_t major = cls | (uint32_t)d.close << 4 | (uint32_t)d.refusal << 8 | (uint32_t)d.attempt << 12 |
                          (uint32_t)d.flags << 20;
-  const uint32_t minor = d.state | (uint32_t)d.wait << 4;
+  const uint32_t minor = d.state == LINK_DCS_WAIT && d.wait == LINK_DCW_MODE ? dcdc_blk_minor
+                                                                           : d.state | (uint32_t)d.wait << 4;
   if (major == dcdc_blk_major && (minor == dcdc_blk_minor || (dcdc_blk_rep64 && dcdc_t64 - dcdc_blk_rep64 < DCDC_REPORT_GAP_US)))
     return;
   dcdc_blk_major = major;
@@ -3170,6 +3196,9 @@ static void log_dcdc_wait(uint32_t w, uint32_t ctx) {
     case LINK_DCW_OTA: log_str("OTA"); break;
     case LINK_DCW_GAP:
       log_dec(ctx); log_kd(" s after the last switch, ", DCDC_SWITCH_GAP_US / 1000000u); log_str(" s apart");
+      break;
+    case LINK_DCW_AWAKE:
+      log_kd("stay-awake end ", ctx); log_kd(" s away, ", DCDC_SWITCH_GAP_US / 1000000u); log_str(" s apart");
       break;
     default: log_kd("reason ", w); break;
   }

@@ -146,7 +146,7 @@ def decode_rxq(b):
 # ---- Protocol 6: the DC/DC block (docs/probe-link.md), the last bytes of a frame with the tail and P_DCDC ----
 DCDC_LEN, DCDC_LEASE_MAX = 8, 2000
 DCS_REFUSED, DCS_WAIT, DCS_READY, DCS_PENDING, DCS_ON = 1, 2, 3, 4, 5
-DCW_UPTIME, DCW_TRIAL, DCW_VDDS, DCW_MODE, DCW_REBOOT, DCW_OTA, DCW_GAP = range(1, 8)
+DCW_UPTIME, DCW_TRIAL, DCW_VDDS, DCW_MODE, DCW_REBOOT, DCW_OTA, DCW_GAP, DCW_AWAKE = range(1, 9)
 DCO = {n: i + 1 for i, n in enumerate('lease link sniff vdds rf ota flash reboot trial readback unexpected lost stuck '
                                       'station'.split())}
 DCR = {n: i + 1 for i, n in enumerate('src lost open pwrctl vdds rf readback unexpected stuck'.split())}

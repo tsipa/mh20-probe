@@ -184,11 +184,14 @@ only with LINK_P_DCDC in the tail and a length byte in range; later versions app
 length byte and raise it. The block reports the state; a change of it is reported at the next reply
 window (a tailed heartbeat), at once for the state class (refused, armed, pending, on), the close, the
 refusal, the attempt and the flags, at most every 10 s for a WAIT / READY flip or another wait reason.
+WAIT / mode (a closure, its release, sniff) is transient and no report of its own: the station gates on the
+contact itself, and the longer tailed heartbeat would follow each release, where the next closure is most
+likely (in fixed-latency mode no closure sweep covers it).
 
 | Byte | Field | Meaning |
 |---|---|---|
-| d0 | state, dry, wait | bits 0-2 state (1 REFUSED: LDO until a power-on or a reflash, 2 WAIT: an on now would be BUSY, 3 READY: an on now would be accepted, 4 PENDING: an on was accepted, the switch is due at the next quiet reply step, 5 ON), bit 3 a dry-run image (virtually on), bits 4-7 the wait reason in state WAIT (1 uptime, 2 trial, 3 vdds, 4 mode, 5 reboot, 6 ota, 7 gap), else 0 |
-| d1 | close, refusal | bits 0-3 close reason of this boot's last attempt (0 none yet, 1 lease, 2 link, 3 sniff, 4 vdds, 5 rf, 6 ota, 7 flash, 8 reboot, 9 trial, 10 readback, 11 unexpected, 12 lost, 13 stuck, 14 station), bits 4-7 the refusal in state REFUSED (1 reset source, 2 journal lost, 3 open attempt at boot, 4 DC/DC bits set at start, then a failure record or a failure in this boot: 5 vdds, 6 rf, 7 readback, 8 unexpected, 9 stuck), else 0 |
+| d0 | state, dry, wait | bits 0-2 state (1 REFUSED: LDO until a power-on or a reflash, 2 WAIT: an on now would be BUSY, 3 READY: an on now would be accepted, 4 PENDING: an on was accepted, the switch is due at the next quiet reply step, 5 ON), bit 3 a dry-run image (virtually on), bits 4-7 the wait reason in state WAIT (1 uptime, 2 trial, 3 vdds, 4 mode, 5 reboot, 6 ota, 7 gap, 8 awake: within 10 s of the end of a stay-awake hold in power modes 1 and 2, a power transition), else 0 |
+| d1 | close, refusal | bits 0-3 close reason of this boot's last attempt (0 none yet, 1 lease, 2 link, 3 sniff, 4 vdds, 5 rf, 6 ota, 7 flash, 8 reboot, 9 trial, 10 readback, 11 unexpected, 12 lost, 13 stuck, 14 station), bits 4-7 the refusal in state REFUSED (1 reset source, 2 journal lost, 3 open attempt at boot, 4 DC/DC bits set at start, then a failure record or a failure in this boot: 5 vdds, 6 rf, 7 readback, 8 unexpected (also after a lost close), 9 stuck), else 0 |
 | d2 | attempt | dir_id of the DCDC directive of the running (or pending) attempt, else of this boot's last one; 0 = none |
 | d3 | flags, src | bits 0-3 flags: 0x1 OPEN_AT_BOOT (the gate found an attempt left open: the previous boot ended while on), 0x2 REC (refused by a failure record of an earlier boot), 0x4 KEEP (the running attempt stays on through sniff), 0x8 LEASE (the running attempt has a lease); bits 4-7 the reset source of a refusal |
 | d4-5 | on_s | seconds on of the running attempt, else of this boot's last one (u16 LE, saturating) |
@@ -1250,7 +1253,7 @@ compiled sniff timing.
 | RESET | not in OTA | - | reboot once the contact is open and the RELEASED / OTA_RESULT repeats are out (the existing reboot rule) | accepted |
 | AWAKE | not in OTA, no reboot pending | length, at most 180 units | 0 ends it, else stay awake that long | applied |
 | SIM | idle | length, the image has the simulator | the simulator's answer | applied / range / unsupported |
-| DCDC | off: never; on: idle and the image's own conditions (busy reasons uptime, trial, vdds, mode, reboot, ota, gap) | length, mode, lease, flags, the image has the remote controller (and allows keep_in_sniff when asked) | off: back to the LDO now (applied in every state); on: a request switched at the next quiet reply step (see "Station-commanded DC/DC") | applied (off) / accepted / busy / refused / range / format / unsupported |
+| DCDC | off: never; on: idle and the image's own conditions (busy reasons uptime, trial, vdds, mode, reboot, ota, gap, awake) | length, mode, lease, flags, the image has the remote controller (and allows keep_in_sniff when asked) | off: back to the LDO now (applied in every state); on: a request switched at the next quiet reply step (see "Station-commanded DC/DC") | applied (off) / accepted / busy / refused / range / format / unsupported |
 | other | - | - | - | unsupported |
 
 Idle: contact open (the release debounce included), no RELEASED or OTA_RESULT repeats, not in
@@ -1322,11 +1325,11 @@ station is applied in every state.
 | F28 | SLEEP or `probe sleep` during the probation | Revert with reason SLEEP: no failure. |
 | F29 | Debugger halts the CPU during a stay-awake | The link drops; after the resume the AWAKE end still bounds the time; the watchdog behaves as in the boot window (stall mode). |
 | F30 | A DC/DC fault resets the probe (no inductor, a bad converter) | The boot comes back on the LDO (CCFG DC/DC off, the PWRCTL clear); the gate refuses for the reset source (VDD or VDDR loss) or the attempt left open in the journal and writes the failure record; the station marks FAILED (F1: a restart during its attempt, or F4: the probe's evidence) and pushes no more, across its own restarts (NVS), until `probe dcdc rearm`. |
-| F31 | Link lost while on | The probe reverts after 5 s without a station reply (close link); a station that still hears it marks F3 (the close), one that lost READY marks F2 and sends off at the relink if the probe still reports ON. |
-| F32 | Station restart while on | The probe reverts after 5 s (link). The restarted station finds its NVS record open: INTERRUPTED, judged by the probe's block at the relink (link or sniff: explained by the outage; a failure close: F3); auto pushes once more in that session. |
+| F31 | Link lost while on | The probe reverts after 5 s without a station reply (close link); a station that still hears it marks F3 (the close), one that lost READY marks F2 and sends off at the relink while its last block shows ON (a probe that stayed on reports nothing new, so its first reply is the off, also in fixed-latency mode). |
+| F32 | Station restart while on | The probe reverts after 5 s (link). The restarted station finds its NVS record open: INTERRUPTED, judged by the probe's block at the relink (link or sniff: explained by the outage; a failure close: F3); auto pushes once more in that session. The record reaches NVS only while READY is low, so a start (or a mark) written last before a power loss with READY high since is not there: the restarted station then knows only what the probe reports (see "NVS"). |
 | F33 | Station NVS lost, or a second station | The probe's evidence (a refusal for an open attempt, DC/DC bits, a failure record, a VDD / VDDR reset source) marks F4 at any station that hears it, once per probe boot. A second station that did not start an attempt says off (auto off) or adopts it (auto on); with two stations the parameter CONFLICT stops every push: no ping-pong. |
 | F34 | A battery pull or power-on loses the probe's evidence | The journal and the record are SRAM: a cold boot allows again. The station's NVS mark still stops pushes; after a rearm the exposure is one more attempt, bounded by the same reverts and the same gate. |
-| F35 | Off lost | Resent like every one-shot (same id, up to 6 sends, F16); a station that finds the probe still ON after a link loss sends off again at the relink; the probe's own reverts (link 5 s, sniff, lease) do not depend on it; the station's lease watchdog sends off 10 s after the lease. |
+| F35 | Off lost | Resent like every one-shot (same id, up to 6 sends, F16), and after that slot fails or expires a new off follows, for as long as the station's last block shows the probe ON or PENDING and it still says "no" (the mark, `probe dcdc off`, F5, the lease watchdog, an attempt it did not start): "no" holds until the probe shows it. The probe's own reverts (link 5 s, sniff, lease) do not depend on it, but on a link that still passes some replies only the lease bounds an attempt without that persistent off (auto attempts have none); the station's lease watchdog sends off 10 s after the lease. |
 | F36 | Noise passing the CRC as a DCDC | It needs our id, the type, op 6 and valid arguments; even then the probe's gate and run-time conditions apply, and the reverts and the station's tracking end it. |
 
 ### What is acknowledged, and how
@@ -1361,8 +1364,8 @@ cancelled, `probe dcdc on` is refused) until `probe dcdc rearm`:
 | Mark | When |
 |---|---|
 | F1 reboot | The probe restarted (HELLO with BOOT) while our on was sent, accepted or running, and this station did not plan it (its RESET, an update). |
-| F2 link | READY dropped during our attempt and this station did not cause it (its SLEEP, an update, its RESET); an off follows at the relink if the probe still reports ON. |
-| F3 revert | Our attempt closed with link, vdds, rf, readback, unexpected, lost, stuck, or sniff without a SLEEP of ours. Lease, station, ota, flash, reboot, trial and sniff after our SLEEP are benign. |
+| F2 link | READY dropped during our attempt and this station did not cause it (its SLEEP, an update, its RESET); an off is the first reply after the relink while the last block shows ON (a probe that went off meanwhile reports that first). |
+| F3 revert | Our attempt closed with link, vdds, rf, readback, unexpected, lost, stuck, or sniff without a SLEEP of ours. Lease, station, ota, flash, reboot, trial and sniff after our SLEEP are benign. The probe itself refuses for the rest of its boot after vdds, rf, readback, unexpected, lost and stuck (F4 evidence for any station); link and sniff it cannot tell from a station outage. |
 | F4 probe | The block reports DC/DC failure evidence, also without an attempt of ours: refused for an attempt open at boot, DC/DC bits set at start, a failure record, a VDD or VDDR loss reset. Judged once per probe boot. Other refusals (a VDDS or clock loss reset, a lost journal) are reported once and not counted. |
 | F5 quality | 30 or more uplink frames lost in a station minute during which our attempt was on; the station sends off. |
 
@@ -1370,10 +1373,20 @@ The lease watchdog sends off when an attempt with a lease is still ON 10 s after
 attempt ON or PENDING that this station session did not start (another station, a station restart)
 is adopted when auto would start one now (auto on, no mark, no CONFLICT), else ended with an off.
 
-**Auto** (`probe dcdc auto on`; off by default, stored): one on per probe session (a boot, a relink
-after READY dropped, a wake) when the probe reports READY; at most 3 slots that end without ON, 30 s
-apart; never with the mark, in sleep mode, during an update, a RESET, a CONFLICT or a closure. The
-record belongs to the paired probe: a newly paired probe starts with auto off and no mark.
+**"No" holds.** Once the station says no (the failure mark, `probe dcdc off`, F5, the lease watchdog,
+an attempt it does not adopt), an off goes out again before every reply while its last block shows the
+probe ON or PENDING and no off is on its way, also after the last off slot failed (6 sends) or expired,
+until a block shows the probe off (or the probe restarts, or the operator gives `probe dcdc on`). It is
+judged on the last known block, not on a new tail: a probe that stays on reports nothing new (in
+fixed-latency mode its heartbeats carry no tail), and the off is the reply to its next eligible frame.
+
+**Auto** (`probe dcdc auto on`; off by default, stored): one on per probe session (a boot or a wake: a
+HELLO after a restart or after the link had lapsed) when the probe's last block says READY, judged
+before every reply (so also right after `probe dcdc auto on`, a rearm or the end of a backoff, with the
+block unchanged); at most 3 slots that end without ON, 30 s apart; never with the mark, in sleep mode,
+during an update, a RESET, a CONFLICT or a closure. A READY drop with a relink through heartbeats is no
+new session. The record belongs to the paired probe: a newly paired probe starts with auto off and no
+mark.
 
 **NVS.** One 24-byte blob, namespace "probe-dcdc", key "last" (magic, probe id, the last attempt's id,
 mode, lease, outcome and reason, the flags failed / auto / keep, the station boot number and uptime at
@@ -1382,7 +1395,15 @@ start becomes INTERRUPTED and is judged by the probe's block at the relink: a cl
 outage (link, sniff) or benign stays INTERRUPTED, a failure close is F3. An invalid blob gives auto off and
 no mark, with a message. Operator commands write at once (outputs held low for the write, as for every
 station NVS write); everything else is written while READY is low anyway, at most every 10 s (a mark
-takes effect in RAM at once).
+takes effect in RAM at once). A write while READY is high would open the probe loop for its duration,
+a trip the machine did not cause, at any moment of a cycle, so attempt starts and marks set with READY
+high wait in RAM: a station power loss before READY drops loses them. A mark comes back anyway when the
+probe keeps evidence for its boot, judged as F4 at the relink: a reset while on (the gate refuses for
+the open attempt or the reset source, so an F1 comes back this way), a failure record, and the vdds, rf,
+readback, unexpected, lost and stuck closes (refused for the boot). An F3 mark for a link or sniff close
+and an F5 mark have no such evidence and are lost then: auto may push once more in the next session,
+bounded by the probe's reverts and gate like any attempt. After a restart an F5 count reads as "30 or
+more" (the record keeps 4 bits of the reason).
 
 **Commands.**
 
@@ -1390,7 +1411,7 @@ takes effect in RAM at once).
 |---|---|
 | `probe dcdc` | The probe's side (remote image real or dry run, state, wait reason, attempt, seconds on, lease, keep_in_sniff, last close; the refusal), the station's (auto, the failure mark, the last attempt and its outcome), the usage. |
 | `probe dcdc on [1-2000 s]` | One attempt, sent once the probe reports READY (at most 600 s from now); auto unchanged. Refused with the mark (rearm first) and for a probe without the controller. |
-| `probe dcdc off` | "No": auto off, and an off to the probe if it may be on (block unknown, ON or PENDING, or an attempt of ours). |
+| `probe dcdc off` | "No": auto off, and an off to the probe if it may be on (block unknown, ON or PENDING, or an attempt of ours), again until it shows the probe off. |
 | `probe dcdc rearm` | Clears the failure mark; on again only by `probe dcdc on` or auto. |
 | `probe dcdc auto on\|off` | Auto. |
 

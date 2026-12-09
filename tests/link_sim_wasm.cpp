@@ -391,7 +391,8 @@ void pd_poll(T t, const probe_action_t *a) {
   pd_block(nullptr, &d);
   const uint32_t major = (d.state == LINK_DCS_READY ? LINK_DCS_WAIT : d.state) | (uint32_t)d.close << 4 | (uint32_t)d.refusal << 8 |
                          (uint32_t)d.attempt << 12;
-  const uint32_t minor = d.state | (uint32_t)d.wait << 4;
+  // WAIT/mode (a closure, its release, sniff) is transient: no report of its own.
+  const uint32_t minor = d.state == LINK_DCS_WAIT && d.wait == LINK_DCW_MODE ? PD.minor : d.state | (uint32_t)d.wait << 4;
   if (major == PD.major && (minor == PD.minor || (PD.rep_t && t - PD.rep_t < 10000000u))) return;
   PD.major = major; PD.minor = minor; PD.rep_t = t;
   probe_report(&P.core);

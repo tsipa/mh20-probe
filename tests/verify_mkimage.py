@@ -3638,10 +3638,26 @@ b = dr_block(g)
 assert (b['state'], b['refusal'], b['src'], b['flags']) == (pl.DCS_REFUSED, pl.DCR['src'], 4, pl.DCB_OPEN_AT_BOOT), b
 assert line_of(g.log(), b'dcdc: refused') == (b'dcdc: refused (reset src 4 VDDR loss; open attempt from boot 1 at 190 s' +
                                                DC_REFUSED)
+h = dc_boot(DR)  # lost (DCDC_ACTIVE cleared outside the controller): a failure in this mode, recorded as unexpected
+dr_on(h, 67)
+ack_loop(h, 200000000)
+h.set_reg(PWRCTL, 0)
+ack_loop(h, 201000000)
+assert h.dcdc_state(13) == DC_OFF['lost'] and h.dcdc_state(0) == DC_ST['refused'] and h.dcdc_state(16) == 1
+assert dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['unexpected']
+assert re.fullmatch(rb'dcdc: off reason=lost pwrctl=0x00000000 after (9|10) s \(DCDC_ACTIVE cleared outside the controller\), '
+                    rb'failure record written, refused for this boot', dc_line(h.log(), b'dcdc: off ')[1]), dc_line(h.log(), b'dcdc: off ')
+assert dr_dir(h, 68)[1:] == (pl.DR_REFUSED, pl.DCR['unexpected'])
+dr_window(h)
+b = dr_block(h)
+assert (b['state'], b['refusal'], b['close'], b['attempt']) == (pl.DCS_REFUSED, pl.DCR['unexpected'], pl.DCO['lost'], 67), b
+g = dc_boot(DR, noinit=h.journal(), src=1)
+assert line_of(g.log(), b'dcdc: refused') == b'dcdc: refused (failure record from boot 1: unexpected' + DC_REFUSED
 print('PASS: D7 failure closes: VDDS low (record, REFUSED for the boot, stats st=fail close=vdds, the next on REFUSED '
       'vdds, the next boot refused by the record), 3 rf errors, readback, a converter that does not switch off at the '
       'station\'s off (planned reset dcdc-stuck, refused after it), no inductor (VDDR loss with the attempt open: the '
-      'next boot refuses src 4 with OPEN_AT_BOOT).')
+      'next boot refuses src 4 with OPEN_AT_BOOT), lost (DCDC_ACTIVE cleared outside the controller: record '
+      'unexpected, REFUSED for the boot and by the record after it).')
 
 # -- DR-T10..T13: link, sniff (and keep), RESET, OTA while on --
 h = dc_boot(DR)  # no reply for 5 s: link, benign on the probe (armed again after the gap)
@@ -3748,3 +3764,72 @@ print('PASS: D7 stats: pwr=DCA st=on id=90 n=1 close=-, then pwr=LDO st=arm clos
       '(also with 999999 s on); the field build (no UART byte, the journal\'s station bit, link revert); power mode 2: '
       '%d linked standbys with PWRCTL 0x4 kept until the station\'s off; the model invariants (every change at an AON '
       'sync, none while the radio runs, DCDC_EN never set, no watchdog reset) in every D7 run.' % (STATS_MAX, len(stby)))
+
+# -- DR-T17: the end of a stay-awake hold, a pending on cancelled by a flash write or a planned reboot, an unexpected
+#    bit while pending, no report for a closure --
+h = dc_boot('probe_host_dr2')  # power mode 2: within 10 s of the end of an AWAKE (before and after it): busy, awake
+ack_loop(h, 190000000)
+t_aw, res = deliver(h, 100, pl.D_AWAKE, bytes([1]))  # 10 s
+assert res == pl.D_AWAKE << 4 | pl.DR_APPLIED and h.awake_state(0), res
+ack_loop(h, t_aw + 1000000)
+assert h.awake_state(1) and h.dcdc_state(14) == pl.DCW_AWAKE, (h.awake_state(1), h.dcdc_state(14))
+assert dr_dir(h, 101)[1:] == (pl.DR_BUSY, pl.DCW_AWAKE) and h.stat(41) == 0
+assert re.fullmatch(rb'dcdc: station on id=101: busy \(stay-awake end [0-9] s away, 10 s apart\)',
+                    dc_line(h.log(), b'station on id=101')[1]), dc_line(h.log(), b'station on id=101')
+ack_loop(h, t_aw + 15000000)  # the hold ended about 5 s ago
+assert not h.awake_state(1) and dr_dir(h, 102)[1:] == (pl.DR_BUSY, pl.DCW_AWAKE) and h.stat(41) == 0
+ack_loop(h, t_aw + 21000000)
+assert dr_dir(h, 103)[1:] == (pl.DR_ACCEPTED, 0) and h.reg(PWRCTL) == 4
+dc_model_ok(h, wdt=False)
+ref = dc_boot(DR)  # a pending on: accepted in a step with a contact edge waiting (as in DR-T5)
+ack_loop(ref, 190000000)
+t_ref = ref.time_us()
+queue(ref, pl.directive(PROBE_ID, 1, 11, pl.D_DCDC, pl.dcdc_args()))
+while not ref.stat(41):
+    t_step = ref.time_us()
+    ref.app_step()
+
+
+def dr_pending():
+    h = dc_boot(DR)
+    h.set_edge_latency(0)
+    ack_loop(h, 190000000)
+    assert h.time_us() == t_ref
+    queue(h, pl.directive(PROBE_ID, 1, 11, pl.D_DCDC, pl.dcdc_args()))
+    while h.time_us() < t_step:
+        h.app_step()
+    h.contact_at(t_step, 1)
+    h.contact_at(t_step + 3000000, 0)
+    h.app_step()
+    assert h.dcdc_state(0) == DC_ST['req'] and h.dcdc_state(15) == 1, (h.dcdc_state(0), h.time_us())
+    return h
+
+
+h = dr_pending()  # a flash write (inside the core step of an OTA_DATA, here called directly): cancelled
+assert h.flash_erase(mk.SLOT_BASE[1]) == 0 and h.dcdc_state(0) == DC_ST['armed'] and h.dcdc_state(15) == 0
+ack_loop(h, t_step + 4000000)
+assert dc_line(h.log(), b'cancelled')[1] == b'dcdc: station on id=11: cancelled (flash write)' and h.stat(41) == 0
+h = dr_pending()  # a planned reboot (the station's RESET): cancelled before the reset
+assert expect_reset(h, h.reboot_with, 2) == HALT['sysreset']
+assert h.dcdc_state(0) == DC_ST['armed'] and h.dcdc_state(15) == 0 and h.stat(41) == 0
+assert dc_line(h.log(), b'cancelled')[1] == b'dcdc: station on id=11: cancelled (reboot)'
+h = dr_pending()  # a DC/DC bit set while pending: unexpected, cleared, refused for the boot, never switched
+h.set_reg(PWRCTL, 4)
+h.app_step()
+assert h.dcdc_state(0) == DC_ST['refused'] and h.dcdc_state(16) == 1 and h.reg(PWRCTL) == 0, (h.dcdc_state(0), h.reg(PWRCTL))
+assert dc_rec(dc_words(h.journal())[1])['ref'] == DC_REF['unexpected']
+ack_loop(h, t_step + 4000000)
+assert h.reg(PWRCTL) == 0 and not [c for c in pwr_changes(h) if c['new'] & 4]
+h = dc_boot(DR)  # closures on a READY probe: WAIT/mode is no report (no tailed heartbeat after the releases)
+ack_loop(h, 190000000)
+assert dr_block(h)['state'] == pl.DCS_READY
+n_tail = h.stat(31)
+ack_loop(h, 230000000, closures=((195000000, 300000), (200000000, 2000000), (212000000, 300000)))
+assert h.stat(31) == n_tail and h.stat(2) > 0, (h.stat(31), n_tail)
+assert dr_dir(h, 104)[1:] == (pl.DR_ACCEPTED, 0)
+dr_window(h)
+assert h.stat(31) == n_tail + 1 and dr_block(h)['state'] == pl.DCS_ON
+print('PASS: D7 review cases: power mode 2, an AWAKE ending within 10 s: BUSY/awake (block wait awake, logged), still '
+      '5 s after its end, accepted 11 s after it; a pending on cancelled by a flash write and by a planned reboot (log '
+      'lines, no switch); a DC/DC bit set while pending: unexpected, refused for the boot, never on; three closures on a '
+      'READY probe report nothing (no tailed heartbeat), the next tail comes with the directive\'s result.')

@@ -386,14 +386,19 @@ The tests prove the platform logic against this model:
   was never set;
 - the station-commanded controller of version 18 (`BOARD_DCDC_REMOTE=1`, section 12), driven by DCDC
   directives in the station's replies: never on without one; the DC/DC block in every tailed frame and
-  its report rule; the gate's refusals answered REFUSED with the reason; every busy reason (uptime,
-  trial also after a confirmation, VDDS, mode, OTA, the 10 s gap); the request switched in the
-  directive's own quiet reply step, a lapse after 2 s, the off in every state (its deferral past a
-  closure frame is not exercised); repeated ons (the lease restarts, the attempt moves); the reverts
-  (link, sniff, keep_in_sniff, RESET, OTA) re-arming, and refusal for the boot after a failure close
-  (record, stats, the next boot refused by the record); argument errors (range, format, keep_in_sniff
-  not allowed); the cap on the station's lease; the log lines, the stats line with its id line, the
-  journal bit 3 and close reason 14; dry and real builds, power mode 2 and the field build;
+  its report rule (closures on a READY probe report nothing); the gate's refusals answered REFUSED with
+  the reason; every busy reason (uptime, trial also after a confirmation, VDDS, mode, OTA, the 10 s gap,
+  the end of a station's AWAKE in power mode 2, before and after it; reboot only through the platform:
+  the core never sees a pending reboot at a directive); the request switched in the directive's own
+  quiet reply step, a lapse after 2 s, cancelled by a flash write and by a planned reboot, refused by a
+  DC/DC bit set while it is pending; the off in every state (its deferral past a closure frame is not
+  exercised: it needs a received directive and a contact edge the core sees in the same step; the
+  deferral is dcdc_closure_next(), the same test the link revert uses, which R16 covers); repeated ons
+  (the lease restarts, the attempt moves); the reverts (link, sniff, keep_in_sniff, RESET, OTA)
+  re-arming, and refusal for the boot after a failure close (lost included; record, stats, the next
+  boot refused by the record); argument errors (range, format, keep_in_sniff not allowed); the cap on
+  the station's lease; the log lines, the stats line with its id line, the journal bit 3 and close
+  reason 14; dry and real builds, power mode 2 and the field build;
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog
   fed);
 - the bootloader's trial boot and shutdown calls;

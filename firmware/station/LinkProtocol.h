@@ -242,8 +242,9 @@ typedef char link_dcdc_fits_check[LINK_HEADER_LEN + LINK_BODY_HELLO_RXQ + LINK_D
    READY = an on now would be accepted; PENDING = an on was accepted, the switch is due at the next
    quiet reply step; ON = on (a dry-run image: virtually on). */
 enum { LINK_DCS_REFUSED = 1, LINK_DCS_WAIT, LINK_DCS_READY, LINK_DCS_PENDING, LINK_DCS_ON };
-/* Wait reasons (block d0, BUSY dir_det). */
-enum { LINK_DCW_UPTIME = 1, LINK_DCW_TRIAL, LINK_DCW_VDDS, LINK_DCW_MODE, LINK_DCW_REBOOT, LINK_DCW_OTA, LINK_DCW_GAP };
+/* Wait reasons (block d0, BUSY dir_det). AWAKE: within 10 s of the end of a stay-awake hold (power modes 1, 2). */
+enum { LINK_DCW_UPTIME = 1, LINK_DCW_TRIAL, LINK_DCW_VDDS, LINK_DCW_MODE, LINK_DCW_REBOOT, LINK_DCW_OTA, LINK_DCW_GAP,
+       LINK_DCW_AWAKE };
 /* Close reasons (the probe's DCDC_OFF_* numbers). */
 enum { LINK_DCO_LEASE = 1, LINK_DCO_LINK, LINK_DCO_SNIFF, LINK_DCO_VDDS, LINK_DCO_RF, LINK_DCO_OTA, LINK_DCO_FLASH,
        LINK_DCO_REBOOT, LINK_DCO_TRIAL, LINK_DCO_READBACK, LINK_DCO_UNEXPECTED, LINK_DCO_LOST, LINK_DCO_STUCK,
@@ -722,7 +723,7 @@ static inline const char *link_dcdc_state_name(unsigned s) {
   return s < sizeof n / sizeof n[0] ? n[s] : "?";
 }
 static inline const char *link_dcdc_wait_name(unsigned w) {
-  static const char *const n[] = {NULL, "uptime", "trial", "vdds", "mode", "reboot", "ota", "gap"};
+  static const char *const n[] = {NULL, "uptime", "trial", "vdds", "mode", "reboot", "ota", "gap", "awake"};
   return w < sizeof n / sizeof n[0] ? n[w] : "?";
 }
 static inline const char *link_dcdc_close_name(unsigned c) {

@@ -428,11 +428,14 @@ static void ota_data(probe_core_t *c, const link_msg_t *m) {
 
 /* ---- Directives (protocol 4) ------------------------------------------------------------- */
 /* Why a DC/DC switch-on cannot be taken now (the platform's hook, DCDC directive): a closure, its
-   release debounce or repeats, OTA_RESULT repeats, OTA, a pending reboot, a trial image; 0 = idle. */
+   release debounce or repeats, OTA_RESULT repeats, OTA, a trial image; 0 = idle. A pending reboot is
+   never seen here: active_next() runs it in the step that set it when the contact is open and no repeat
+   is due, else in the step after the last RELEASED or OTA_RESULT repeat (they open no reply window), so
+   every directive before it finds the closure or the repeats (MODE). The platform's own conditions name
+   it anyway (probe_reboot_cause()). */
 static uint8_t dcdc_busy(const probe_core_t *c) {
   if (c->contact || c->released_left || c->result_left) return LINK_DCW_MODE;
   if (c->ota_active) return LINK_DCW_OTA;
-  if (c->reboot_pending) return LINK_DCW_REBOOT;
   if (c->trial) return LINK_DCW_TRIAL;
   return 0u;
 }

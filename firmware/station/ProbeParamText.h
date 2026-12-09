@@ -305,7 +305,8 @@ inline void dcdcRefusal(Out &o, uint8_t r, uint8_t src, bool openAtBoot) {
   if (openAtBoot) o.add("; open attempt at boot");
   if (src) o.add("; reset src %u %s", unsigned(src), resetSrcName(src));
 }
-// The failure mark (Link::dcdcFailed()): its kind and reason, from the record (RAM details while known).
+// The failure mark (Link::dcdcFailed()): its kind and reason, from the record (RAM details while known). The
+// record keeps 4 bits of the reason: after a station restart an F5 count reads as the threshold.
 inline void dcdcFailText(Out &o, const StationLink::Link &l) {
   using namespace StationLink;
   const DcdcSync &d = l.dcdc;
@@ -318,7 +319,10 @@ inline void dcdcFailText(Out &o, const StationLink::Link &l) {
     case DF_LINK: o.add("link lost during attempt %u (on %u s)", id, onS); break;
     case DF_REVERT: o.add("the probe ended attempt %u with %s (on %u s)", id, orDash(link_dcdc_close_name(reason)), onS); break;
     case DF_PROBE: o.add("the probe reports a DC/DC failure ("); dcdcRefusal(o, uint8_t(reason), ram ? d.failSrc : 0u, false); o.add(")"); break;
-    case DF_QUALITY: o.add("%u uplink frames lost in a minute during attempt %u", reason, id); break;
+    case DF_QUALITY:
+      if (ram) o.add("%u uplink frames lost in a minute during attempt %u", reason, id);
+      else o.add("%u or more uplink frames lost in a minute during attempt %u", unsigned(DCDC_SEQ_LOST_MAX), id);
+      break;
     default: o.add("?"); break;
   }
 }

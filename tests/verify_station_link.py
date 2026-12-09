@@ -2566,7 +2566,7 @@ print('PASS: link metrics (protocol 5): the window\'s frames, RSSI, LQI (best = 
 # ---- Protocol 6: the probe's DC/DC (DC/DC block, DCDC directive, failure rules, auto, NVS record, texts) -----
 CMD.update(dcdc_show=23, dcdc_on=24, dcdc_off=25, dcdc_rearm=26, dcdc_auto=27)
 RES_BLOCKED = 5
-DC = {n: i for i, n in enumerate('phase id lease keep slept relinkOff leaseOff sessionPushed autoTries retryTimer restartCheck '
+DC = {n: i for i, n in enumerate('phase id lease keep slept offWanted leaseOff sessionPushed autoTries retryTimer restartCheck '
                                  'recInvalid failKind failReason recGen probeId recId mode recLease outcome reason flags startBoot '
                                  'onS startS known state wait close refusal attempt bflags src left dry on_s autoSlot upS failed '
                                  'auto sendable failSrc failId failOnS dOnS wasOn evidenceKey boot'.split())}
@@ -2602,7 +2602,7 @@ class P6(P4):
         if tail is None:
             tail = kind == 'hello' or (bool(fl & ACKWIN) and not contact and (checkin or p.report))
         tb = p.tail(checkin) + (p.blk() if p.dcdc else b'') if tail else b''
-        p.tail_out = bool(tb)
+        p.tail_out = p.last_tail = bool(tb)  # last_tail: the last frame carried the tail (take() keeps it)
         p.force = False
         sq = p.seq if seq is None else seq
         p.seq = (sq + 1) & 0xFF
@@ -2821,8 +2821,8 @@ def dcdc_failures(base):
     assert slot(D_DCDC) == SL['ended'] and stat('directives') == 1  # the mark: no auto push
     assert call('command', CMD['dcdc_rearm'], 0) == RES_OK and not dc('failed') and call('command', CMD['dcdc_rearm'], 0) == RES_UNCHANGED
     assert ptext(2) == 'Probe DC/DC: failure mark cleared; on again only by probe dcdc on or auto.'
-    p.report = True; p.window()  # rearm + auto: the push at the next READY block
-    assert slot(D_DCDC) in (SL['sent'], SL['pending'], SL['running'])
+    r = p.window()  # rearm + auto: the push in the next window, on the block already known (no new tail)
+    assert not p.last_tail and r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(1, 0) and slot(D_DCDC) == SL['sent'], r
     s, p = p6_pair(base)  # the send in flight: lost, then the probe restarts
     call('command', CMD['dcdc_on'], 0); p.report = True
     p.deaf = True; p.window(); p.deaf = False
@@ -2843,16 +2843,55 @@ def dcdc_failures(base):
     p.restart(6); p.hello(dt=40000)
     assert not dc('failed') and dc('reason') == pl.DCO['ota']
     call('clearBundle')
-    # F2: READY lost during the attempt (not after our SLEEP, not during an update or with a RESET pending); at the
-    # relink the probe still reports ON: off.
-    s, p = p6_pair(base)
-    i = p6_on(p)
+    # F2: READY lost during the attempt (not after our SLEEP, not during an update or with a RESET pending). A probe
+    # that stayed on reports nothing new (its block did not change: no tail), so the first reply after the relink is
+    # the off, also in fixed-latency mode (no RX quality poll there); a probe that went off meanwhile reports it first.
+    for fixed in (False, True):
+        s, p = p6_pair(base)
+        if fixed: assert call('command', CMD['latency'], 8000) == RES_OK
+        i = p6_on(p)
+        p.t += 400000; s.poll(p.t)
+        assert dc('failed') and dc('failKind') == DF['link'] and not s.ready(p.t)
+        assert ptext(2) == 'Probe DC/DC FAILED: link lost during attempt %d (on 0 s). DC/DC stays off until probe dcdc rearm.' % i
+        r = p.window()
+        assert not p.last_tail and r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(0), (fixed, r)
+        p.window()  # APPLIED; the block shows the station's close: no further off
+        assert slot(D_DCDC) == SL['done'] and p.dc['close'] == pl.DCO['station'] and dc('phase') == DP['none'], fixed
+        assert [p.window()['type'] for _ in range(5)] == [ACK] * 5, fixed
+    s, p = p6_pair(base)  # the probe went off meanwhile (its own link revert): it reports that, no off
+    p6_on(p)
     p.t += 400000; s.poll(p.t)
-    assert dc('failed') and dc('failKind') == DF['link'] and dc('relinkOff') and not s.ready(p.t)
-    p.report = True
+    p.close(pl.DCO['link'])
     r = p.window()
-    assert r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(0) and not dc('relinkOff')
-    assert ptext(2) == 'Probe DC/DC FAILED: link lost during attempt %d (on 0 s). DC/DC stays off until probe dcdc rearm.' % i
+    assert p.last_tail and r['type'] == ACK and dc('phase') == DP['none'] and slot(D_DCDC) == SL['ended'], (r, slot(D_DCDC))
+    # "No" holds until the probe shows it: F5 during an auto attempt (lease 0) with every off lost (the probe deaf to
+    # the station, the station hearing it): an off in every reply window, also after its slot failed (6 sends: a new
+    # off), until one gets through and the block shows the probe off.
+    s, p = p6_pair(base)
+    call('command', CMD['dcdc_auto'], 1)
+    i = p6_on(p, auto=True)
+    for k in range(31):
+        p.seq = (p.seq + 1) & 0xFF; p.tick()
+    call('closeWindow', s.t(p.t))
+    assert dc('failed') and dc('failKind') == DF['quality'] and slot(D_DCDC) == SL['pending']
+    p.deaf = True
+    offs = [p.window() for _ in range(9)]
+    p.deaf = False
+    assert all(r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(0) for r in offs), offs
+    assert len({r['dir_id'] for r in offs}) == 2 and slot(D_DCDC, 2) == 3 and p.dc['state'] == pl.DCS_ON
+    p.window(); p.window()
+    assert p.dc['close'] == pl.DCO['station'] and slot(D_DCDC) == SL['done'] and dc('phase') == DP['none']
+    assert [p.window()['type'] for _ in range(5)] == [ACK] * 5
+    s, p = p6_pair(base)  # the operator's "no" holds the same way (an attempt of ours, no mark)
+    p6_on(p)
+    assert call('command', CMD['dcdc_off'], 0) == RES_OK and dc('offWanted')
+    p.deaf = True
+    offs = [p.window() for _ in range(8)]
+    p.deaf = False
+    assert all(r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(0) for r in offs) and len({r['dir_id'] for r in offs}) == 2
+    p.window(); p.window()
+    assert slot(D_DCDC) == SL['done'] and not dc('offWanted') and not dc('failed') and p.dc['close'] == pl.DCO['station']
+    assert [p.window()['type'] for _ in range(5)] == [ACK] * 5
     s, p = p6_pair(base)
     p6_on(p)
     call('command', CMD['sleep'], 0)
@@ -2971,6 +3010,21 @@ def dcdc_auto(base):
     assert len(sends) == 18 and dc('autoTries') == 3 and not dc('sessionPushed'), (len(sends), dc('autoTries'))
     gaps = [b - a for a, b in zip(sends, sends[1:])]
     assert sorted(gaps)[-2:][0] >= 30000000, gaps  # two backoffs of at least 30 s
+    # Auto is judged before every reply on the block already known: `probe dcdc auto on` with the probe READY and
+    # its block unchanged (no tail since the HELLO), and the end of a backoff (no tail since the failed slot).
+    s, p = p6_pair(base)
+    assert call('command', CMD['dcdc_auto'], 1) == RES_OK
+    r = p.window()
+    assert not p.last_tail and r['type'] == DIRECTIVE and r['args'] == pl.dcdc_args(1, 0), r
+    s, p = p6_pair(base)
+    call('command', CMD['dcdc_auto'], 1)
+    seen = []
+    for _ in range(80):
+        p.res = (DR_BUSY, pl.DCW_GAP)
+        seen.append((p.window()['type'], p.last_tail))
+        s.poll(p.t)
+    ons = [k for k, (t, _) in enumerate(seen) if t == DIRECTIVE]
+    assert ons[:6] == list(range(6)) and 65 <= ons[6] <= 68 and not seen[ons[6]][1], ons
     # Not under probe sleep, an update, a RESET, CONFLICT or the mark; never for a newly paired probe.
     for setup in ('sleep', 'reset', 'conflict', 'mark'):
         s, p = p6_pair(base)
@@ -3018,6 +3072,19 @@ def dcdc_nvs(base):
     call('command', CMD['pair'], 0)
     q = P6(s, pid=OTHER); q.hello()
     assert dc('probeId') == OTHER and not dc('auto') and dc('recId') == 0
+    # An F5 mark across a restart: the record keeps 4 bits of the count (15), the text names the threshold.
+    s, p = p6_pair(base)
+    i = p6_on(p)
+    for k in range(42):
+        p.seq = (p.seq + 1) & 0xFF; p.tick()
+    call('closeWindow', s.t(p.t))
+    assert (dc('failKind'), dc('failReason'), dc('reason')) == (DF['quality'], 42, DF['quality'] << 4 | 15)
+    assert 'FAILED: 42 uplink frames lost in a minute during attempt %d. DC/DC stays off' % i in ptext(8)
+    n = call('dcdcBlob'); blob = bytes(mem.read(store, call('line'), call('line') + n))
+    s = Station(base, PID)
+    mem.write(store, blob, call('line'))
+    assert call('dcdcLoad', 24) == 1 and dc('failed') and dc('failKind') == DF['none']
+    assert 'FAILED: 30 or more uplink frames lost in a minute during attempt %d. DC/DC stays off' % i in ptext(8), ptext(8)
 
 def dcdc_old_station(base):
     # A protocol 5 station (Config::dcdc false): the block ignored, never op 6, RX quality decoded as before.
@@ -3106,12 +3173,16 @@ print('PASS: protocol 6 DC/DC at the station: block decoding (tail + block, tail
       'link_append_dcdc), the probe dcdc parser; the DCDC slot (held while WAIT, sent at READY, ACCEPTED and RUNNING in one '
       'frame, lapse and BUSY resent, REFUSED rejected, 600 s expiry, the lease watchdog, priority RESET > off > AWAKE > SIM > '
       'on, unsupported for protocol 4 and a version 18 image without the controller); failure marks F1 (a restart during an '
-      'attempt or a send, not our RESET or update), F2 (READY lost, not after SLEEP; off at the relink), F3 (every failure '
+      'attempt or a send, not our RESET or update), F2 (READY lost, not after SLEEP; the off is the first reply after the '
+      'relink with no new tail, also in fixed-latency mode; none to a probe that reports it went off), F3 (every failure '
       'close, sniff without SLEEP; benign closes), F4 (every refusal reason and source, benign ones reported once), F5 (30 '
-      'losses a minute); the mark blocks on and auto until rearm; a station restart (INTERRUPTED, then the block decides), '
-      'reconcile (adopt with auto, else off), auto (at READY, once per session, 3 tries 30 s apart, never in sleep, RESET, '
-      'CONFLICT, with the mark or for a newly paired probe), the 24-byte NVS record (round trip, invalid blobs, per probe), '
-      'READY never held, a protocol 5 station unaffected, the operator texts and JSON.')
+      'losses a minute); "no" held until the probe shows it (F5 during an auto attempt and the operator\'s off: an off in '
+      'every window past 6 lost sends, none once it took); the mark blocks on and auto until rearm; a station restart '
+      '(INTERRUPTED, then the block decides), reconcile (adopt with auto, else off), auto (at READY, judged before every '
+      'reply on the known block: after auto on, a rearm and a backoff with no new tail; once per session, 3 tries 30 s '
+      'apart, never in sleep, RESET, CONFLICT, with the mark or for a newly paired probe), the 24-byte NVS record (round '
+      'trip, invalid blobs, per probe, an F5 count after a restart), READY never held, a protocol 5 station unaffected, the '
+      'operator texts and JSON.')
 result = {'passed': True, 'timer_bases': list(BASES),
           'scope': 'StationLink and ProbeBundleStore logic with simulated radio timing and NOR flash; CC1101, ESP32 tasks and real probe untested.'}
 (ROOT / 'station-link-validation.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

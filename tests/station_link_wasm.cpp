@@ -325,7 +325,7 @@ EXPORT(dcdcInfo) unsigned dcdcInfo(unsigned k) {
   const auto &d = link.dcdc;
   const auto &r = d.rec;
   const auto &b = link.probe.dcdc;
-  const unsigned v[] = {d.phase, d.id, d.lease, d.keep, d.slept, d.relinkOff, d.leaseOff, d.sessionPushed, d.autoTries,
+  const unsigned v[] = {d.phase, d.id, d.lease, d.keep, d.slept, d.offWanted, d.leaseOff, d.sessionPushed, d.autoTries,
                         d.retryTimer, d.restartCheck, d.recInvalid, d.failKind, d.failReason, d.recGeneration, r.probeId, r.id,
                         r.mode, r.lease, r.outcome, r.reason, r.flags, r.startBoot, r.onS, r.startS, link.probe.dcdcKnown,
                         b.state, b.wait, b.close, b.refusal, b.attempt, b.flags, b.src, b.left, b.dry, b.on_s, d.autoSlot,

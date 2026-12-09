@@ -376,7 +376,8 @@ struct DcdcSync {
   uint16_t lease = 0;            // s, 0 = none
   bool keep = false;
   bool slept = false;            // a SLEEP of ours went out during the attempt (its SNIFF close is benign)
-  bool relinkOff = false;        // F2: send off at the relink if the probe still reports ON
+  bool offWanted = false;        // "no" was said (the operator's off, F5, the lease watchdog, reconcile): an off goes
+                                 // out again until a block shows the probe off (dcdcInsist())
   bool leaseOff = false;         // the lease watchdog has sent its off
   bool wasOnInWindow = false;    // phase was ON at some point in the running station window (F5)
   uint32_t onSinceUs = 0;        // the attempt's switch-on, from the block's on_s
@@ -971,6 +972,7 @@ class Link {
     if (m.has_rxq && (flags & LINK_F_RFLAGS)) report(m.rxq, endUs);
     if (flags & LINK_F_ACKWIN) {
       ++stats.windowsHeard;  // after the report (the probe counts only windows that ended before this frame)
+      dcdcBeforeReply(endUs);
       reply(m.type, m.seq, rssi, endUs, boot);
     }
     return act;
@@ -1088,14 +1090,15 @@ class Link {
         dcdcBind();
         if (!cfg.directives || !cfg.dcdc || dcdcLacking()) return RES_INVALID;
         if (dcdcFailed()) return RES_BLOCKED;
+        dcdc.offWanted = false;  // the operator's later command wins over an earlier "no"
         dcdcCommand(LINK_DCDC_MODE_ACTIVE, uint16_t(arg > LINK_DCDC_LEASE_MAX_S ? LINK_DCDC_LEASE_MAX_S : arg), false, false);
         return RES_OK;
-      case CMD_DCDC_OFF: {  // "no": auto off, and an off to the probe if it may be on
+      case CMD_DCDC_OFF: {  // "no": auto off, and an off to the probe if it may be on (again until it shows off)
         dcdcBind();
         if (dcdcAuto()) { dcdc.rec.flags = uint8_t(dcdc.rec.flags & ~DRF_AUTO); ++dcdc.recGeneration; }
         const bool mayBeOn = !probe.dcdcKnown || probe.dcdc.state == LINK_DCS_ON || probe.dcdc.state == LINK_DCS_PENDING ||
                              dcdc.phase != DP_NONE;
-        if (mayBeOn) dcdcOff();
+        if (mayBeOn) { dcdc.offWanted = true; dcdcOff(); }
         else if (dcdcSlotOn() && slotOpen(SLOT_DCDC)) setSlot(SLOT_DCDC, SL_CANCELLED);
         return RES_OK;
       }
@@ -1615,7 +1618,10 @@ class Link {
     if (ps.overrideTimer && reached(now, ps.overrideUntil)) { ps.overrideTimer = false; ps.overrideStrikes = 0; }
     // DC/DC: an accepted on that never shows ON lapses; the lease watchdog; the auto backoff.
     if (dcdc.phase == DP_STARTING && reached(now, dcdc.acceptedUs + DCDC_ON_WAIT_US)) dcdcLapse(now, false);
-    if (dcdc.phase == DP_ON && dcdc.lease && !dcdc.leaseOff && reached(now, dcdcLeaseEnd())) { dcdc.leaseOff = true; dcdcOff(); }
+    if (dcdc.phase == DP_ON && dcdc.lease && !dcdc.leaseOff && reached(now, dcdcLeaseEnd())) {
+      dcdc.leaseOff = dcdc.offWanted = true;
+      dcdcOff();
+    }
     if (dcdc.retryTimer && reached(now, dcdc.retryAtUs)) dcdc.retryTimer = false;
   }
   // An event line for the operator when the parameter state settles or fails.
@@ -1673,8 +1679,9 @@ class Link {
   // ---- DC/DC on the probe (protocol 6, docs/probe-link.md "Station-commanded DC/DC") ------------------------
   // The probe decides nothing on its own: the station sends every on (an operator's `probe dcdc on`, or auto
   // once per probe session when the probe's block says READY) and says "no" (off) whenever something looks
-  // wrong. Our attempt is tracked through the probe's DC/DC block (phase); failures set a sticky mark (F1-F5)
-  // that stops every push until `probe dcdc rearm`. Every timer is below 2^31 us.
+  // wrong, again until the probe shows it off (dcdcInsist()). Our attempt is tracked through the probe's DC/DC
+  // block (phase); failures set a sticky mark (F1-F5) that stops every push until `probe dcdc rearm`. Every
+  // timer is below 2^31 us.
   bool dcdcActive() const { return cfg.directives && cfg.dcdc; }
   bool slotOpen(uint8_t i) const {
     const uint8_t s = slot[i].state;
@@ -1714,6 +1721,20 @@ class Link {
     if (s.nargs && !dcdcSlotOn() && (s.state == SL_PENDING || s.state == SL_SENT)) return;
     dcdcCommand(LINK_DCDC_MODE_LDO, 0, false, false);
   }
+  // "No" holds until the probe shows it (F35): while the last block shows ON or PENDING and the station does not
+  // want it on (the mark, or "no" said: offWanted), an off goes out again whenever none is on its way, also after
+  // the last one failed (6 sends) or expired. Judged on the last known block, before every reply: a probe that
+  // stays on reports nothing new (in fixed-latency mode its heartbeats carry no tail), and its off is the reply.
+  void dcdcInsist() {
+    if (!probe.dcdcKnown || (probe.dcdc.state != LINK_DCS_ON && probe.dcdc.state != LINK_DCS_PENDING)) return;
+    if (dcdcFailed() || dcdc.offWanted) dcdcOff();
+  }
+  // feed(), before every reply: "no" again where needed, then auto (both on the last known block).
+  void dcdcBeforeReply(uint32_t now) {
+    if (!dcdcActive()) return;
+    dcdcInsist();
+    dcdcAutoPush(now);
+  }
   // A failure mark (sticky): no further push, an on not yet running is cancelled. attempt: it concerns an
   // attempt of ours (its outcome becomes FAILED).
   void dcdcMark(uint8_t kind, uint8_t reason, uint8_t src, uint8_t id, uint16_t onS, bool attempt = true) {
@@ -1735,7 +1756,7 @@ class Link {
     dcdc.phase = DP_STARTING; dcdc.id = s.id; dcdc.lease = link_get16(s.args + 1);
     dcdc.keep = (s.args[3] & LINK_DCDC_F_KEEP) != 0;
     dcdc.acceptedUs = now; dcdc.onS = 0;
-    dcdc.slept = dcdc.relinkOff = dcdc.leaseOff = false;
+    dcdc.slept = dcdc.offWanted = dcdc.leaseOff = false;
     DcdcRecord &r = dcdc.rec;
     r.probeId = pairedId; r.id = s.id; r.mode = 1; r.lease = dcdc.lease; r.outcome = DO_OPEN;
     if (!dcdcFailed()) r.reason = 0;
@@ -1785,7 +1806,7 @@ class Link {
   void dcdcReboot(const link_msg_t &m) {
     const Slot &d = slot[SLOT_DCDC];
     const bool trying = dcdc.phase != DP_NONE || (dcdcSlotOn() && d.state == SL_SENT);
-    dcdc.relinkOff = false;  // the restart came back on the LDO
+    dcdc.offWanted = false;  // the restart came back on the LDO
     dcdc.evidenceKey = 0;
     if (!trying) return;
     const uint8_t rs = slot[SLOT_RESET].state;
@@ -1804,11 +1825,11 @@ class Link {
     }
   }
   // F2 (poll()): READY dropped during our attempt, not caused by this station (its SLEEP, an update, its RESET):
-  // a failure; if the probe still reports ON at the relink, the station sends off.
+  // a failure. While the last block still shows ON (the probe that stayed on reports nothing new), the mark makes
+  // the first reply after the relink an off (dcdcInsist()); a probe that went off meanwhile reports it first.
   void dcdcLoss() {
     if (!dcdcActive() || dcdc.phase == DP_NONE || sleepMode || lastReplySleep || updating() || resetPending()) return;
     dcdcMark(DF_LINK, 0, 0, dcdc.id, dcdc.onS);
-    dcdc.relinkOff = true;
   }
   // F5 (closeWindow()): too many uplink losses in a station minute during which our attempt was on.
   void dcdcQuality() {
@@ -1819,7 +1840,7 @@ class Link {
     dcdc.wasOnInWindow = dcdc.phase == DP_ON;
   }
   // Every frame with the status tail (after judge()): the block, our attempt, the probe's evidence, an attempt
-  // nobody here started, a relink off, auto.
+  // nobody here started. "No" again and auto follow before the reply (dcdcBeforeReply()).
   void dcdcFrame(const link_msg_t &m, uint32_t now) {
     if (!(m.tail.pflags & LINK_P_DCDC)) {  // no controller in this image: a DCDC slot can never go out
       probe.dcdcKnown = false;
@@ -1839,11 +1860,7 @@ class Link {
     dcdcTrack(b, now);
     dcdcEvidence(b);
     dcdcReconcile(b, now);
-    if (dcdc.relinkOff) {
-      if (b.state == LINK_DCS_ON || b.state == LINK_DCS_PENDING) dcdcOff();
-      dcdc.relinkOff = false;
-    }
-    dcdcAutoPush(now);
+    if (b.state != LINK_DCS_ON && b.state != LINK_DCS_PENDING) dcdc.offWanted = false;  // the probe shows it off
   }
   void dcdcTrack(const link_dcdc_t &b, uint32_t now) {
     if (dcdc.phase == DP_STARTING) {
@@ -1898,7 +1915,7 @@ class Link {
       dcdc.phase = b.state == LINK_DCS_ON ? DP_ON : DP_STARTING;
       dcdc.id = b.attempt; dcdc.lease = 0; dcdc.keep = (b.flags & LINK_DCB_KEEP) != 0;
       dcdc.acceptedUs = now; dcdc.onS = b.on_s; dcdc.onSinceUs = now - uint32_t(b.on_s) * 1000000u;
-      dcdc.slept = dcdc.relinkOff = dcdc.leaseOff = false;
+      dcdc.slept = dcdc.offWanted = dcdc.leaseOff = false;
       dcdc.sessionPushed = true;
       if (dcdc.phase == DP_ON) dcdc.wasOnInWindow = true;
       DcdcRecord &r = dcdc.rec;
@@ -1907,13 +1924,15 @@ class Link {
       ++dcdc.recGeneration;
       dcdcEvent(DE_ADOPTED, b.attempt, b.state, 0, b.on_s);
     } else {
+      dcdc.offWanted = true;
       dcdcOff();
       dcdcEvent(DE_RECONCILE_OFF, b.attempt, b.state, 0, b.on_s);
     }
   }
-  // Auto ("desired DC/DC on"): one on per probe session when the probe reports READY, at most DCDC_AUTO_TRIES
-  // slots, DCDC_RETRY_US apart; never with the mark, for another probe, in sleep, during an update, a RESET, a
-  // CONFLICT or a closure.
+  // Auto ("desired DC/DC on"): one on per probe session (a boot or a wake: a HELLO) when the last block says
+  // READY, at most DCDC_AUTO_TRIES slots, DCDC_RETRY_US apart; never with the mark, for another probe, in sleep,
+  // during an update, a RESET, a CONFLICT or a closure. Before every reply (also after `probe dcdc auto on`, a
+  // rearm or the end of the backoff with an unchanged block, which the probe does not report again).
   void dcdcAutoPush(uint32_t now) {
     (void)now;
     if (!dcdcAuto() || dcdcFailed() || dcdc.rec.probeId != pairedId || !dcdcSupported() || !probe.dcdcKnown ||
