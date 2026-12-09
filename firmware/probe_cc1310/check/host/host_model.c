@@ -681,6 +681,8 @@ static uint8_t tail_last[LINK_TAIL_LEN];  /* status tail of the last HELLO / HEA
 static uint32_t ntail;
 static uint8_t rxq_last[LINK_RXQ_LEN];    /* RX quality block of the last frame that carried one */
 static uint32_t nrxq;
+static uint8_t dcdc_last[LINK_DCDC_BLOCK_LEN];  /* DC/DC block (the last bytes of the body) of the last frame with LINK_P_DCDC */
+static uint32_t ndcdc;
 static uint8_t frame_buf[LINK_FRAME_MAX];  /* queue_frame(): written by the test */
 
 static uint32_t rf_powerup_us = 1000u;  /* radio power-up + XOSC_HF from sleep (set_rf_powerup) */
@@ -733,6 +735,11 @@ RF_CmdHandle RF_postCmd(RF_Handle h, RF_Op *op_, RF_Priority pri, RF_Callback cb
         if (body && RF_cmdPropTx.pktLen >= tailed + LINK_RXQ_LEN && f[LINK_HEADER_LEN + body + LINK_TAIL_LEN] >= 1u) {
           for (unsigned i = 0; i < LINK_RXQ_LEN; ++i) rxq_last[i] = f[LINK_HEADER_LEN + body + LINK_TAIL_LEN + i];
           nrxq++;
+        }
+        if (body && RF_cmdPropTx.pktLen >= tailed + LINK_DCDC_BLOCK_LEN && (f[LINK_HEADER_LEN + body + 4u] & LINK_P_DCDC)) {
+          const unsigned end = RF_cmdPropTx.pktLen - LINK_CRC_LEN;  /* the body ends here (pPkt starts after the length byte) */
+          for (unsigned i = 0; i < LINK_DCDC_BLOCK_LEN; ++i) dcdc_last[i] = f[end - LINK_DCDC_BLOCK_LEN + i];
+          ndcdc++;
         }
       }
       t += link_airtime_us(RF_cmdPropTx.pktLen);
@@ -1006,6 +1013,8 @@ HOST_EXPORT(set_rssi_air) void h_set_rssi_air(int32_t dbm) { rssi_air = (int8_t)
 HOST_EXPORT(set_rssi_first) void h_set_rssi_first(uint32_t on, int32_t dbm) { rssi_first_on = on != 0; rssi_first = (int8_t)dbm; }
 /* Byte i of the RX quality block of the last frame that carried one (stat 40 counts them). */
 HOST_EXPORT(rxq_byte) uint32_t h_rxq_byte(uint32_t i) { return i < LINK_RXQ_LEN ? rxq_last[i] : 0xFFFFFFFFu; }
+/* Byte i of the DC/DC block of the last frame whose tail carried LINK_P_DCDC (stat 47 counts them). */
+HOST_EXPORT(dcdc_block) uint32_t h_dcdc_block(uint32_t i) { return i < LINK_DCDC_BLOCK_LEN ? dcdc_last[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(tx_len) uint32_t h_tx_len(uint32_t i) { return i < ntx ? tx_len[i] : 0xFFFFFFFFu; }
 HOST_EXPORT(rssi_reads) uint32_t h_rssi_reads(void) { return rssi_reads; }
 HOST_EXPORT(set_temp) void h_set_temp(int32_t c) { temp_c = c; }
@@ -1172,6 +1181,7 @@ HOST_EXPORT(stat) uint32_t h_stat(uint32_t i) {
     case 44: return pwr_rise2;
     case 45: return pwr_bit0;
     case 46: return (uint32_t)((pwr_on_us + ((pwr_seen & 4u) ? t_us - pwr_on_since : 0u)) / 1000u);
+    case 47: return ndcdc;  /* frames with the DC/DC block (LINK_P_DCDC) */
     default: return 0;
   }
 }

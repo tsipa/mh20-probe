@@ -414,6 +414,95 @@ there (check/README.md, "PWRCTL stores"). The linked image also holds driverlib'
 bits: it stays inert because the CCFG keeps the DC/DC off (`BOARD_DCDC=0`, enforced with the
 controller), not because of that check.
 
+### Station-commanded (BOARD_DCDC_REMOTE, version 18)
+
+`BOARD_DCDC_REMOTE=1` (default 0) changes who arms the controller: never the probe itself, only the
+station, in band. Every boot runs on the LDO (CCFG `BOARD_DCDC=0`, the F2b clear, the same default-deny
+gate); the probe only becomes *ready* (uptime from `BOARD_DCDC_AT_S`, the image confirmed, VDDS
+ok, mode ACTIVE, no OTA or reboot pending, not refused) and says so in the DC/DC block of its status
+frames (protocol 6, docs/probe-link.md). The station sends `DCDC on` (a DIRECTIVE); the probe switches
+at the next quiet reply step, normally in the directive's own step, through F8's enable path. "No" is
+`DCDC off`: applied in every state, it takes effect in the same step (close reason `station`); the
+station sends it when something looks wrong, the operator with `probe dcdc off`. Everything stays RAM
+only (SRAM journal, no flash write): a reset or reboot always comes back on the LDO.
+
+| `BOARD_DCDC_RUNTIME` | `BOARD_DCDC_REMOTE` | Meaning |
+|---|---|---|
+| 0 | 0 | No controller (the default). A DCDC directive is answered UNSUPPORTED/BUILD. |
+| 1 | 0 | F8 dry run, timer-armed (bench, unchanged). |
+| 2 | 0 | F8 real, timer-armed (bench, unchanged). |
+| 1 | 1 | Remote dry run: station-armed, no PWRCTL store that sets a bit (bench step D7a). |
+| 2 | 1 | Remote real: station-armed, `DCDC_ACTIVE` only (D7b, the field candidate). |
+
+`REMOTE` needs `RUNTIME` 1 or 2. In this mode `BOARD_DCDC_AT_S` is the earliest enable, `BOARD_DCDC_LEASE_S`
+an upper bound on the station's lease (0 = no bound) and `BOARD_DCDC_KEEP_IN_SNIFF` the permission for the
+station's keep_in_sniff flag (0 = refused). An enable can come at any time after `AT_S`, so `AT_S` must be
+at least 10 s *after* the end of the debug window (power modes 1, 2) and of the boot HELLO phase (compile
+checks); a trial image is always busy, and so are the 10 s after a confirmation. `REMOTE=0` builds compile
+exactly the F8 controller (the timer enable included); their only visible change is protocol 6 in the HELLO.
+A remote image with the contact simulator (the rig) fits a slot only with `BOARD_RX_DIAG=0` (see History).
+
+**Acceptance.** `DCDC off` (mode 0) is APPLIED in every state: a pending request is dropped at once, an
+attempt that is on closes in the same step (after the closure frame, when one is next). `DCDC on` (mode 1,
+lease 0..2000 s, flag keep_in_sniff) first has its arguments checked (see below), then, in this order: REFUSED (reason
+= the gate's or the failure record's, or a failure close in this boot) for the rest of the boot; BUSY with
+the core's reason (closure, release debounce or repeats: `mode`; `ota`; `reboot`; `trial`); while on or
+pending the lease restarts now and the attempt moves to this directive's id (ACCEPTED); otherwise BUSY
+for the first unmet condition (`uptime`, `trial` also for 10 s after a confirmation, `vdds` idle now or
+at a TX end since the last step, `mode`, `reboot`, `ota`, `gap` = less than 10 s after the last switch),
+else ACCEPTED: the request (REQ) switches at the next step that accepted a reply with the radio about to
+sleep for at least 20 ms and no contact edge waiting, or lapses after 2 s. Bad arguments, in this order:
+RANGE det 0 (mode 2 or more), FORMAT (an on shorter than 4 bytes, an off of 0 bytes),
+RANGE det 1 (lease over 2000), RANGE det 3 (an unknown flag bit), UNSUPPORTED/BUILD (the keep flag in a
+build with `KEEP_IN_SNIFF=0`). A flash write or a planned reboot cancels a pending request.
+
+**Reverts** are F8's (lease = the shorter of the station's and `BOARD_DCDC_LEASE_S`; keep from the station's
+flag), plus `station`. A benign close (lease, link, sniff, ota, flash, reboot, trial, station, lost)
+re-arms: the station may ask again after the 10 s gap. A failure close (vdds, rf, readback, unexpected,
+stuck; an unexpected DC/DC bit while armed) writes the failure record as in F8 and refuses for the rest
+of the boot; later boots refuse by the record.
+
+**Journal**: `dcdc[0]` bit 3 (a reserved zero before) marks an attempt the station commanded, close reason
+14 = `station`; no other change. Each attempt rewrites the attempt word (open, then closed).
+
+**Log**: `opts:` prints `dcdc=0/2 dcdc_remote=1`, then
+
+    dcdc: runtime=2 remote (station-commanded), earliest at 180 s, lease cap none, keep_in_sniff allowed=0, vdds_min=2400 mV
+    dcdc: runtime=1 remote dry run (sets no PWRCTL bit), earliest at 180 s, lease cap 600 s, keep_in_sniff allowed=1, vdds_min=2400 mV
+
+and the F8 gate line. At run time one line per DCDC directive (no "waiting" lines in this mode):
+
+    dcdc: station on id=17 lease none keep_in_sniff=0: accepted
+    dcdc: station on id=17: busy (uptime 95 s < 180 s)
+    dcdc: station on id=17: busy (vdds 2350 mV < 2400 mV)
+    dcdc: station on id=17: busy (6 s after the last switch, 10 s apart)
+    dcdc: station on id=17: refused (failure record from boot 3: vdds)
+    dcdc: station on id=17: refused (failed in this boot: rf)
+    dcdc: station on id=17: refused (at boot: reset src 4 VDDR loss)
+    dcdc: station on id=17: range (lease 2001 s > 2000)
+    dcdc: station on id=17: unsupported (keep_in_sniff not allowed by this build)
+    dcdc: station on id=19: already on (attempt 17), lease 600 s from now
+    dcdc: station on id=17: lapsed (no quiet reply step in 2 s: mode TRIGGERED)
+    dcdc: station off id=18: was on
+    dcdc: on pwrctl=0x00000004 at 1234 s: reply 0 ms ago, vdds 3000 mV, image confirmed, station id 17, lease none
+    dcdc: off reason=station pwrctl=0x00000000 after 75 s, LDO until the next station request
+    dcdc: off reason=vdds pwrctl=0x00000000 after 20 s, failure record written, refused for this boot
+
+The DC/DC stats line keeps its form with `st=<ref|fail|wait|arm|req|on>` (refused by the gate, a failure in
+this boot, an on now would be busy, ready, accepted and pending, on), and one more line follows it, the
+last: `stats id=17 n=1 close=station` (the attempt's id, the attempts in this boot, the last close). The
+id and count are a line of their own because the 41 characters after the time stamp do not hold all
+fields of one line.
+
+**Default.** The D7 implementation (version 18) keeps the default 0. The recommendation is to flip the
+field build to `BOARD_DCDC_RUNTIME=2 BOARD_DCDC_REMOTE=1` in a separate one-line change (version 19) only
+after D7b, D3 (DC/DC with linked standby, power mode 2) and the F8 real-enable steps D1a/D1b pass on the
+bench: the station decides, nothing switches on without its directive (auto is off at the station by
+default and a newly paired probe never inherits it), and a reset always comes back on the LDO. At the
+flip, `make check` moves the default build's PWRCTL check from `--clear-only` to `--set-in=dcdc_hw_set`,
+the golden options lines change, and `check/size_report.py` must confirm the slot margin. A dry remote
+image reports "on" while it runs on the LDO: bench only, like the autonomous F8 builds.
+
 ### Power
 
 The averages above follow the estimate in docs/probe-link.md, with the LDO currents: SNIFF
@@ -560,6 +649,7 @@ in [board/board.h](board/board.h) and [bootloader/ccfg.c](bootloader/ccfg.c).
 | `BOARD_DCDC_AT_S` | 180 | 30..86400: the earliest enable, s of uptime, at least 10 s away from the window end (power modes 1, 2), the end of the boot HELLO phase and a deferred trial's confirmation, and 10 s before a never-confirm trial's end. Only with `BOARD_DCDC_RUNTIME`. |
 | `BOARD_DCDC_LEASE_S` | 0 | 0 = no lease (back to the LDO only on a trigger); 1..65535 = back to the LDO after this many s on. Only with `BOARD_DCDC_RUNTIME`. |
 | `BOARD_DCDC_KEEP_IN_SNIFF` | 0 | 0 = back to the LDO before the first sniff sleep; 1 = stay on through sniff. Only with `BOARD_DCDC_RUNTIME`. |
+| `BOARD_DCDC_REMOTE` | 0 | 1 = station-commanded DC/DC (protocol 6 DCDC directive): the controller never arms itself; `AT_S` is the earliest enable (at least 10 s after the window and the boot HELLO phase), `LEASE_S` a cap on the station's lease, `KEEP_IN_SNIFF` the permission for its keep flag. Needs `BOARD_DCDC_RUNTIME` 1 or 2. See "Station-commanded". |
 | `BOARD_DCDC_RECHARGE` | (none) | Any non-zero value is a compile error: the VDDR recharge on the DC/DC (PWRCTL bit 0) is not supported. |
 | `BOARD_RF_FRONTEND_MODE` | 0 | `frontEndMode`: 0 differential, 1 single-ended RF_P, 2 single-ended RF_N. See "RF front end". |
 | `BOARD_RF_BIAS_MODE` | 1 | `biasMode`: 0 internal, 1 external LNA bias |
@@ -1328,3 +1418,14 @@ run) / +4.8 KiB (real) of flash with the log, most of it log text, +2.1 KiB with
 (`BOARD_CONTACT_SIM=1 BOARD_DCDC_RUNTIME=2`), has a body of 53464 bytes: 3624 bytes (6.3 %) left of
 the 57088 a slot holds, so a later addition to that image has to watch the size report. The journal
 layout, the image format, the bootloader and the CCFG did not change.
+Version 18 (protocol 6) added the station-commanded DC/DC (`BOARD_DCDC_REMOTE`, default 0, see
+"Station-commanded"): the DCDC directive, the DC/DC block and the result REFUSED. The default build
+runs no controller and answers a DCDC directive UNSUPPORTED/BUILD; the core's directive handling and
+the block decoding cost it 732 bytes of flash (body 47588 bytes against 46856). The remote controller
+costs about 3.2 KiB over the F8 controller with the log (real: body 55812 bytes, 1276 bytes or 2.2 %
+left of a slot; dry run 55476) and about 3.5 KiB over the default without it (`BOARD_BRINGUP=0`: 39724
+bytes against 36160). The rig build with the remote controller (`BOARD_CONTACT_SIM=1
+BOARD_DCDC_REMOTE=1`, either runtime) does not fit a slot with the receiver diagnostics (380 bytes over
+with the real controller, 48 with the dry run); built with `BOARD_RX_DIAG=0` it does (54436 bytes, real).
+The F8 builds (`REMOTE=0`) behave as in version 17. The journal layout (one reserved bit now used),
+the image format, the bootloader and the CCFG did not change.

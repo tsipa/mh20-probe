@@ -40,6 +40,12 @@
 //     append the RX quality block (link_rxq_t) after the tail of the next HELLO or tailed
 //     HEARTBEAT, once per request. A station sets LINK_R_RXQ only for a probe whose tail
 //     carries LINK_P_RXQ; older stations never ask and ignore a longer body.
+//   - Protocol 6 probes with the remote DC/DC controller set LINK_P_DCDC in every status tail and
+//     end every frame that carries the tail with the DC/DC block (link_dcdc_t), after the RX
+//     quality block when that rides along. The block is found from the end (its last byte is its
+//     length) and is always shorter than the RX quality block, so a protocol 5 station never takes
+//     it for one and decodes an RX quality block at its fixed offset as before. A station sends the
+//     DCDC directive only to a probe whose tail carries LINK_P_DCDC.
 // HELLO carries the probe's protocol (LINK_PROTO_VERSION of its image).
 #ifndef LINK_PROTOCOL_H
 #define LINK_PROTOCOL_H
@@ -55,11 +61,12 @@ extern "C" {
 #endif
 
 /* ---- Physical layer (both radios must match) ------------------------------------ */
-#define LINK_PROTO_VERSION        5u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
+#define LINK_PROTO_VERSION        6u  /* 2: tolerant decoding, ACK reply flags; 3: age_us in RELEASED,
                                          5-frame TRIGGERED burst, age_us 0xFFFF for a closure found at arming;
                                          4: status tail on HELLO/HEARTBEAT, DIRECTIVE frame, LINK_R_QUERY,
                                          check-in before sniff;
-                                         5: RX quality block on request (LINK_R_RXQ, LINK_P_RXQ) */
+                                         5: RX quality block on request (LINK_R_RXQ, LINK_P_RXQ);
+                                         6: DCDC directive, DC/DC block (LINK_P_DCDC), result REFUSED */
 #define LINK_PROTO_MIN_VERSION    1u  /* oldest probe protocol a station pairs with and serves */
 #ifndef LINK_FREQ_HZ
 #define LINK_FREQ_HZ              433920000u  /* centre frequency */
@@ -163,19 +170,21 @@ typedef char link_rxq_fits_check[LINK_HEADER_LEN + LINK_BODY_HELLO_RXQ + LINK_CR
      t4          pflags (LINK_P_*)
      t5          dir_id of the last directive handled since boot (0 = none)
      t6          dir_res = (op & 0x0F) << 4 | result (LINK_DR_*)
-     t7          dir_det: RANGE the field index (0 for AWAKE/SIM), UNSUPPORTED LINK_DU_*, else 0
+     t7          dir_det: RANGE the field index (0 for AWAKE/SIM, the argument byte for DCDC), UNSUPPORTED
+                 LINK_DU_*, DCDC BUSY LINK_DCW_*, REFUSED LINK_DCR_*, else 0
    A pending report is repeated in every such frame until a station reply follows a frame that
    carried it: the station replies only to frames it decoded, so no acknowledgement frame is
    needed. DIRECTIVE body: dir_id (1..255; 0 = ignore, the frame still counts as a reply), op,
    the op's arguments (longer arguments are accepted, shorter ones give FORMAT). */
-enum { LINK_D_CONFIG = 1, LINK_D_DEFAULTS = 2, LINK_D_RESET = 3, LINK_D_AWAKE = 4, LINK_D_SIM = 5 };
+enum { LINK_D_CONFIG = 1, LINK_D_DEFAULTS = 2, LINK_D_RESET = 3, LINK_D_AWAKE = 4, LINK_D_SIM = 5, LINK_D_DCDC = 6 };
 enum {
   LINK_DR_NONE = 0, LINK_DR_APPLIED = 1,
-  LINK_DR_ACCEPTED = 2,     /* RESET scheduled: waits for the contact to open and the repeats */
+  LINK_DR_ACCEPTED = 2,     /* RESET scheduled: waits for the contact to open and the repeats; DCDC on taken */
   LINK_DR_BUSY = 3,         /* precondition not met (contact, repeats, OTA, reboot, trial); nothing changed */
   LINK_DR_RANGE = 4,        /* a value outside its range or an unknown scenario; nothing changed */
   LINK_DR_FORMAT = 5,       /* arguments too short; nothing changed */
-  LINK_DR_UNSUPPORTED = 6   /* dir_det: LINK_DU_* */
+  LINK_DR_UNSUPPORTED = 6,  /* dir_det: LINK_DU_* */
+  LINK_DR_REFUSED = 7       /* protocol 6, DCDC only: refused for the rest of the probe's boot; dir_det = LINK_DCR_* */
 };
 enum { LINK_DU_OP = 0, LINK_DU_LAYOUT = 1, LINK_DU_BUILD = 2 };
 enum { LINK_SRC_DEFAULTS = 0, LINK_SRC_PROBATION = 1, LINK_SRC_CONFIRMED = 2 };
@@ -185,6 +194,8 @@ enum { LINK_RV_NONE = 0, LINK_RV_LINK_LOST = 1, LINK_RV_LINK_TIMEOUT = 2, LINK_R
 #define LINK_P_AWAKE     0x04u /* an AWAKE directive runs */
 #define LINK_P_SIM       0x08u /* this image has the contact simulator */
 #define LINK_P_RXQ       0x10u /* protocol 5: this image sends the RX quality block on request */
+#define LINK_P_DCDC      0x20u /* protocol 6: this image has the remote DC/DC controller: it takes DCDC on/off, and
+                                  every frame that carries the status tail ends with the DC/DC block */
 #define LINK_SIM_RESUME  0xFEu /* SIM argument: resume the scenario cycle; 0..253 select one */
 #define LINK_SIM_STOP    0xFFu /* SIM argument: stop, contact released */
 /* Config block (CONFIG argument, and the station's NVS content): layout, gen, then LINK_CFG_N
@@ -198,6 +209,52 @@ enum { LINK_RV_NONE = 0, LINK_RV_LINK_LOST = 1, LINK_RV_LINK_TIMEOUT = 2, LINK_R
 #define LINK_CFG_PROBATION_US  10000000u  /* a set is proven when the station still answers 10 s after it took effect */
 #define LINK_AWAKE_UNIT_S      10u        /* AWAKE argument unit */
 #define LINK_AWAKE_MAX_UNITS   180u       /* 1800 s, below the 2^31 us reach of a clock difference */
+
+/* ---- DC/DC on the probe, station-commanded (protocol 6) --------------------------------------
+   DCDC directive arguments: a0 mode (LINK_DCDC_MODE_*; 2 = recharge on the DC/DC is reserved and
+   always RANGE), a1-a2 lease_s u16 LE (0 = until the next revert, at most LINK_DCDC_LEASE_MAX_S;
+   ignored for off), a3 flags (LINK_DCDC_F_KEEP; any other bit RANGE; ignored for off). Off needs
+   1 byte, on 4 (else FORMAT); longer arguments are accepted. Off is applied in every state; on is
+   ACCEPTED (the probe switches at its next quiet reply step), BUSY (dir_det LINK_DCW_*), REFUSED
+   (LINK_DCR_*: for the rest of the probe's boot) or UNSUPPORTED (LINK_DU_BUILD: no controller, or
+   the keep flag in a build that does not allow it). RANGE dir_det: the argument byte (0, 1, 3).
+   DC/DC block, LINK_DCDC_BLOCK_LEN bytes, the last bytes of every frame with the status tail of an
+   image with LINK_P_DCDC (after the RX quality block when that rides along), found from the end:
+     d0      bits 0-2 state (LINK_DCS_*), bit 3 a dry-run image, bits 4-7 wait reason (LINK_DCW_*,
+             state WAIT only)
+     d1      bits 0-3 close reason of this boot's last attempt (LINK_DCO_*, 0 = none yet), bits 4-7
+             refusal reason (LINK_DCR_*, state REFUSED only)
+     d2      attempt: dir_id of the DCDC directive of the running attempt, else of this boot's last one
+     d3      bits 0-3 flags (LINK_DCB_*), bits 4-7 the refusal's reset source (LINK_DCR_SRC)
+     d4-d5   on_s u16 LE: seconds on of the running attempt, else of this boot's last one (saturating)
+     d6      left: seconds until the probe's earliest switch-on time, saturating at 255 (0 = reached)
+     d7      block length (8 in protocol 6)
+   Later versions only append fields before the length byte and raise it, always below
+   LINK_RXQ_LEN. */
+#define LINK_DCDC_ARGS        4u
+#define LINK_DCDC_LEASE_MAX_S 2000u   /* below the 2^31 us reach of the station's clock differences */
+enum { LINK_DCDC_MODE_LDO = 0, LINK_DCDC_MODE_ACTIVE = 1 };
+#define LINK_DCDC_F_KEEP      0x01u   /* stay on through sniff; other flag bits: RANGE */
+#define LINK_DCDC_BLOCK_LEN   8u
+typedef char link_dcdc_len_check[LINK_DCDC_BLOCK_LEN < LINK_RXQ_LEN ? 1 : -1];
+typedef char link_dcdc_fits_check[LINK_HEADER_LEN + LINK_BODY_HELLO_RXQ + LINK_DCDC_BLOCK_LEN + LINK_CRC_LEN <= LINK_MAX_LEN ? 1 : -1];
+/* Block state: REFUSED = LDO until a power-on or a reflash; WAIT = armed, an on now would be BUSY;
+   READY = an on now would be accepted; PENDING = an on was accepted, the switch is due at the next
+   quiet reply step; ON = on (a dry-run image: virtually on). */
+enum { LINK_DCS_REFUSED = 1, LINK_DCS_WAIT, LINK_DCS_READY, LINK_DCS_PENDING, LINK_DCS_ON };
+/* Wait reasons (block d0, BUSY dir_det). */
+enum { LINK_DCW_UPTIME = 1, LINK_DCW_TRIAL, LINK_DCW_VDDS, LINK_DCW_MODE, LINK_DCW_REBOOT, LINK_DCW_OTA, LINK_DCW_GAP };
+/* Close reasons (the probe's DCDC_OFF_* numbers). */
+enum { LINK_DCO_LEASE = 1, LINK_DCO_LINK, LINK_DCO_SNIFF, LINK_DCO_VDDS, LINK_DCO_RF, LINK_DCO_OTA, LINK_DCO_FLASH,
+       LINK_DCO_REBOOT, LINK_DCO_TRIAL, LINK_DCO_READBACK, LINK_DCO_UNEXPECTED, LINK_DCO_LOST, LINK_DCO_STUCK,
+       LINK_DCO_STATION };
+/* Refusal reasons (the probe's DCDC_REF_* numbers). */
+enum { LINK_DCR_SRC = 1, LINK_DCR_LOST, LINK_DCR_OPEN, LINK_DCR_PWRCTL, LINK_DCR_VDDS, LINK_DCR_RF, LINK_DCR_READBACK,
+       LINK_DCR_UNEXPECTED, LINK_DCR_STUCK };
+#define LINK_DCB_OPEN_AT_BOOT 0x01u   /* the gate found an attempt left open: the previous boot ended while on */
+#define LINK_DCB_REC          0x02u   /* refused by a failure record of an earlier boot */
+#define LINK_DCB_KEEP         0x04u   /* the running attempt stays on through sniff */
+#define LINK_DCB_LEASE        0x08u   /* the running attempt has a lease */
 
 /* SLEEP reasons, OTA_ABORT reasons. */
 enum { LINK_SLEEP_COMMAND = 0, LINK_SLEEP_SHUTDOWN = 1 };
@@ -400,6 +457,14 @@ typedef struct {
   uint8_t losses, checkins, links, snf, snf_bad;
 } link_rxq_t;
 
+/* DC/DC block (protocol 6), see LINK_DCDC_BLOCK_LEN for the byte layout. wait is meaningful in
+   state WAIT only, refusal in state REFUSED only (the encoder writes 0 otherwise). */
+typedef struct {
+  uint8_t state, wait, close, refusal, attempt, flags, src, left;
+  bool dry;
+  uint16_t on_s;
+} link_dcdc_t;
+
 typedef struct {
   uint8_t type, seq;
   uint32_t id;
@@ -407,6 +472,8 @@ typedef struct {
   link_tail_t tail;
   bool has_rxq;      /* ... and the RX quality block after it (protocol 5, layout >= 1) */
   link_rxq_t rxq;
+  bool has_dcdc;     /* ... and the DC/DC block at its end (protocol 6, the tail carries LINK_P_DCDC) */
+  link_dcdc_t dcdc;
   union {
     struct { uint8_t flags, trig_count; uint16_t battery_mv; uint32_t fw_version; uint8_t reset_reason; int8_t rssi; uint8_t proto; } hello;
     struct { uint8_t flags, trig_count; uint16_t battery_mv; int8_t rssi; } heartbeat;
@@ -435,6 +502,26 @@ static inline void link_get_rxq(const uint8_t *q, link_rxq_t *out) {
   out->gap = link_get16(q + 14); out->gap_boot = link_get16(q + 16);
   out->losses = q[18]; out->checkins = q[19]; out->links = q[20]; out->snf = q[21]; out->snf_bad = q[22];
 }
+/* The first LINK_DCDC_BLOCK_LEN - 1 bytes of a DC/DC block (any length >= LINK_DCDC_BLOCK_LEN). */
+static inline void link_get_dcdc(const uint8_t *d, link_dcdc_t *out) {
+  out->state = d[0] & 7u; out->dry = (d[0] & 8u) != 0; out->wait = d[0] >> 4;
+  out->close = d[1] & 15u; out->refusal = d[1] >> 4; out->attempt = d[2];
+  out->flags = d[3] & 15u; out->src = d[3] >> 4; out->on_s = link_get16(d + 4); out->left = d[6];
+}
+/* The status tail of a HELLO (tail_end = LINK_BODY_HELLO_TAIL) or HEARTBEAT ends at b + tail_end, the
+   body at b + body: the DC/DC block found from the end (protocol 6, only with LINK_P_DCDC: its last
+   byte is its length, LINK_DCDC_BLOCK_LEN .. LINK_RXQ_LEN - 1), then the RX quality block at the end
+   of the tail when at least LINK_RXQ_LEN bytes of layout >= 1 are left in front of the DC/DC block. */
+static inline void link_get_blocks(const uint8_t *b, size_t body, size_t tail_end, link_msg_t *out) {
+  size_t end = body;
+  if ((out->tail.pflags & LINK_P_DCDC) && body >= tail_end + LINK_DCDC_BLOCK_LEN) {
+    const size_t n = b[body - 1u];
+    if (n >= LINK_DCDC_BLOCK_LEN && n < LINK_RXQ_LEN && body - n >= tail_end) {
+      out->has_dcdc = true; link_get_dcdc(b + body - n, &out->dcdc); end = body - n;
+    }
+  }
+  if (end >= tail_end + LINK_RXQ_LEN && b[tail_end] >= 1u) { out->has_rxq = true; link_get_rxq(b + tail_end, &out->rxq); }
+}
 
 /* Validates length, CRC, type and body size. n = bytes available in f (>= f[0] + 1).
    A body longer than the type's minimum is accepted and its extra bytes are ignored (see
@@ -455,22 +542,23 @@ static inline bool link_decode(const uint8_t *f, size_t n, link_msg_t *out) {
   out->type = type; out->id = link_get32(f + 2); out->seq = f[6];
   out->has_tail = false;
   out->has_rxq = false;
+  out->has_dcdc = false;
   switch (type) {
     case LINK_T_HELLO:
       out->u.hello.flags = b[0]; out->u.hello.trig_count = b[1]; out->u.hello.battery_mv = link_get16(b + 2);
       out->u.hello.fw_version = link_get32(b + 4); out->u.hello.reset_reason = b[8];
       out->u.hello.rssi = (int8_t)b[9]; out->u.hello.proto = b[10];
-      if (body >= LINK_BODY_HELLO_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HELLO, &out->tail); }
-      if (body >= LINK_BODY_HELLO_RXQ && b[LINK_BODY_HELLO_TAIL] >= 1u) {
-        out->has_rxq = true; link_get_rxq(b + LINK_BODY_HELLO_TAIL, &out->rxq);
+      if (body >= LINK_BODY_HELLO_TAIL) {
+        out->has_tail = true; link_get_tail(b + LINK_BODY_HELLO, &out->tail);
+        link_get_blocks(b, body, LINK_BODY_HELLO_TAIL, out);
       }
       break;
     case LINK_T_HEARTBEAT:
       out->u.heartbeat.flags = b[0]; out->u.heartbeat.trig_count = b[1];
       out->u.heartbeat.battery_mv = link_get16(b + 2); out->u.heartbeat.rssi = (int8_t)b[4];
-      if (body >= LINK_BODY_HEARTBEAT_TAIL) { out->has_tail = true; link_get_tail(b + LINK_BODY_HEARTBEAT, &out->tail); }
-      if (body >= LINK_BODY_HEARTBEAT_RXQ && b[LINK_BODY_HEARTBEAT_TAIL] >= 1u) {
-        out->has_rxq = true; link_get_rxq(b + LINK_BODY_HEARTBEAT_TAIL, &out->rxq);
+      if (body >= LINK_BODY_HEARTBEAT_TAIL) {
+        out->has_tail = true; link_get_tail(b + LINK_BODY_HEARTBEAT, &out->tail);
+        link_get_blocks(b, body, LINK_BODY_HEARTBEAT_TAIL, out);
       }
       break;
     case LINK_T_TRIGGERED:
@@ -611,6 +699,40 @@ static inline size_t link_append_rxq(uint8_t *f, const link_rxq_t *q) {
   link_put16(p + 14, q->gap); link_put16(p + 16, q->gap_boot);
   p[18] = q->losses; p[19] = q->checkins; p[20] = q->links; p[21] = q->snf; p[22] = q->snf_bad;
   return link_finish(f, body + LINK_RXQ_LEN);
+}
+/* f holds a finished frame that ends with the status tail (and the RX quality block, if any): appends
+   the DC/DC block (wait only in state WAIT, refusal only in state REFUSED, length LINK_DCDC_BLOCK_LEN),
+   rewrites the length byte and the CRC, returns the new size (L + 1). */
+static inline size_t link_append_dcdc(uint8_t *f, const link_dcdc_t *d) {
+  const size_t body = (size_t)f[0] - LINK_HEADER_LEN - LINK_CRC_LEN;
+  uint8_t *p = f + 1 + LINK_HEADER_LEN + body;
+  p[0] = (uint8_t)((d->state & 7u) | (d->dry ? 8u : 0u) | (d->state == LINK_DCS_WAIT ? (d->wait & 15u) << 4 : 0u));
+  p[1] = (uint8_t)((d->close & 15u) | (d->state == LINK_DCS_REFUSED ? (d->refusal & 15u) << 4 : 0u));
+  p[2] = d->attempt;
+  p[3] = (uint8_t)((d->flags & 15u) | (d->src & 15u) << 4);
+  link_put16(p + 4, d->on_s);
+  p[6] = d->left;
+  p[7] = (uint8_t)LINK_DCDC_BLOCK_LEN;
+  return link_finish(f, body + LINK_DCDC_BLOCK_LEN);
+}
+/* Names for the station's texts (static inline: a translation unit that does not call them emits
+   nothing). NULL for 0 (none), "?" past the table. */
+static inline const char *link_dcdc_state_name(unsigned s) {
+  static const char *const n[] = {NULL, "refused", "wait", "ready", "pending", "on"};
+  return s < sizeof n / sizeof n[0] ? n[s] : "?";
+}
+static inline const char *link_dcdc_wait_name(unsigned w) {
+  static const char *const n[] = {NULL, "uptime", "trial", "vdds", "mode", "reboot", "ota", "gap"};
+  return w < sizeof n / sizeof n[0] ? n[w] : "?";
+}
+static inline const char *link_dcdc_close_name(unsigned c) {
+  static const char *const n[] = {NULL, "lease", "link", "sniff", "vdds", "rf", "ota", "flash", "reboot", "trial",
+                                  "readback", "unexpected", "lost", "stuck", "station"};
+  return c < sizeof n / sizeof n[0] ? n[c] : "?";
+}
+static inline const char *link_dcdc_ref_name(unsigned r) {
+  static const char *const n[] = {NULL, "src", "lost", "open", "pwrctl", "vdds", "rf", "readback", "unexpected", "stuck"};
+  return r < sizeof n / sizeof n[0] ? n[r] : "?";
 }
 
 /* ---- Remote parameters, layout 1 (protocol 4) -----------------------------------------------

@@ -19,7 +19,8 @@
 // sleep (the bring-up log); a guard on RTC channel 2 that rescues a ClockP tick that never
 // came. See "Journal and post-mortem ring" and "ClockP guard" below.
 // Optionally (BOARD_DCDC_RUNTIME, default off) the DC/DC converter is switched on at run time
-// behind a default-deny boot gate and switched back at the first trigger: "DC/DC on the fly".
+// behind a default-deny boot gate and switched back at the first trigger: "DC/DC on the fly"; with
+// BOARD_DCDC_REMOTE only when the station asks (protocol 6 DCDC directive), and off when it says so.
 // The wait loops check their flags with interrupts masked and call the power policy, which
 // executes WFI (or enters standby) with the mask still set, so a flag set just before the
 // sleep cannot be missed: the pending interrupt ends the WFI immediately.
@@ -1182,17 +1183,37 @@ typedef struct {
    reads "no attempt, no failure record"; giving meaning to reserved zeros needs no new layout, a field
    that moves or a non-zero value that changes meaning does). jnl_boot() keeps them across every boot
    with a valid journal, and images without the controller pass them on untouched.
-   dcdc[0], the attempt: bits 0-1 state (DCDC_ATT_*), 2 a dry run, 4-7 the close reason (DCDC_OFF_*,
-   0 while open), 8-15 boot & 0xFF at the open, 16-31 uptime s at the open (saturating).
+   dcdc[0], the attempt: bits 0-1 state (DCDC_ATT_*), 2 a dry run, 3 station-commanded (BOARD_DCDC_REMOTE,
+   version 18; a reserved zero before), 4-7 the close reason (DCDC_OFF_*, 0 while open), 8-15 boot & 0xFF
+   at the open, 16-31 uptime s at the open (saturating).
    dcdc[1], the failure record: bits 0-3 reason (DCDC_REF_*), 4-7 the reset source of a refusal (0 for
    a failure while on), 8-15 boot & 0xFF when written, 16-31 the image fingerprint (dcdc_fp()) then. */
-#define DCDC_ATT_M   3u
-#define DCDC_ATT_DRY 4u
+#define DCDC_ATT_M      3u
+#define DCDC_ATT_DRY    4u
+#define DCDC_ATT_REMOTE 8u
 enum { DCDC_ATT_NONE, DCDC_ATT_OPEN, DCDC_ATT_CLOSED, DCDC_ATT_BROKEN };
 enum { DCDC_OFF_LEASE = 1, DCDC_OFF_LINK, DCDC_OFF_SNIFF, DCDC_OFF_VDDS, DCDC_OFF_RF, DCDC_OFF_OTA, DCDC_OFF_FLASH,
-       DCDC_OFF_REBOOT, DCDC_OFF_TRIAL, DCDC_OFF_READBACK, DCDC_OFF_UNEXPECTED, DCDC_OFF_LOST, DCDC_OFF_STUCK };
+       DCDC_OFF_REBOOT, DCDC_OFF_TRIAL, DCDC_OFF_READBACK, DCDC_OFF_UNEXPECTED, DCDC_OFF_LOST, DCDC_OFF_STUCK,
+       DCDC_OFF_STATION };
 enum { DCDC_REF_SRC = 1, DCDC_REF_LOST, DCDC_REF_OPEN, DCDC_REF_PWRCTL, DCDC_REF_VDDS, DCDC_REF_RF, DCDC_REF_READBACK,
        DCDC_REF_UNEXPECTED, DCDC_REF_STUCK };
+/* One numbering: the station reads these numbers in the DC/DC block (LinkProtocol.h LINK_DCO_*, LINK_DCR_*). */
+#define DCDC_SAME(a, b) ((int)(a) == (int)(b))
+typedef char dcdc_off_numbers_check[DCDC_SAME(DCDC_OFF_LEASE, LINK_DCO_LEASE) && DCDC_SAME(DCDC_OFF_LINK, LINK_DCO_LINK) &&
+                                    DCDC_SAME(DCDC_OFF_SNIFF, LINK_DCO_SNIFF) && DCDC_SAME(DCDC_OFF_VDDS, LINK_DCO_VDDS) &&
+                                    DCDC_SAME(DCDC_OFF_RF, LINK_DCO_RF) && DCDC_SAME(DCDC_OFF_OTA, LINK_DCO_OTA) &&
+                                    DCDC_SAME(DCDC_OFF_FLASH, LINK_DCO_FLASH) && DCDC_SAME(DCDC_OFF_REBOOT, LINK_DCO_REBOOT) &&
+                                    DCDC_SAME(DCDC_OFF_TRIAL, LINK_DCO_TRIAL) &&
+                                    DCDC_SAME(DCDC_OFF_READBACK, LINK_DCO_READBACK) &&
+                                    DCDC_SAME(DCDC_OFF_UNEXPECTED, LINK_DCO_UNEXPECTED) &&
+                                    DCDC_SAME(DCDC_OFF_LOST, LINK_DCO_LOST) && DCDC_SAME(DCDC_OFF_STUCK, LINK_DCO_STUCK) &&
+                                    DCDC_SAME(DCDC_OFF_STATION, LINK_DCO_STATION) ? 1 : -1];
+typedef char dcdc_ref_numbers_check[DCDC_SAME(DCDC_REF_SRC, LINK_DCR_SRC) && DCDC_SAME(DCDC_REF_LOST, LINK_DCR_LOST) &&
+                                    DCDC_SAME(DCDC_REF_OPEN, LINK_DCR_OPEN) && DCDC_SAME(DCDC_REF_PWRCTL, LINK_DCR_PWRCTL) &&
+                                    DCDC_SAME(DCDC_REF_VDDS, LINK_DCR_VDDS) && DCDC_SAME(DCDC_REF_RF, LINK_DCR_RF) &&
+                                    DCDC_SAME(DCDC_REF_READBACK, LINK_DCR_READBACK) &&
+                                    DCDC_SAME(DCDC_REF_UNEXPECTED, LINK_DCR_UNEXPECTED) &&
+                                    DCDC_SAME(DCDC_REF_STUCK, LINK_DCR_STUCK) ? 1 : -1];
 /* PM_K_DCDC ring records: a = event | reason << 8 | reset source << 16, b = PWRCTL (after the switch;
    the value found for DCE_UNEXPECTED), c = uptime s | DCE_DRY. REFUSED_REC: refused by the failure
    record (reason: the record's). */
@@ -1369,7 +1390,16 @@ static void dcdc_off_at_start(void) {
    VDDS, rf, readback, unexpected and stuck are failures: they write the failure record too. Only a
    converter that the controller switched on in this boot and that does not switch off resets the chip
    (dcdc_stuck()); a DC/DC bit found set in any other state is cleared once and recorded, never a reset.
-   Time: a 64-bit step clock (dcdc_clock(): the step's event time, extended), no RTC read per step. */
+   Time: a 64-bit step clock (dcdc_clock(): the step's event time, extended), no RTC read per step.
+   Station-commanded (BOARD_DCDC_REMOTE): the controller never arms itself. The gate, the failure record, the
+   reverts and the stuck path are the same; the timer enable is not compiled. The station's DCDC directive
+   (protocol 6, plat_dcdc() inside the core step) is accepted only while armed (refused for the boot after
+   the gate or a failure) and with every run-time condition met (dcdc_remote_wait(): uptime from
+   BOARD_DCDC_AT_S, the image confirmed at least DCDC_CONFIRM_GAP_US ago, VDDS, mode ACTIVE, no reboot or
+   OTA, DCDC_SWITCH_GAP_US after the last switch); the switch follows in dcdc_poll() at the same quiet reply
+   step (REQ). Its off is applied in every state; a benign close re-arms (another station request may follow
+   after the gap), a failure close refuses for the rest of the boot. The DC/DC block (plat_dcdc_block())
+   tells the station the state; a change of it is reported (probe_report()). */
 #define DCDC_VDDS_MIN_MV      2400u      /* LINK_LOWBAT_MV */
 #define DCDC_REPLY_MAX_US     2000000u   /* a station reply within 2 s */
 #define DCDC_LINK_LOST_US     5000000u   /* no reply for 5 s while on: back to the LDO */
@@ -1383,10 +1413,12 @@ typedef char dcdc_errn_check[DCDC_RF_ERR_N >= 1u && DCDC_RF_ERR_N <= 8u ? 1 : -1
 #define REBOOT_JTAG_TEXT "reboot with the JTAG power domain on (debugger session since the last pin reset: " \
                          "the ROM may wait for the debugger; pin reset to recover)"
 #if BOARD_DCDC_RUNTIME
-enum { DCDC_ST_REFUSED = 1, DCDC_ST_ARMED, DCDC_ST_ON, DCDC_ST_DONE };
+/* REQ (station-commanded only): an accepted station on, the switch due at the next quiet reply step. DONE is
+   not used there (a close re-arms or refuses). */
+enum { DCDC_ST_REFUSED = 1, DCDC_ST_ARMED, DCDC_ST_ON, DCDC_ST_DONE, DCDC_ST_REQ };
 /* Blocking reasons of the "waiting" line (persistent ones only), DL_* sub-kinds of LOG_K_DCDC. */
 enum { DW_NONE, DW_REBOOT, DW_TRIAL, DW_REPLY, DW_MODE, DW_VDDS };
-enum { DL_WAIT, DL_ON, DL_OFF, DL_UNEXP };
+enum { DL_WAIT, DL_ON, DL_OFF, DL_UNEXP, DL_DIR, DL_LAPSE, DL_CANCEL };
 static uint8_t dcdc_st;            /* DCDC_ST_*: 0 before the gate */
 static uint8_t dcdc_ref;           /* the primary refusal reason (DCDC_REF_*) of this boot, 0 = none */
 static bool dcdc_by_rec;           /* refused by the failure record */
@@ -1400,7 +1432,9 @@ static uint64_t dcdc_on_total_us;  /* time on in this boot, closed intervals */
 static uint32_t dcdc_rf_seen;      /* rf errors counted so far */
 static uint64_t dcdc_rf_t[DCDC_RF_ERR_N];  /* step times of the last rf errors while on, newest first */
 static uint8_t dcdc_rf_n;
+#if !BOARD_DCDC_REMOTE
 static uint8_t dcdc_wait_noted;    /* DW_* of the last "waiting" line */
+#endif
 static uint8_t dcdc_mode_prev;
 static uint32_t dcdc_on_mv, dcdc_on_reply_ms;  /* the enable, for its log line */
 static bool dcdc_on_never;
@@ -1409,6 +1443,27 @@ static uint64_t dcdc_conf64;       /* step time of a trial confirmation in this 
 static uint32_t dcdc_unexp_p;      /* PWRCTL of the last unexpected event recorded in this boot, 0 = none */
 static uint8_t dcdc_unexp_n;       /* unexpected events recorded in this boot */
 static bool dcdc_unexp_took;       /* the last clear of an unexpected bit took */
+#if BOARD_DCDC_REMOTE
+#define DCDC_SWITCH_GAP_US 10000000u  /* a switch-on at least this long after the last switch (off is exempt) */
+#define DCDC_REQ_MAX_US    2000000u   /* an accepted on that finds no quiet reply step this long lapses */
+#define DCDC_REPORT_GAP_US 10000000u  /* block reports that only flip WAIT/READY (or the wait reason): at most this often */
+static uint8_t dcdc_req_id, dcdc_req_keep;  /* the accepted request (REQ) */
+static uint16_t dcdc_req_lease_s;
+static uint64_t dcdc_req64;
+static uint8_t dcdc_att_id, dcdc_keep;      /* the running attempt (ON), else this boot's last one */
+static uint16_t dcdc_lease_s;               /* the station's lease of the running attempt, s (0 = none) */
+static uint64_t dcdc_lease64;               /* the lease runs from here (restarted by a station on while on) */
+static bool dcdc_off_req;                   /* the station's off, executed by dcdc_poll() in the same step */
+static bool dcdc_switched;                  /* dcdc_switch64 holds the last switch (on or off) of this boot */
+static uint64_t dcdc_switch64;
+static uint8_t dcdc_close_last;             /* DCDC_OFF_* of this boot's last close, 0 = none */
+static uint64_t dcdc_last_on_us;            /* time on of this boot's last closed attempt */
+static uint8_t dcdc_attempts;               /* attempts in this boot (saturating) */
+static bool dcdc_failed;                    /* a failure close (or an unexpected bit while armed) in this boot */
+static uint32_t dcdc_mv_last;               /* the last poll's VDDS (the block's WAIT reason) */
+static uint32_t dcdc_blk_major, dcdc_blk_minor;  /* the block as last reported (dcdc_report_poll()) */
+static uint64_t dcdc_blk_rep64;             /* step time of the last report, 0 = none */
+#endif
 #if BOARD_UART_LOG
 #define DCDC_LOG(sub, v, v2) log_push2(LOG_K_DCDC, NULL, (v), (v2), (sub))
 #else
@@ -1576,7 +1631,8 @@ static uint32_t dcdc_clear(uint32_t p) {
 }
 
 /* Closes the attempt: journal (a failure also writes the record), ring, time on, log line (none for
-   UNEXPECTED: dcdc_unexpected() logged it). No re-enable in this boot. */
+   UNEXPECTED: dcdc_unexpected() logged it). No re-enable in this boot; station-commanded: a benign close
+   re-arms (the station may ask again), a failure refuses for the rest of the boot. */
 static void dcdc_close(uint8_t why, uint32_t rb) {
   jnl.h.dcdc[0] = (jnl.h.dcdc[0] & ~(DCDC_ATT_M | 0xF0u)) | DCDC_ATT_CLOSED | (uint32_t)why << 4;
   const uint8_t ref = dcdc_fail_ref(why);
@@ -1585,7 +1641,21 @@ static void dcdc_close(uint8_t why, uint32_t rb) {
   dcdc_ring(DCE_OFF | (uint32_t)why << 8, rb);
   const uint64_t on = dcdc_t64 > dcdc_on64 ? dcdc_t64 - dcdc_on64 : 0u;
   dcdc_on_total_us += on;
+#if BOARD_DCDC_REMOTE
+  dcdc_close_last = why;
+  dcdc_last_on_us = on;
+  dcdc_switch64 = dcdc_t64;
+  dcdc_switched = true;
+  if (ref) {
+    dcdc_failed = true;
+    dcdc_ref = ref;
+    dcdc_st = DCDC_ST_REFUSED;
+  } else {
+    dcdc_st = DCDC_ST_ARMED;
+  }
+#else
   dcdc_st = DCDC_ST_DONE;
+#endif
   const uint32_t s = (uint32_t)(on / 1000000u);
   if (why != DCDC_OFF_UNEXPECTED) DCDC_LOG(DL_OFF, rb, (s > 0xFFFFFFu ? 0xFFFFFFu : s) | (uint32_t)why << 24);
   (void)s;
@@ -1623,7 +1693,15 @@ static void dcdc_unexpected(uint32_t p) {
   dcdc_record(DCDC_REF_UNEXPECTED, 0u);
   jnl_seal();
   dcdc_ring(DCE_UNEXPECTED, p);
+#if BOARD_DCDC_REMOTE
+  if (dcdc_st == DCDC_ST_ARMED || dcdc_st == DCDC_ST_REQ) {  /* also an accepted on not switched yet */
+    dcdc_st = DCDC_ST_REFUSED;
+    dcdc_ref = DCDC_REF_UNEXPECTED;
+    dcdc_failed = true;
+  }
+#else
   if (dcdc_st == DCDC_ST_ARMED) dcdc_st = DCDC_ST_REFUSED;
+#endif
 }
 
 /* Switches on: the journal first (a reset during the write leaves an open attempt) and the ring
@@ -1635,29 +1713,45 @@ static void dcdc_on(uint32_t mv) {
   const uint32_t v = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
   if (v & PWRCTL_DCDC_BITS) { dcdc_unexpected(v); return; }
   const uint32_t up = dcdc_up();
-  jnl.h.dcdc[0] = DCDC_ATT_OPEN | (BOARD_DCDC_RUNTIME == 1 ? DCDC_ATT_DRY : 0u) | (jnl.h.boot & 0xFFu) << 8 |
-                  (up > 0xFFFFu ? 0xFFFFu : up) << 16;
+  jnl.h.dcdc[0] = DCDC_ATT_OPEN | (BOARD_DCDC_RUNTIME == 1 ? DCDC_ATT_DRY : 0u) | (BOARD_DCDC_REMOTE ? DCDC_ATT_REMOTE : 0u) |
+                  (jnl.h.boot & 0xFFu) << 8 | (up > 0xFFFFu ? 0xFFFFu : up) << 16;
   jnl.h.up_s = up;
   jnl_seal();
   dcdc_st = DCDC_ST_ON;
   dcdc_on64 = dcdc_t64;
+#if BOARD_DCDC_REMOTE
+  dcdc_att_id = dcdc_req_id;
+  dcdc_lease_s = dcdc_req_lease_s;
+  dcdc_keep = dcdc_req_keep;
+  dcdc_lease64 = dcdc_t64;
+  if (dcdc_attempts != 0xFFu) dcdc_attempts++;
+  dcdc_switch64 = dcdc_t64;
+  dcdc_switched = true;
+#endif
   dcdc_rf_seen = st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
   dcdc_rf_n = 0;
   dcdc_on_mv = mv;
   dcdc_on_reply_ms = (uint32_t)((dcdc_t64 - dcdc_reply64) / 1000u);
   dcdc_on_never = probe_trial(&core);
+  /* The log record's value2: the uptime (station-commanded: 24 bits, the station's id in bits 24-31). */
+#if BOARD_DCDC_REMOTE
+  const uint32_t lv2 = (up > 0xFFFFFFu ? 0xFFFFFFu : up) | (uint32_t)dcdc_att_id << 24;
+#else
+  const uint32_t lv2 = up;
+#endif
 #if BOARD_DCDC_RUNTIME == 2
   dcdc_ring(DCE_ON, v | AON_SYSCTL_PWRCTL_DCDC_ACTIVE);
   const uint32_t rb = dcdc_hw_set(true);
-  DCDC_LOG(DL_ON, rb, up);
+  DCDC_LOG(DL_ON, rb, lv2);
   if ((rb & PWRCTL_DCDC_BITS) != AON_SYSCTL_PWRCTL_DCDC_ACTIVE) {
     (void)dcdc_hw_off();
     dcdc_close(DCDC_OFF_READBACK, rb);
   }
 #else
   dcdc_ring(DCE_ON, v);
-  DCDC_LOG(DL_ON, v, up);
+  DCDC_LOG(DL_ON, v, lv2);
 #endif
+  (void)lv2;  /* builds without the log */
 }
 
 /* The step's lowest VDDS in mV: the idle reading now and the lowest TX-end reading since the last poll. */
@@ -1677,6 +1771,7 @@ static void dcdc_clock(uint32_t now) {
   dcdc_t32 = now;
 }
 
+#if !BOARD_DCDC_REMOTE
 static uint8_t dcdc_wait_reason(probe_mode_t m, uint32_t mv) {
   if (probe_reboot_cause(&core) != PROBE_REBOOT_NONE) return DW_REBOOT;
   /* The confirmation is a flash write: a deferred trial waits for it and DCDC_CONFIRM_GAP_US more. */
@@ -1687,56 +1782,281 @@ static uint8_t dcdc_wait_reason(probe_mode_t m, uint32_t mv) {
   if (mv < DCDC_VDDS_MIN_MV) return DW_VDDS;
   return DW_NONE;
 }
+#endif
 
-/* Once per main-loop step, after the core step: a the action it returned, reply: the step accepted
-   a station reply. */
-static void dcdc_poll(const probe_action_t *a, bool reply) {
+/* Keep through sniff and the lease of the running attempt (0 = none): the build options (F8), the station's
+   flag and the shorter non-zero of its lease and BOARD_DCDC_LEASE_S (station-commanded). */
+static bool dcdc_keep_now(void) {
+#if BOARD_DCDC_REMOTE
+  return dcdc_keep != 0u;
+#else
+  return BOARD_DCDC_KEEP_IN_SNIFF != 0;
+#endif
+}
+static uint64_t dcdc_lease_us(void) {
+  uint64_t l = (uint64_t)BOARD_DCDC_LEASE_S * 1000000u;
+#if BOARD_DCDC_REMOTE
+  const uint64_t s = (uint64_t)dcdc_lease_s * 1000000u;
+  if (s && (!l || s < l)) l = s;
+#endif
+  return l;
+}
+static uint64_t dcdc_lease_from(void) {
+#if BOARD_DCDC_REMOTE
+  return dcdc_lease64;
+#else
+  return dcdc_on64;
+#endif
+}
+/* The next action is a frame of a closure (at most one burst, about 20 ms): the link, lease and station
+   reverts wait for it. */
+static bool dcdc_closure_next(const probe_action_t *a, probe_mode_t m) {
+  return (m == PROBE_MODE_TRIGGERED || m == PROBE_MODE_RELEASING) && a->kind == PROBE_ACT_TX;
+}
+/* While on: the revert triggers in their order (0 = stay on); counts the rf errors of this step. */
+static uint8_t dcdc_trigger(const probe_action_t *a, probe_mode_t m, uint32_t mv) {
+  const uint32_t errs = st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
+  if (errs - dcdc_rf_seen > DCDC_RF_ERR_N) dcdc_rf_seen = errs - DCDC_RF_ERR_N;
+  while (dcdc_rf_seen != errs) {  /* each new error enters with this step's time */
+    dcdc_rf_seen++;
+    for (unsigned i = DCDC_RF_ERR_N - 1u; i; --i) dcdc_rf_t[i] = dcdc_rf_t[i - 1u];
+    dcdc_rf_t[0] = dcdc_t64;
+    if (dcdc_rf_n < DCDC_RF_ERR_N) dcdc_rf_n++;
+  }
+  const uint8_t rc = probe_reboot_cause(&core);
+  const uint64_t lease = dcdc_lease_us();
+  uint8_t why = 0;
+  if (mv < DCDC_VDDS_MIN_MV) why = DCDC_OFF_VDDS;
+  else if (dcdc_rf_n == DCDC_RF_ERR_N && dcdc_rf_t[0] - dcdc_rf_t[DCDC_RF_ERR_N - 1u] <= DCDC_RF_ERR_WINDOW_US)
+    why = DCDC_OFF_RF;
+  else if (m == PROBE_MODE_OTA) why = DCDC_OFF_OTA;
+  else if (rc != PROBE_REBOOT_NONE)
+    why = rc == PROBE_REBOOT_TRIAL || rc == PROBE_REBOOT_TRIAL_END || rc == PROBE_REBOOT_TRIAL_CUT ? DCDC_OFF_TRIAL
+                                                                                               : DCDC_OFF_REBOOT;
+  else if (m == PROBE_MODE_SNIFF && !dcdc_keep_now()) why = DCDC_OFF_SNIFF;
+  else if (!dcdc_closure_next(a, m)) {
+    uint64_t from = dcdc_reply64 > dcdc_on64 ? dcdc_reply64 : dcdc_on64;
+    if (dcdc_wake64 > from) from = dcdc_wake64;
+    if (m != PROBE_MODE_SNIFF && dcdc_t64 - from >= DCDC_LINK_LOST_US) why = DCDC_OFF_LINK;
+    else if (lease && dcdc_t64 - dcdc_lease_from() >= lease) why = DCDC_OFF_LEASE;
+  }
+  return why;
+}
+
+/* The bookkeeping of every poll: PWRCTL as read, the step's VDDS and mode; station replies, sniff exits and a
+   trial confirmation in this step. */
+static uint32_t dcdc_poll_begin(bool reply, uint32_t *mv, probe_mode_t *m) {
   const uint32_t p = HWREG(AON_SYSCTL_BASE + AON_SYSCTL_O_PWRCTL);
-  const uint32_t mv = dcdc_vdds_take();
-  const probe_mode_t m = probe_mode(&core);
+  *mv = dcdc_vdds_take();
+  *m = probe_mode(&core);
   if (reply) dcdc_reply64 = dcdc_t64;
-  if (dcdc_mode_prev == (uint8_t)PROBE_MODE_SNIFF && m != PROBE_MODE_SNIFF) dcdc_wake64 = dcdc_t64;
-  dcdc_mode_prev = (uint8_t)m;
+  if (dcdc_mode_prev == (uint8_t)PROBE_MODE_SNIFF && *m != PROBE_MODE_SNIFF) dcdc_wake64 = dcdc_t64;
+  dcdc_mode_prev = (uint8_t)*m;
   const bool trial = probe_trial(&core);
   if (dcdc_trial_prev && !trial) dcdc_conf64 = dcdc_t64;  /* confirmed in this step */
   dcdc_trial_prev = trial;
-  /* PWRCTL as the controller left it: while on (RUNTIME 2) bit 2 alone; otherwise no DC/DC bit. */
+  return p;
+}
+/* PWRCTL as the controller left it: while on (RUNTIME 2) bit 2 alone; otherwise no DC/DC bit. Returns true
+   when the poll is over (a bit that the controller did not set, or bit 2 lost while on). */
+static bool dcdc_pwrctl_check(uint32_t p) {
   bool unexpected = (p & PWRCTL_DCDC_BITS) != 0;
 #if BOARD_DCDC_RUNTIME == 2
   if (dcdc_st == DCDC_ST_ON) {
     unexpected = (p & AON_SYSCTL_PWRCTL_DCDC_EN) != 0;
-    if (!unexpected && !(p & AON_SYSCTL_PWRCTL_DCDC_ACTIVE)) { dcdc_close(DCDC_OFF_LOST, p); return; }
+    if (!unexpected && !(p & AON_SYSCTL_PWRCTL_DCDC_ACTIVE)) { dcdc_close(DCDC_OFF_LOST, p); return true; }
   }
 #endif
-  if (unexpected) { dcdc_unexpected(p); return; }
+  if (unexpected) { dcdc_unexpected(p); return true; }
+  return false;
+}
+
+#if BOARD_DCDC_REMOTE
+/* VDDS for a station request inside the core step: the idle reading now and the lowest TX-end reading since
+   the last poll, which stays for that poll (not consumed). */
+static uint32_t dcdc_vdds_peek(void) {
+  const uint32_t tx = dcdc_vdds_min, idle = AONBatMonBatteryVoltageGet();
+  return ((tx < idle ? tx : idle) * 1000u) >> 8;
+}
+/* Why a station on cannot be taken now (LINK_DCW_*, 0 = it can), in this order; *ctx: the number the log
+   line shows (uptime s, VDDS mV, the mode, s since the last switch). */
+static uint8_t dcdc_remote_wait(uint32_t mv, uint32_t *ctx) {
+  const probe_mode_t m = probe_mode(&core);
+  const bool trial = probe_trial(&core);
+  *ctx = 0;
+  if (dcdc_t64 < (uint64_t)BOARD_DCDC_AT_S * 1000000u) { *ctx = dcdc_up(); return LINK_DCW_UPTIME; }
+  /* A trial image (never-confirm ones too), confirmed in this step, or less than 10 s ago (a flash write). */
+  if (trial || (dcdc_trial_prev && !trial) || (dcdc_conf64 && dcdc_t64 - dcdc_conf64 < DCDC_CONFIRM_GAP_US))
+    return LINK_DCW_TRIAL;
+  if (mv < DCDC_VDDS_MIN_MV) { *ctx = mv; return LINK_DCW_VDDS; }
+  if (m != PROBE_MODE_ACTIVE && m != PROBE_MODE_OTA) { *ctx = (uint32_t)m; return LINK_DCW_MODE; }
+  if (probe_reboot_cause(&core) != PROBE_REBOOT_NONE) return LINK_DCW_REBOOT;
+  if (m == PROBE_MODE_OTA) return LINK_DCW_OTA;
+  if (dcdc_switched && dcdc_t64 - dcdc_switch64 < DCDC_SWITCH_GAP_US) {
+    *ctx = (uint32_t)((dcdc_t64 - dcdc_switch64) / 1000000u);
+    return LINK_DCW_GAP;
+  }
+  return 0u;
+}
+static uint8_t dcdc_ref_now(void) { return dcdc_by_rec ? (uint8_t)(dcdc_rec0 & 0xFu) : dcdc_ref; }
+static uint8_t dcdc_src_now(void) {
+  return dcdc_by_rec ? (uint8_t)((dcdc_rec0 >> 4) & 0xFu) : dcdc_failed ? 0u : (uint8_t)(dcdc_src & 0xFu);
+}
+/* The DC/DC block (LinkProtocol.h) as of this step. */
+static void dcdc_block_fill(link_dcdc_t *d) {
+  __builtin_memset(d, 0, sizeof *d);
+  d->dry = BOARD_DCDC_RUNTIME == 1;
+  d->close = dcdc_close_last;
+  d->attempt = dcdc_att_id;
+  const uint64_t at = (uint64_t)BOARD_DCDC_AT_S * 1000000u;
+  if (dcdc_t64 < at) {
+    const uint64_t left = (at - dcdc_t64 + 999999u) / 1000000u;
+    d->left = left > 255u ? 255u : (uint8_t)left;
+  }
+  if ((dcdc_att0 & DCDC_ATT_M) == DCDC_ATT_OPEN) d->flags |= LINK_DCB_OPEN_AT_BOOT;
+  if (dcdc_by_rec) d->flags |= LINK_DCB_REC;
+  uint64_t on = dcdc_last_on_us;
+  uint32_t ctx;
+  switch (dcdc_st) {
+    case DCDC_ST_REFUSED: d->state = LINK_DCS_REFUSED; d->refusal = dcdc_ref_now(); d->src = dcdc_src_now(); break;
+    case DCDC_ST_ON:
+      d->state = LINK_DCS_ON;
+      if (dcdc_keep) d->flags |= LINK_DCB_KEEP;
+      if (dcdc_lease_us()) d->flags |= LINK_DCB_LEASE;
+      on = dcdc_t64 - dcdc_on64;
+      break;
+    case DCDC_ST_REQ: d->state = LINK_DCS_PENDING; d->attempt = dcdc_req_id; break;
+    default:
+      d->wait = dcdc_remote_wait(dcdc_mv_last, &ctx);
+      d->state = d->wait ? LINK_DCS_WAIT : LINK_DCS_READY;
+      break;
+  }
+  const uint64_t s = on / 1000000u;
+  d->on_s = s > 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)s;
+}
+static void plat_dcdc_block(void *ctx, link_dcdc_t *out) { (void)ctx; dcdc_block_fill(out); }
+/* The number a busy line shows for a reason the core found (the mode for a closure, its debounce or repeats). */
+static uint32_t dcdc_busy_ctx(uint8_t busy) { return busy == LINK_DCW_MODE ? (uint32_t)probe_mode(&core) : 0u; }
+/* The DCDC directive (probe_platform_t.dcdc), inside the core step of the station's reply. One log record:
+   value = id | mode << 8 | result << 16 | det << 24, value2 by result (off: 1 was on, 2 was pending, 0 already
+   off; accepted: lease | keep << 16 | update << 17 | pending << 18 | the previous id << 24; busy: the reason's number; range:
+   the value; format: n). A DIRECTIVE is a station reply, so "linked" holds by construction. */
+static uint8_t plat_dcdc(void *ctx, uint8_t id, const uint8_t *a, uint8_t n, uint8_t busy, uint8_t *det) {
+  (void)ctx;
+  const uint8_t mode = a[0];
+  const uint16_t lease = n >= 3u ? link_get16(a + 1) : 0u;
+  const uint8_t flags = n >= 4u ? a[3] : 0u, keep = (flags & LINK_DCDC_F_KEEP) ? 1u : 0u;
+  uint8_t res, d = 0;
+  uint32_t v2 = 0;
+  if (mode > LINK_DCDC_MODE_ACTIVE) {
+    res = LINK_DR_RANGE; v2 = mode;  /* 2 = recharge on the DC/DC: never */
+  } else if (mode == LINK_DCDC_MODE_LDO) {  /* "no": applied in every state */
+    res = LINK_DR_APPLIED;
+    if (dcdc_st == DCDC_ST_ON) { dcdc_off_req = true; v2 = 1; }
+    else if (dcdc_st == DCDC_ST_REQ) { dcdc_st = DCDC_ST_ARMED; v2 = 2; }
+  } else if (n < LINK_DCDC_ARGS) {
+    res = LINK_DR_FORMAT; v2 = n;
+  } else if (lease > LINK_DCDC_LEASE_MAX_S) {
+    res = LINK_DR_RANGE; d = 1; v2 = lease;
+  } else if (flags & ~LINK_DCDC_F_KEEP) {
+    res = LINK_DR_RANGE; d = 3; v2 = flags;
+  } else if (keep && !BOARD_DCDC_KEEP_IN_SNIFF) {
+    res = LINK_DR_UNSUPPORTED; d = LINK_DU_BUILD;
+  } else if (dcdc_st == DCDC_ST_REFUSED) {
+    res = LINK_DR_REFUSED; d = dcdc_ref_now();
+  } else if (busy) {
+    res = LINK_DR_BUSY; d = busy; v2 = dcdc_busy_ctx(busy);
+  } else if (dcdc_st == DCDC_ST_ON || dcdc_st == DCDC_ST_REQ) {  /* again: the lease restarts now, this id */
+    res = LINK_DR_ACCEPTED;
+    v2 = lease | (uint32_t)keep << 16 | 1u << 17 | (dcdc_st == DCDC_ST_REQ ? 1u << 18 : 0u) |
+         (uint32_t)(dcdc_st == DCDC_ST_ON ? dcdc_att_id : dcdc_req_id) << 24;
+    if (dcdc_st == DCDC_ST_ON) { dcdc_att_id = id; dcdc_lease_s = lease; dcdc_keep = keep; dcdc_lease64 = dcdc_t64; }
+    else { dcdc_req_id = id; dcdc_req_lease_s = lease; dcdc_req_keep = keep; dcdc_req64 = dcdc_t64; }
+  } else if ((d = dcdc_remote_wait(dcdc_vdds_peek(), &v2)) != 0u) {
+    res = LINK_DR_BUSY;
+  } else {
+    res = LINK_DR_ACCEPTED;
+    dcdc_st = DCDC_ST_REQ;
+    dcdc_req_id = id; dcdc_req_lease_s = lease; dcdc_req_keep = keep; dcdc_req64 = dcdc_t64;
+    v2 = lease | (uint32_t)keep << 16;
+  }
+  DCDC_LOG(DL_DIR, id | (uint32_t)mode << 8 | (uint32_t)res << 16 | (uint32_t)d << 24, v2);
+  (void)v2;  /* builds without the log */
+  *det = d;
+  return res;
+}
+/* A change of the block is reported (probe_report(): a status tail at the next reply window): at once for the
+   state class (refused, armed, pending, on), the close, the refusal, the attempt and the flags; at most every
+   DCDC_REPORT_GAP_US for a WAIT/READY flip or another wait reason. */
+static void dcdc_report_poll(void) {
+  link_dcdc_t d;
+  dcdc_block_fill(&d);
+  const uint32_t cls = d.state == LINK_DCS_READY ? LINK_DCS_WAIT : d.state;
+  const uint32_t major = cls | (uint32_t)d.close << 4 | (uint32_t)d.refusal << 8 | (uint32_t)d.attempt << 12 |
+                         (uint32_t)d.flags << 20;
+  const uint32_t minor = d.state | (uint32_t)d.wait << 4;
+  if (major == dcdc_blk_major && (minor == dcdc_blk_minor || (dcdc_blk_rep64 && dcdc_t64 - dcdc_blk_rep64 < DCDC_REPORT_GAP_US)))
+    return;
+  dcdc_blk_major = major;
+  dcdc_blk_minor = minor;
+  dcdc_blk_rep64 = dcdc_t64;
+  probe_report(&core);
+}
+/* At the start: the block of the boot, as reported by the first HELLO (no report of its own). */
+static void dcdc_report_init(void) {
+  link_dcdc_t d;
+  dcdc_block_fill(&d);
+  dcdc_blk_major = (d.state == LINK_DCS_READY ? LINK_DCS_WAIT : d.state) | (uint32_t)d.close << 4 |
+                   (uint32_t)d.refusal << 8 | (uint32_t)d.attempt << 12 | (uint32_t)d.flags << 20;
+  dcdc_blk_minor = d.state | (uint32_t)d.wait << 4;
+}
+
+/* Once per main-loop step, after the core step: a the action it returned, reply: the step accepted a station
+   reply. The station's off first (not while the next action is a frame of a closure), then the triggers while
+   on, then an accepted on at the quiet reply step (or it lapses), then the block report. */
+static void dcdc_remote_step(const probe_action_t *a, bool reply, uint32_t p, uint32_t mv, probe_mode_t m) {
+  if (dcdc_pwrctl_check(p)) return;
+  if (dcdc_off_req && !dcdc_closure_next(a, m)) {
+    dcdc_off_req = false;
+    if (dcdc_st == DCDC_ST_ON) { dcdc_off(DCDC_OFF_STATION); return; }
+  }
   if (dcdc_st == DCDC_ST_ON) {
-    const uint32_t errs = st.rf_post + st.rf_fs + st.rf_guard + st.rf_retry;
-    if (errs - dcdc_rf_seen > DCDC_RF_ERR_N) dcdc_rf_seen = errs - DCDC_RF_ERR_N;
-    while (dcdc_rf_seen != errs) {  /* each new error enters with this step's time */
-      dcdc_rf_seen++;
-      for (unsigned i = DCDC_RF_ERR_N - 1u; i; --i) dcdc_rf_t[i] = dcdc_rf_t[i - 1u];
-      dcdc_rf_t[0] = dcdc_t64;
-      if (dcdc_rf_n < DCDC_RF_ERR_N) dcdc_rf_n++;
-    }
-    const uint8_t rc = probe_reboot_cause(&core);
-    uint8_t why = 0;
-    if (mv < DCDC_VDDS_MIN_MV) why = DCDC_OFF_VDDS;
-    else if (dcdc_rf_n == DCDC_RF_ERR_N && dcdc_rf_t[0] - dcdc_rf_t[DCDC_RF_ERR_N - 1u] <= DCDC_RF_ERR_WINDOW_US)
-      why = DCDC_OFF_RF;
-    else if (m == PROBE_MODE_OTA) why = DCDC_OFF_OTA;
-    else if (rc != PROBE_REBOOT_NONE)
-      why = rc == PROBE_REBOOT_TRIAL || rc == PROBE_REBOOT_TRIAL_END || rc == PROBE_REBOOT_TRIAL_CUT ? DCDC_OFF_TRIAL
-                                                                                                 : DCDC_OFF_REBOOT;
-    else if (m == PROBE_MODE_SNIFF && !BOARD_DCDC_KEEP_IN_SNIFF) why = DCDC_OFF_SNIFF;
-    else if (!((m == PROBE_MODE_TRIGGERED || m == PROBE_MODE_RELEASING) && a->kind == PROBE_ACT_TX)) {
-      /* Not while the next action is a frame of a closure (at most one burst, about 20 ms). */
-      uint64_t from = dcdc_reply64 > dcdc_on64 ? dcdc_reply64 : dcdc_on64;
-      if (dcdc_wake64 > from) from = dcdc_wake64;
-      if (m != PROBE_MODE_SNIFF && dcdc_t64 - from >= DCDC_LINK_LOST_US) why = DCDC_OFF_LINK;
-#if BOARD_DCDC_LEASE_S
-      else if (dcdc_t64 - dcdc_on64 >= (uint64_t)BOARD_DCDC_LEASE_S * 1000000u) why = DCDC_OFF_LEASE;
-#endif
-    }
+    const uint8_t why = dcdc_trigger(a, m, mv);
+    if (why) dcdc_off(why);
+    return;
+  }
+  if (dcdc_st != DCDC_ST_REQ) return;
+  uint32_t ctx;
+  const uint8_t w = dcdc_remote_wait(mv, &ctx);
+  if (dcdc_t64 - dcdc_req64 >= DCDC_REQ_MAX_US) {
+    dcdc_st = DCDC_ST_ARMED;
+    DCDC_LOG(DL_LAPSE, dcdc_req_id, w | ctx << 8);
+    return;
+  }
+  /* The step of a reply, the radio about to sleep with room to spare, no contact edge waiting. */
+  if (w || !reply || a->kind != PROBE_ACT_SLEEP || (int32_t)(a->wake_at_us - dcdc_t32) < DCDC_ROOM_US ||
+      (contact_armed && edge_pending)) return;
+  rf_sleep();
+  dcdc_on(mv);
+}
+static void dcdc_poll(const probe_action_t *a, bool reply) {
+  uint32_t mv;
+  probe_mode_t m;
+  const uint32_t p = dcdc_poll_begin(reply, &mv, &m);
+  dcdc_mv_last = mv;
+  dcdc_remote_step(a, reply, p, mv, m);
+  dcdc_report_poll();
+}
+#else
+/* Once per main-loop step, after the core step: a the action it returned, reply: the step accepted
+   a station reply. */
+static void dcdc_poll(const probe_action_t *a, bool reply) {
+  uint32_t mv;
+  probe_mode_t m;
+  const uint32_t p = dcdc_poll_begin(reply, &mv, &m);
+  if (dcdc_pwrctl_check(p)) return;
+  if (dcdc_st == DCDC_ST_ON) {
+    const uint8_t why = dcdc_trigger(a, m, mv);
     if (why) dcdc_off(why);
     return;
   }
@@ -1755,17 +2075,25 @@ static void dcdc_poll(const probe_action_t *a, bool reply) {
   rf_sleep();
   dcdc_on(mv);
 }
+#endif
 
 /* Before a flash erase or program (inside the core step, no radio command running): an OTA (or a
-   flash write of any other kind, which the enable conditions rule out) runs on the LDO. */
+   flash write of any other kind, which the enable conditions rule out) runs on the LDO. Station-commanded:
+   an accepted on not switched yet is cancelled. */
 static void dcdc_before_flash(void) {
   if (dcdc_st == DCDC_ST_ON) dcdc_off(probe_mode(&core) == PROBE_MODE_OTA ? DCDC_OFF_OTA : DCDC_OFF_FLASH);
+#if BOARD_DCDC_REMOTE
+  else if (dcdc_st == DCDC_ST_REQ) { dcdc_st = DCDC_ST_ARMED; DCDC_LOG(DL_CANCEL, dcdc_req_id, 0u); }
+#endif
 }
 /* Before a planned reboot (OTA, the station's RESET, a trial expiry). */
 static void dcdc_before_reboot(uint8_t why) {
   if (dcdc_st == DCDC_ST_ON)
     dcdc_off(why == PROBE_REBOOT_TRIAL || why == PROBE_REBOOT_TRIAL_END || why == PROBE_REBOOT_TRIAL_CUT ? DCDC_OFF_TRIAL
                                                                                                          : DCDC_OFF_REBOOT);
+#if BOARD_DCDC_REMOTE
+  else if (dcdc_st == DCDC_ST_REQ) { dcdc_st = DCDC_ST_ARMED; DCDC_LOG(DL_CANCEL, dcdc_req_id, 1u); }
+#endif
 }
 #define DCDC_BEFORE_FLASH() dcdc_before_flash()
 #define DCDC_BEFORE_REBOOT(why) dcdc_before_reboot(why)
@@ -2593,7 +2921,7 @@ static const char *jnl_cause_name(uint32_t c) {
    with the controller left in the journal. */
 static const char *dcdc_why_name(uint32_t w) {
   static const char *const names[] = {"?", "lease", "link", "sniff", "vdds", "rf", "ota", "flash", "reboot", "trial",
-                                      "readback", "unexpected", "lost", "stuck"};
+                                      "readback", "unexpected", "lost", "stuck", "station"};
   return w < sizeof names / sizeof names[0] ? names[w] : "?";
 }
 static const char *dcdc_ref_name(uint32_t r) {
@@ -2806,10 +3134,18 @@ static void log_dcdc_test(void) {
 }
 #endif
 static void log_dcdc_boot(void) {
+#if BOARD_DCDC_REMOTE
+  EVLOG(log_kd("dcdc: runtime=", BOARD_DCDC_RUNTIME);
+        log_str(BOARD_DCDC_RUNTIME == 1 ? " remote dry run (sets no PWRCTL bit)" : " remote (station-commanded)");
+        log_kd(", earliest at ", (uint32_t)BOARD_DCDC_AT_S); log_str(" s, lease cap ");
+        if (BOARD_DCDC_LEASE_S) { log_dec((uint32_t)BOARD_DCDC_LEASE_S); log_str(" s"); } else log_str("none");
+        log_kd(", keep_in_sniff allowed=", BOARD_DCDC_KEEP_IN_SNIFF); log_kd(", vdds_min=", DCDC_VDDS_MIN_MV); log_str(" mV"));
+#else
   EVLOG(log_kd("dcdc: runtime=", BOARD_DCDC_RUNTIME); log_str(BOARD_DCDC_RUNTIME == 1 ? " dry run (sets no PWRCTL bit)" : "");
         log_kd(", enable at ", (uint32_t)BOARD_DCDC_AT_S); log_str(" s, lease ");
         if (BOARD_DCDC_LEASE_S) { log_dec((uint32_t)BOARD_DCDC_LEASE_S); log_str(" s"); } else log_str("none");
         log_kd(", keep_in_sniff=", BOARD_DCDC_KEEP_IN_SNIFF); log_kd(", vdds_min=", DCDC_VDDS_MIN_MV); log_str(" mV"));
+#endif
 #if BOARD_TEST_RESET_REASON
   EVLOG(log_dcdc_test());
 #endif
@@ -2818,8 +3154,70 @@ static void log_dcdc_boot(void) {
   }
   EVLOG(log_dcdc_gate());
 }
+#if BOARD_DCDC_REMOTE
+static void log_dcdc_lease(const char *k, uint32_t s) {
+  log_str(k);
+  if (s) { log_dec(s); log_str(" s"); } else log_str("none");
+}
+/* A wait reason (LINK_DCW_*) with its number, as the busy lines name it. */
+static void log_dcdc_wait(uint32_t w, uint32_t ctx) {
+  switch (w) {
+    case LINK_DCW_UPTIME: log_kd("uptime ", ctx); log_kd(" s < ", (uint32_t)BOARD_DCDC_AT_S); log_str(" s"); break;
+    case LINK_DCW_TRIAL: log_str("trial image"); break;
+    case LINK_DCW_VDDS: log_kd("vdds ", ctx); log_kd(" mV < ", DCDC_VDDS_MIN_MV); log_str(" mV"); break;
+    case LINK_DCW_MODE: log_str("mode "); log_str(mode_name((probe_mode_t)ctx)); break;
+    case LINK_DCW_REBOOT: log_str("reboot pending"); break;
+    case LINK_DCW_OTA: log_str("OTA"); break;
+    case LINK_DCW_GAP:
+      log_dec(ctx); log_kd(" s after the last switch, ", DCDC_SWITCH_GAP_US / 1000000u); log_str(" s apart");
+      break;
+    default: log_kd("reason ", w); break;
+  }
+}
+/* "dcdc: station on id=17 lease none keep_in_sniff=0: accepted", "...: busy (...)", "dcdc: station off id=18: was
+   on" (DL_DIR, see plat_dcdc()). */
+static void log_dcdc_dir(uint32_t v, uint32_t v2) {
+  const uint32_t id = v & 0xFFu, mode = (v >> 8) & 0xFFu, res = (v >> 16) & 0xFFu, det = v >> 24;
+  if (mode == LINK_DCDC_MODE_LDO) {
+    log_kd("dcdc: station off id=", id);
+    log_str(v2 == 1u ? ": was on" : v2 == 2u ? ": was pending" : ": already off");
+    return;
+  }
+  if (mode > LINK_DCDC_MODE_ACTIVE) {
+    log_kd("dcdc: station id=", id); log_kd(": range (mode ", mode); log_str("; 0 off, 1 on)");
+    return;
+  }
+  log_kd("dcdc: station on id=", id);
+  switch (res) {
+    case LINK_DR_ACCEPTED:
+      if (v2 & (1u << 17)) {
+        log_str(v2 & (1u << 18) ? ": already pending (request " : ": already on (attempt ");
+        log_dec(v2 >> 24); log_str(")");
+        log_dcdc_lease(", lease ", v2 & 0xFFFFu);
+        if (v2 & 0xFFFFu) log_str(" from now");
+      } else {
+        log_dcdc_lease(" lease ", v2 & 0xFFFFu); log_kd(" keep_in_sniff=", (v2 >> 16) & 1u); log_str(": accepted");
+      }
+      break;
+    case LINK_DR_BUSY: log_str(": busy ("); log_dcdc_wait(det, v2); log_str(")"); break;
+    case LINK_DR_REFUSED:
+      log_str(": refused (");
+      if (dcdc_by_rec) { log_kd("failure record from boot ", (dcdc_rec0 >> 8) & 0xFFu); log_str(": "); log_dcdc_ref(dcdc_rec0); }
+      else if (dcdc_failed) { log_str("failed in this boot: "); log_str(dcdc_ref_name(det)); }
+      else { log_str("at boot: "); log_dcdc_ref(det | (dcdc_src & 0xFu) << 4); }
+      log_str(")");
+      break;
+    case LINK_DR_RANGE:
+      if (det == 1u) { log_kd(": range (lease ", v2); log_kd(" s > ", LINK_DCDC_LEASE_MAX_S); log_str(")"); }
+      else { log_kv(": range (flags 0x", v2, 2); log_str(")"); }
+      break;
+    case LINK_DR_FORMAT: log_kd(": format (", v2); log_kd(" argument bytes, ", LINK_DCDC_ARGS); log_str(" needed)"); break;
+    default: log_str(": unsupported (keep_in_sniff not allowed by this build)"); break;
+  }
+}
+#endif
 /* "dcdc: waiting: ...", "dcdc: on ..." / "dcdc: would enable ...", "dcdc: off ..." / "dcdc: would revert ...",
-   "dcdc: unexpected ...". */
+   "dcdc: unexpected ..."; station-commanded: "dcdc: station ...". */
 static void log_dcdc_rec(const log_rec_t *r) {
   switch (r->aux) {
     case DL_WAIT:
@@ -2832,31 +3230,69 @@ static void log_dcdc_rec(const log_rec_t *r) {
         default: log_str("reboot pending"); break;
       }
       break;
-    case DL_ON:
+    case DL_ON: {
+#if BOARD_DCDC_REMOTE
+      const uint32_t at = r->value2 & 0xFFFFFFu;
+#else
+      const uint32_t at = r->value2;
+#endif
 #if BOARD_DCDC_RUNTIME == 1
-      log_kd("dcdc: would enable at ", r->value2); log_kd(" s (dry run): up ", r->value2);
+      log_kd("dcdc: would enable at ", at); log_kd(" s (dry run): up ", at);
       log_kd(" >= ", (uint32_t)BOARD_DCDC_AT_S); log_kd(" s, reply ", dcdc_on_reply_ms); log_kd(" ms ago, vdds ", dcdc_on_mv);
       log_str(dcdc_on_never ? " mV, never-confirm trial" : " mV, image confirmed");
       log_str(", no OTA, no reboot pending, radio idle");
 #else
-      log_kv("dcdc: on pwrctl=0x", r->value, 8); log_kd(" at ", r->value2); log_kd(" s: reply ", dcdc_on_reply_ms);
+      log_kv("dcdc: on pwrctl=0x", r->value, 8); log_kd(" at ", at); log_kd(" s: reply ", dcdc_on_reply_ms);
       log_kd(" ms ago, vdds ", dcdc_on_mv); log_str(dcdc_on_never ? " mV, never-confirm trial" : " mV, image confirmed");
 #endif
-      break;
-    case DL_OFF: {
-      const uint8_t why = (uint8_t)(r->value2 >> 24);
-#if BOARD_DCDC_RUNTIME == 1
-      log_str("dcdc: would revert reason="); log_str(dcdc_why_name(why)); log_kd(" after ", r->value2 & 0xFFFFFFu);
-      log_str(" s (dry run)");
-      if (dcdc_fail_ref(why)) log_str(", failure record written");
-#else
-      log_str("dcdc: off reason="); log_str(dcdc_why_name(why)); log_kv(" pwrctl=0x", r->value, 8);
-      log_kd(" after ", r->value2 & 0xFFFFFFu); log_str(" s");
-      log_str(why == DCDC_OFF_LOST ? " (DCDC_ACTIVE cleared outside the controller)"
-              : dcdc_fail_ref(why) ? ", failure record written" : ", LDO until the next boot");
+#if BOARD_DCDC_REMOTE
+      log_kd(", station id ", r->value2 >> 24); log_dcdc_lease(", lease ", dcdc_lease_us() / 1000000u);
 #endif
       break;
     }
+    case DL_OFF: {
+      const uint8_t why = (uint8_t)(r->value2 >> 24);
+#if BOARD_DCDC_REMOTE
+      const char *const after = dcdc_fail_ref(why) ? ", failure record written, refused for this boot"
+                                                   : ", LDO until the next station request";
+#endif
+#if BOARD_DCDC_RUNTIME == 1
+      log_str("dcdc: would revert reason="); log_str(dcdc_why_name(why)); log_kd(" after ", r->value2 & 0xFFFFFFu);
+      log_str(" s (dry run)");
+#if BOARD_DCDC_REMOTE
+      log_str(after);
+#else
+      if (dcdc_fail_ref(why)) log_str(", failure record written");
+#endif
+#else
+      log_str("dcdc: off reason="); log_str(dcdc_why_name(why)); log_kv(" pwrctl=0x", r->value, 8);
+      log_kd(" after ", r->value2 & 0xFFFFFFu); log_str(" s");
+#if BOARD_DCDC_REMOTE
+      if (why == DCDC_OFF_LOST) log_str(" (DCDC_ACTIVE cleared outside the controller)");
+      log_str(after);
+#else
+      log_str(why == DCDC_OFF_LOST ? " (DCDC_ACTIVE cleared outside the controller)"
+              : dcdc_fail_ref(why) ? ", failure record written" : ", LDO until the next boot");
+#endif
+#endif
+      break;
+    }
+#if BOARD_DCDC_REMOTE
+    case DL_DIR: log_dcdc_dir(r->value, r->value2); break;
+    case DL_LAPSE:  /* value: the request's id; value2: the wait reason then | its number << 8 */
+      log_kd("dcdc: station on id=", r->value); log_kd(": lapsed (no quiet reply step in ", DCDC_REQ_MAX_US / 1000000u);
+      log_str(" s");
+      if (r->value2 & 0xFFu) {
+        log_str(": ");
+        if ((r->value2 & 0xFFu) == LINK_DCW_VDDS) { log_kd("vdds ", r->value2 >> 8); log_str(" mV"); }
+        else log_dcdc_wait(r->value2 & 0xFFu, r->value2 >> 8);
+      }
+      log_str(")");
+      break;
+    case DL_CANCEL:
+      log_kd("dcdc: station on id=", r->value); log_str(r->value2 ? ": cancelled (reboot)" : ": cancelled (flash write)");
+      break;
+#endif
     default: {  /* value2: 0 off, 1 on, 2 dry | the DC/DC bits still set after the clear << 8 */
       const uint32_t s = r->value2 & 0xFFu;
       log_kv("dcdc: unexpected pwrctl=0x", r->value, 8);
@@ -2886,6 +3322,7 @@ static void log_boot_diag(void) {
   EVLOG(log_journal(src));
   EVLOG(log_kd("opts: window=", (uint32_t)BOARD_BOOT_AWAKE_MS); log_kd(" mode=", BOARD_POWER_MODE);
         log_kd(" sim=", BOARD_CONTACT_SIM); log_kd(" dcdc=", BOARD_DCDC); log_kd("/", BOARD_DCDC_RUNTIME);
+        if (BOARD_DCDC_REMOTE) log_str(" dcdc_remote=1");
         if (BOARD_TRIAL_NEVER) log_kd(" trial=never/", (uint32_t)BOARD_TRIAL_NEVER_S);
         else log_kd(" trial=", (uint32_t)BOARD_TRIAL_DEFER_S);
         if (BOARD_BOOT_HELLO_S) log_kd(" hello=", (uint32_t)BOARD_BOOT_HELLO_S);
@@ -2935,8 +3372,13 @@ static void log_boot_diag(void) {
 /* With the DC/DC controller one more line, the last: "stats pwr=<LDO|DCA|DRY|ERR> on_ms=<n> on_s=<n>
    st=<ref|arm|wait|on|done>": the converter as PWRCTL and the controller say (DCA: bit 2 set while on;
    DRY: virtually on in a dry run; ERR: a DC/DC bit set that the controller did not set), the time on in
-   the interval (ms) and in this boot (s), the controller's state (wait: armed, past BOARD_DCDC_AT_S). */
-#define LOG_STATS_LINES ((BOARD_RX_DIAG ? 17u : 9u) + (BOARD_DCDC_RUNTIME ? 1u : 0u))
+   the interval (ms) and in this boot (s), the controller's state (wait: armed, past BOARD_DCDC_AT_S).
+   Station-commanded (BOARD_DCDC_REMOTE): st=<ref|fail|wait|arm|req|on> (ref: refused by the gate, fail: a failure
+   in this boot, wait: an on now would be busy, arm: ready for a station on, req: accepted, switch pending) and
+   one line more, the last: "stats id=<n> n=<n> close=<reason|->": the attempt (the station's dir_id), the
+   attempts in this boot and the last close reason (a line of its own: the 41 characters left after the time
+   stamp do not hold all of it). */
+#define LOG_STATS_LINES ((BOARD_RX_DIAG ? 17u : 9u) + (BOARD_DCDC_RUNTIME ? 1u : 0u) + (BOARD_DCDC_REMOTE ? 1u : 0u))
 static struct {
   stats_t s;  /* per interval */
   uint32_t up, skip, rescues, due, guard, pwrctl, stack;
@@ -2953,6 +3395,9 @@ static struct {
   const char *dcdc_pwr, *dcdc_st;
   uint32_t dcdc_on_ms, dcdc_on_s;
 #endif
+#if BOARD_DCDC_REMOTE
+  uint8_t dcdc_id, dcdc_n, dcdc_close;
+#endif
 } snap;
 #if BOARD_DCDC_RUNTIME
 static uint64_t dcdc_on_snap_us;  /* time on at the last snapshot */
@@ -2968,8 +3413,17 @@ static void dcdc_snapshot(uint64_t rtc, uint32_t pwrctl) {
   if ((bits & AON_SYSCTL_PWRCTL_DCDC_EN) || (bits && !(BOARD_DCDC_RUNTIME == 2 && on))) snap.dcdc_pwr = "ERR";
   else if (BOARD_DCDC_RUNTIME == 2) snap.dcdc_pwr = bits ? "DCA" : "LDO";
   else snap.dcdc_pwr = on ? "DRY" : "LDO";
+#if BOARD_DCDC_REMOTE
+  uint32_t ctx;
+  snap.dcdc_st = dcdc_st == DCDC_ST_REFUSED ? (dcdc_failed ? "fail" : "ref") : on ? "on" : dcdc_st == DCDC_ST_REQ ? "req"
+               : dcdc_remote_wait(dcdc_mv_last, &ctx) ? "wait" : "arm";
+  snap.dcdc_id = dcdc_st == DCDC_ST_REQ ? dcdc_req_id : dcdc_att_id;
+  snap.dcdc_n = dcdc_attempts;
+  snap.dcdc_close = dcdc_close_last;
+#else
   snap.dcdc_st = dcdc_st == DCDC_ST_REFUSED ? "ref" : on ? "on" : dcdc_st == DCDC_ST_DONE ? "done"
                : dcdc_t64 >= (uint64_t)BOARD_DCDC_AT_S * 1000000u ? "wait" : "arm";
+#endif
 }
 #endif
 static stats_t st_last;               /* the totals at the last snapshot */
@@ -3074,9 +3528,15 @@ static void log_stats_line(uint8_t line) {
       break;
 #endif
 #if BOARD_DCDC_RUNTIME
-    case LOG_STATS_LINES - 1u:
+    case LOG_STATS_LINES - 1u - BOARD_DCDC_REMOTE:
       log_str("pwr="); log_str(snap.dcdc_pwr); log_kd(" on_ms=", snap.dcdc_on_ms); log_kd(" on_s=", snap.dcdc_on_s);
       log_str(" st="); log_str(snap.dcdc_st);
+      break;
+#endif
+#if BOARD_DCDC_REMOTE
+    case LOG_STATS_LINES - 1u:
+      log_kd("id=", snap.dcdc_id); log_kd(" n=", snap.dcdc_n);
+      log_str(" close="); log_str(snap.dcdc_close ? dcdc_why_name(snap.dcdc_close) : "-");
       break;
 #endif
   }
@@ -3165,6 +3625,9 @@ static void app_init(probe_event_t *ev) {
   dcdc_t64 = dcdc_reply64 = dcdc_wake64 = now_us64();
   dcdc_t32 = (uint32_t)dcdc_t64;
   dcdc_mode_prev = (uint8_t)PROBE_MODE_ACTIVE;
+#if BOARD_DCDC_REMOTE
+  dcdc_mv_last = (AONBatMonBatteryVoltageGet() * 1000u) >> 8;  /* the block of the first HELLO */
+#endif
 #endif
 
   probe_id = read_probe_id();
@@ -3180,6 +3643,10 @@ static void app_init(probe_event_t *ev) {
     .tx_sched_us = {TX_SCHED_HOT_US, TX_SCHED_COLD_US},  /* rf_run(): absolute TX start */
 #if BOARD_CONTACT_SIM
     .sim = plat_sim,
+#endif
+#if BOARD_DCDC_REMOTE
+    .dcdc = plat_dcdc,               /* protocol 6: the station's DCDC directive and the DC/DC block */
+    .dcdc_block = plat_dcdc_block,
 #endif
   };
   const probe_identity_t id = {
@@ -3204,6 +3671,9 @@ static void app_init(probe_event_t *ev) {
 #endif
   core_cfg.boot_hello_us = (uint32_t)BOARD_BOOT_HELLO_S * 1000000u;
   probe_init(&core, &core_cfg, &plat, &id);
+#if BOARD_DCDC_REMOTE
+  dcdc_report_init();
+#endif
   LOG_BOOT(id.reset_reason);
   boot_awake_start();
   LOG_BOOT_DIAG();

@@ -163,6 +163,18 @@ void f_reboot(void *) { rebooted = true; ++reboots; }
 // Contact simulator hook (probe_platform_t.sim): records the calls, answers sim_result.
 uint32_t sim_count, sim_arg_last, sim_result;
 uint8_t f_sim(void *, uint8_t arg) { ++sim_count; sim_arg_last = arg; return (uint8_t)sim_result; }
+// Remote DC/DC hooks (probe_platform_t.dcdc, .dcdc_block): record the calls, answer dcdc_res / dcdc_det, and
+// fill the block with dcdc_blk.
+uint32_t dcdc_count, dcdc_res, dcdc_det, dcdc_busy_last, dcdc_id_last, dcdc_n_last, dcdc_blocks;
+uint8_t dcdc_args_last[8];
+link_dcdc_t dcdc_blk;
+uint8_t f_dcdc(void *, uint8_t id, const uint8_t *a, uint8_t n, uint8_t busy, uint8_t *det) {
+  ++dcdc_count; dcdc_id_last = id; dcdc_n_last = n; dcdc_busy_last = busy;
+  for (unsigned i = 0; i < 8u; ++i) dcdc_args_last[i] = i < n ? a[i] : 0u;
+  *det = (uint8_t)dcdc_det;
+  return (uint8_t)dcdc_res;
+}
+void f_dcdc_block(void *, link_dcdc_t *out) { ++dcdc_blocks; *out = dcdc_blk; }
 
 void log_action(const probe_action_t *a) {
   if (nlog >= LOG_MAX) return;
@@ -306,6 +318,9 @@ void reset(unsigned start, unsigned closed) {
   plat.tx_sched_us[0] = plat.tx_sched_us[1] = 0;
   plat.sim = nullptr;  // no contact simulator unless sim_mode() turns it on
   sim_count = sim_arg_last = 0; sim_result = LINK_DR_APPLIED;
+  plat.dcdc = nullptr; plat.dcdc_block = nullptr;  // no remote DC/DC controller unless dcdc_mode() turns it on
+  dcdc_count = dcdc_busy_last = dcdc_id_last = dcdc_n_last = dcdc_blocks = 0; dcdc_res = LINK_DR_ACCEPTED; dcdc_det = 0;
+  memset(&dcdc_blk, 0, sizeof dcdc_blk);
   diag_set = false;
 }
 void set_param(unsigned id, unsigned value) {
@@ -424,6 +439,23 @@ EXPORT(cfg_field) unsigned cfg_field(unsigned i, unsigned k) {
 }
 EXPORT(sim_calls) unsigned sim_calls() { return sim_count; }
 EXPORT(sim_last) unsigned sim_last() { return sim_arg_last; }
+// Remote DC/DC hooks for the next init(): enabled = plat.dcdc and plat.dcdc_block set; result and det: what the
+// hook answers (changeable at any time).
+EXPORT(dcdc_mode) void dcdc_mode(unsigned enabled, unsigned result, unsigned det) {
+  plat.dcdc = enabled ? f_dcdc : nullptr; plat.dcdc_block = enabled ? f_dcdc_block : nullptr;
+  dcdc_res = result; dcdc_det = det;
+}
+EXPORT(dcdc_calls) unsigned dcdc_calls() { return dcdc_count; }
+// The last hook call: k 0 busy, 1 dir_id, 2 n, 3.. the argument bytes; 99 the block hook's calls.
+EXPORT(dcdc_last) unsigned dcdc_last(unsigned k) {
+  if (k == 99) return dcdc_blocks;
+  const unsigned v[] = {dcdc_busy_last, dcdc_id_last, dcdc_n_last};
+  return k < 3 ? v[k] : k < 11 ? dcdc_args_last[k - 3] : 0xDEADBEEFu;
+}
+// The block the hook fills from now on: its 8 wire bytes at scratch + 192 (read with link_get_dcdc).
+EXPORT(dcdc_block_set) void dcdc_block_set() { link_get_dcdc(scratch + 192, &dcdc_blk); }
+// probe_report(): the platform's status in the tail changed.
+EXPORT(core_report) void core_report() { probe_report(&core); }
 // Why the core asked for the reboot (probe_reboot_cause: 0 none, 1 OTA, 2 RESET, 3 trial expiry, 4 end of a
 // never-confirm trial, 5 a closure cut by the trial reset).
 EXPORT(reboot_cause) unsigned reboot_cause() { return probe_reboot_cause(&core); }

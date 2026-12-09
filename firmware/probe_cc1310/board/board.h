@@ -70,8 +70,9 @@
    the start; the journal's DC/DC words are passed on as found). 1 = dry run: gate, conditions,
    journal records, revert triggers, stats and log exactly as with 2, but no code that sets a PWRCTL
    bit is compiled. 2 = real: DCDC_ACTIVE (PWRCTL bit 2) only, never DCDC_EN (bit 0, recharge on the
-   DC/DC). At most one attempt per boot, and only after a gate that refuses every boot that a
-   DC/DC fault could have caused (default deny). The options below need BOARD_DCDC_RUNTIME 1 or 2:
+   DC/DC). At most one attempt per boot (station-commanded: one per station request, see
+   BOARD_DCDC_REMOTE), and only after a gate that refuses every boot that a DC/DC fault could have
+   caused (default deny). The options below need BOARD_DCDC_RUNTIME 1 or 2:
    BOARD_DCDC_AT_S (30..86400, default 180) = the earliest enable, s of uptime, at a station reply;
    BOARD_DCDC_LEASE_S (0..65535, default 0) = back to the LDO after this many s on (0 = only on a
    trigger); BOARD_DCDC_KEEP_IN_SNIFF (0/1, default 0) = 1 stays on through sniff (0 = back to the
@@ -121,6 +122,22 @@
 #endif
 #if BOARD_TEST_RESET_REASON && BOARD_DCDC_RUNTIME != 1
 #error "BOARD_TEST_RESET_REASON: only in a dry run (BOARD_DCDC_RUNTIME=1)"
+#endif
+/* BOARD_DCDC_REMOTE (needs BOARD_DCDC_RUNTIME 1 or 2): 1 = station-commanded DC/DC (README.md, "Station-
+   commanded"). The controller never arms itself: the station's DCDC directive (protocol 6) asks, the probe
+   accepts it only when the gate and the run-time conditions allow, and the station's DCDC off (or any
+   trigger) reverts. Everything stays RAM only: a reset comes back on the LDO. In this mode:
+     BOARD_DCDC_AT_S          the earliest enable, s of uptime;
+     BOARD_DCDC_LEASE_S       an upper bound on the station's lease (0 = no bound);
+     BOARD_DCDC_KEEP_IN_SNIFF the permission for the station's keep_in_sniff flag (0 = refused). */
+#ifndef BOARD_DCDC_REMOTE
+#define BOARD_DCDC_REMOTE      0
+#endif
+#if BOARD_DCDC_REMOTE != 0 && BOARD_DCDC_REMOTE != 1
+#error "BOARD_DCDC_REMOTE: 0 or 1"
+#endif
+#if BOARD_DCDC_REMOTE && !BOARD_DCDC_RUNTIME
+#error "BOARD_DCDC_REMOTE needs BOARD_DCDC_RUNTIME 1 (dry run) or 2 (real)"
 #endif
 
 /* RF front end, CMD_PROP_RADIO_DIV_SETUP config.frontEndMode / config.biasMode:
@@ -361,6 +378,15 @@
 #endif
 #if BOARD_DCDC_RUNTIME && BOARD_TRIAL_NEVER && BOARD_DCDC_AT_S + 10 > BOARD_TRIAL_NEVER_S
 #error "BOARD_DCDC_AT_S: at least 10 s before the planned end of a never-confirm trial (BOARD_TRIAL_EXPIRE_S)"
+#endif
+/* Station-commanded (BOARD_DCDC_REMOTE): an enable can come at any time after BOARD_DCDC_AT_S, so that time is
+   at least 10 s after every fixed transition (not merely 10 s apart from it). A trial image is always busy
+   at run time, and so are the 10 s after a confirmation, so the trial options need no check here. */
+#if BOARD_DCDC_REMOTE && BOARD_POWER_MODE >= 1 && BOARD_BOOT_AWAKE_MS && BOARD_DCDC_AT_S < BOARD_BOOT_AWAKE_MS / 1000u + 10u
+#error "BOARD_DCDC_AT_S (remote): at least 10 s after the end of the debug window"
+#endif
+#if BOARD_DCDC_REMOTE && BOARD_BOOT_HELLO_S && BOARD_DCDC_AT_S < BOARD_BOOT_HELLO_S + 10u
+#error "BOARD_DCDC_AT_S (remote): at least 10 s after the end of the boot HELLO phase"
 #endif
 
 /* ---- Timing constants ------------------------------------------------------------------ */

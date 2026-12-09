@@ -52,7 +52,8 @@ P = {n: i for i, n in enumerate(
     'PREAMBLE_MIN REOPEN_MIN REOPEN_MAX REOPEN_US ST_FEED ST_REPLY ST_WAKE ST_CAL ST_TURN ST_JITTER ERASE_US '
     'BOOT_US PROBE_ID RSSI_PROBE RSSI_STATION INTF_PERIOD INTF_ID ST_CAL_LINKED ST_CAL_DEFER ST_LOOP '
     'PROBE_PROTO1 PROBE_PROTO3 PROBE_DEAF_WITH_CFG PROBE_RESET_WITH_CFG ST_MUTE_T0 ST_MUTE_T1 ST1_LOSS ST2 ST2_LOSS '
-    'ST2_REPLY ST_OLD ST_DEAF_T0 ST_DEAF_T1 DOWN_BAD PROBE_PROTO4 ST_RXQ_S'.split())}
+    'ST2_REPLY ST_OLD ST_DEAF_T0 ST_DEAF_T1 DOWN_BAD PROBE_PROTO4 ST_RXQ_S DCDC DCDC_AT_S DCDC_FAULT DCDC_FAULT_MS '
+    'ST_DCDC_OFF'.split())}
 PSTAT = {n: i for i, n in enumerate(
     'powered alive mode linked trial trig slot fw ota_offset boots reboots nor bad_ops erases programs radio dead '
     'service led proto1_rejects cfg_id cfg_state awake dir reset_reason crashes dropped_dirs '
@@ -2417,6 +2418,211 @@ def test_link_metrics():
              len(fixed), min(fixed), max(fixed)))
 
 
+# ---- Protocol 6: station-commanded DC/DC (the probe's remote controller model, the real StationLink) ----------
+R_DCDC = 15
+CMD.update(dcdc_show=23, dcdc_on=24, dcdc_off=25, dcdc_rearm=26, dcdc_auto=27)
+PDC = {n: i for i, n in enumerate('st att close refusal src ons offs refusals crashes dirs jnl_open jnl_rec bflags'.split())}
+SDC = {n: i for i, n in enumerate('phase id failed auto outcome rec_id kind slot slot_arg pushed tries known bstate nvs_set '
+                                  'nvs_outcome boots s2slot s2failed bclose restart'.split())}
+PD_ARMED, PD_REQ, PD_ON, PD_REFUSED = range(4)
+DCDC_AT = 20 * S  # the model's earliest switch-on (P_DCDC_AT_S default)
+
+
+def pdc(s, k):
+    return s.u('probe_dcdc', PDC[k])
+
+
+def sdc(s, k):
+    return s.u('station_dcdc', SDC[k])
+
+
+def ready_drops(s, since=0, until=2**64):
+    """READY high -> low transitions of the outputs."""
+    out, prev, n = s.outs(since, until), None, 0
+    for _, b in out:
+        if prev is not None and prev & 1 and not b & 1:
+            n += 1
+        prev = b
+    return n
+
+
+def dcdc_ons(s, since=0, until=2**64, src_dirs=True):
+    """DCDC directives the (first) station put on the air: [(t, mode)]."""
+    return [(x.t, x.body[2]) for x, _, op in dirs(s, since, until, ops=[pl.D_DCDC])]
+
+
+def dc_pair(seed=1, auto=True, **params):
+    s = p4_pair(seed, DCDC=1, **params)
+    if auto:
+        assert s.cmd('dcdc_auto', 1) == 0 and sdc(s, 'auto')
+    return s
+
+
+def test_dcdc_auto():
+    """auto on: the probe boots on the LDO, reports READY at its earliest time (20 s here), the station switches it on
+    in that session (one DCDC frame, the switch in the directive's step); READY never drops for it."""
+    s = dc_pair()
+    s.run(s.t_boot + DCDC_AT - 1 * S)
+    assert pdc(s, 'st') != PD_ON and not dcdc_ons(s)
+    s.run(s.t_boot + DCDC_AT + 2 * S)
+    ons = dcdc_ons(s)
+    assert pdc(s, 'st') == PD_ON and pdc(s, 'ons') == 1 and len(ons) == 1 and ons[0][1] == 1, (pdc(s, 'st'), ons)
+    assert s.t_boot + DCDC_AT <= ons[0][0] <= s.t_boot + DCDC_AT + 1 * S, ons
+    assert sdc(s, 'phase') == 2 and sdc(s, 'pushed') and sdc(s, 'outcome') == 1 and sdc(s, 'nvs_set')
+    s.runfor(60 * S)
+    assert pdc(s, 'st') == PD_ON and len(dcdc_ons(s)) == 1 and ready_drops(s, s.t_boot + 2 * S) == 0
+    blk = [pl.decode_dcdc(r.d) for r in s.of(R_DCDC)]
+    assert blk[0]['state'] == pl.DCS_WAIT and blk[0]['wait'] == pl.DCW_UPTIME and blk[-1]['state'] == pl.DCS_ON, blk[-1]
+    report['dcdc_auto'] = dict(on_at_ms=(ons[0][0] - s.t_boot) // MS)
+    print('PASS: D7 co-sim auto: the station switches the probe on once it reports READY (%.3f s after its boot, one DCDC '
+          'frame), it stays on with 0 READY drops; the block from WAIT/uptime to ON.' % ((ons[0][0] - s.t_boot) / S))
+
+
+def test_dcdc_fault_reset():
+    """No inductor (P_DCDC_FAULT 1): the probe resets 3 s after the switch (VDDR loss, SRAM kept); the station marks
+    FAILED(reboot) and never pushes again (30 minutes, a station restart); the probe's gate refuses too. After rearm and
+    a battery pull (cold journal) exactly one more attempt, which fails the same way."""
+    s = dc_pair(DCDC_FAULT=1, DCDC_FAULT_MS=3000)
+    s.run(s.t_boot + DCDC_AT + 10 * S)
+    assert pdc(s, 'crashes') == 1 and sdc(s, 'failed') and sdc(s, 'kind') == 1 and sdc(s, 'outcome') == 5, \
+        (pdc(s, 'crashes'), sdc(s, 'failed'), sdc(s, 'kind'))
+    assert pdc(s, 'st') == PD_REFUSED and pdc(s, 'refusal') == pl.DCR['src'] and pdc(s, 'src') == 4
+    assert pdc(s, 'bflags') == pl.DCB_OPEN_AT_BOOT
+    s.runfor(30 * 60 * S)
+    s.power(STATION, False); s.runfor(5 * S); s.power(STATION, True); s.runfor(120 * S)
+    assert pdc(s, 'ons') == 1 and len([m for _, m in dcdc_ons(s) if m == 1]) == 1 and sdc(s, 'failed') and sdc(s, 'nvs_set')
+    assert s.cmd('dcdc_rearm') == 0 and not sdc(s, 'failed')
+    s.runfor(60 * S)
+    assert pdc(s, 'ons') == 1  # the probe's record refuses until a power-on loses it
+    s.power(PROBE, False); s.runfor(1 * S); s.power(PROBE, True)
+    s.runfor(DCDC_AT + 10 * S)
+    assert pdc(s, 'ons') == 2 and pdc(s, 'crashes') == 2 and sdc(s, 'failed')
+    s.runfor(10 * 60 * S)
+    assert pdc(s, 'ons') == 2 and len([m for _, m in dcdc_ons(s) if m == 1]) == 2
+    print('PASS: D7 co-sim no inductor: one reset 3 s after the switch, FAILED(reboot) at the station and refused by the '
+          'probe (src 4, open attempt); no push in 30 minutes nor after a station restart (the mark from NVS); rearm plus '
+          'a battery pull: exactly one more attempt, failed again.')
+
+
+def test_dcdc_station_restart():
+    """The station loses power while the probe is on: the probe reverts (link) 5 s later; the restarted station shows
+    the attempt INTERRUPTED (benign, the close explained by its outage) and pushes again after the relink."""
+    s = dc_pair()
+    s.run(s.t_boot + DCDC_AT + 5 * S)
+    assert pdc(s, 'st') == PD_ON and sdc(s, 'outcome') == 1
+    s.power(STATION, False)
+    s.runfor(10 * S)
+    assert pdc(s, 'st') == PD_ARMED and pdc(s, 'close') == pl.DCO['link']
+    s.power(STATION, True)
+    assert sdc(s, 'outcome') == 3 and sdc(s, 'restart') and sdc(s, 'boots') == 2
+    s.runfor(90 * S)
+    assert not sdc(s, 'failed') and pdc(s, 'ons') == 2 and pdc(s, 'st') == PD_ON and sdc(s, 'phase') == 2, (pdc(s, 'ons'), pdc(s, 'st'))
+    print('PASS: D7 co-sim station restart while on: the probe reverts by itself (link, 5 s), the restarted station finds '
+          'the attempt INTERRUPTED, judges the close (link: explained by its outage) and pushes once more after the relink.')
+
+
+def test_dcdc_sleep_wake():
+    """probe sleep while on: the probe reverts (sniff, benign after the station's SLEEP); probe wake: the next session
+    gets one more push."""
+    s = dc_pair()
+    s.run(s.t_boot + DCDC_AT + 5 * S)
+    assert pdc(s, 'st') == PD_ON
+    assert s.cmd('sleep') == 0
+    s.runfor(5 * S)
+    assert pdc(s, 'close') == pl.DCO['sniff'] and s.ps('mode') == M_SNIFF
+    assert s.cmd('wake') == 0
+    s.runfor(90 * S)
+    assert not sdc(s, 'failed') and pdc(s, 'ons') == 2 and pdc(s, 'st') == PD_ON
+    print('PASS: D7 co-sim probe sleep / wake while on: reverted (sniff after the station\'s SLEEP: benign), switched on '
+          'again in the next session.')
+
+
+def test_dcdc_lossy_downlink():
+    """The station's frames stop reaching the probe while it is on (P_DOWN_BAD): the probe reverts (link) after 5 s and
+    the station, still hearing it, marks the failure (F3 link) and stops pushing."""
+    s = dc_pair()
+    s.run(s.t_boot + DCDC_AT + 5 * S)
+    assert pdc(s, 'st') == PD_ON
+    s.set('DOWN_BAD', 65536)
+    s.runfor(10 * S)
+    assert pdc(s, 'close') == pl.DCO['link'] and sdc(s, 'failed') and sdc(s, 'kind') == 3, (pdc(s, 'close'), sdc(s, 'kind'))
+    s.set('DOWN_BAD', 0)
+    s.runfor(120 * S)
+    assert pdc(s, 'ons') == 1 and sdc(s, 'failed')
+    print('PASS: D7 co-sim lossy downlink: the probe reverts after 5 s without a reply, the station marks it FAILED (the '
+          'probe closed with link) and pushes no more.')
+
+
+def test_dcdc_two_stations():
+    """A second paired station with auto off: it says "no" to an attempt it did not start; the first station pushes at
+    most once per probe session, then CONFLICT stops it: no on/off ping-pong."""
+    out = []
+    for seed in (271, 272, 274):
+        s = dc_pair(seed=seed, check=False, ST2=1, ST2_LOSS=32768, ST1_LOSS=32768, ST2_REPLY=400)
+        s.run(s.t_boot + 600 * S)
+        on1 = [t for t, m in dcdc_ons(s) if m == 1]
+        on2 = [x.t for x, _, op in [(x, x.body[0], x.body[1]) for x in s.tx(STATION2, [pl.DIRECTIVE])] if op == pl.D_DCDC and x.body[2] == 1]
+        assert len(on1) <= 6 and not on2 and pdc(s, 'ons') <= 1 and s.ss('mark') == PM4['conflict'], (seed, on1, on2, pdc(s, 'ons'))
+        assert not [t for t in on1 if t > s.t_boot + 120 * S], seed  # nothing once CONFLICT
+        out.append((len(on1), pdc(s, 'ons')))
+    print('PASS: D7 co-sim two stations (auto on and off, 3 seeds): CONFLICT, at most one push episode (%s DCDC on frames, '
+          'switch-ons), none after 2 minutes, the other station never pushes: no ping-pong.'
+          % ', '.join('%d/%d' % o for o in out))
+
+
+DCDC_AIR = 3680  # DCDC directive, 4 argument bytes (L 14); sent with READY high
+
+
+def test_dcdc_sweep():
+    """Closures swept across the station's DCDC reply (3.68 ms, 0.48 ms longer than the 3-byte ACK, sent with READY
+    high; on and off alternately): the station's TX still ends before the probe's second TRIGGERED starts, so at most
+    the first is lost and every closure trips within the 3-byte ACK bound (no late error)."""
+    s = dc_pair(seed=331, auto=False, LEAD_COLD=1300, LEAD_HOT=260, ST_RXQ_S=0)  # aims at plain heartbeats
+    s.run(s.t_boot + DCDC_AT + 1 * S)
+    lat, modes = [], []
+    for off in range(400, 400 + DCDC_AIR + 41, 80):
+        on = pdc(s, 'st') != PD_ON
+        for _ in range(40):  # an on goes out only to a probe that reports READY (10 s after the last switch)
+            if not on or sdc(s, 'bstate') == pl.DCS_READY:
+                break
+            s.runfor(1 * S)
+        assert not on or sdc(s, 'bstate') == pl.DCS_READY, (off, sdc(s, 'bstate'))
+        end = next_ackwin_end(s)
+        s.run(end - 30 * MS)
+        assert s.cmd('dcdc_on' if on else 'dcdc_off') == 0 and s.out_at(s.now()) == FREE
+        tc = end + off
+        s.contact(tc, tc + 50 * MS)
+        s.run(tc + 1 * S)
+        d = dirs(s, since=end, until=end + 1 * MS, ops=[pl.D_DCDC])
+        assert len(d) == 1 and d[0][0].body[2] == int(on) and d[0][0].end - d[0][0].t == DCDC_AIR, (off, d)
+        lat.append(s.first_out(TRIP, tc) - tc)
+        modes.append(on)
+        assert lat[-1] <= HOT_MAX and s.ss('lateErrors') == 0, (off, lat[-1])
+        s.runfor(3 * S)  # the aborted directive is sent again after the release
+        assert (pdc(s, 'st') == PD_ON) == on, (off, pdc(s, 'st'))
+    assert ready_drops(s, s.t_boot + 2 * S) == 0 and not sdc(s, 'failed')
+    report['dcdc_sweep_us'] = dict(max=max(lat), bound=HOT_MAX, n=len(lat))
+    print('PASS: D7 co-sim %d closures swept across a DCDC reply (3.68 ms, READY high; %d on, %d off) trip within %d us '
+          '(bound %d, the 3-byte ACK), no late error; each directive is sent again after the release and takes effect.'
+          % (len(lat), sum(modes), len(modes) - sum(modes), max(lat), HOT_MAX))
+
+
+def test_dcdc_old_peers():
+    """A protocol 4 image (no LINK_P_DCDC): auto on never sends a DCDC frame. A protocol 5 station (Config::dcdc
+    false) with a version 18 remote image: no DCDC frame, READY and the RX quality reports as before."""
+    s = p4_pair(PROBE_PROTO4=1)
+    assert s.cmd('dcdc_auto', 1) == 0
+    s.runfor(90 * S)
+    assert not dcdc_ons(s) and s.ss('proto') == 4 and not sdc(s, 'known') and s.out_at(s.now()) == FREE
+    s = p4_pair(DCDC=1, ST_DCDC_OFF=1)
+    s.cmd('dcdc_auto', 1)
+    s.runfor(90 * S)
+    assert not dcdc_ons(s) and pdc(s, 'st') != PD_ON and s.ss('rxqReports') >= 5 and s.out_at(s.now()) == FREE
+    assert ready_drops(s, s.t_boot + 2 * S) == 0 and s.ss('proto') == 6
+    print('PASS: D7 co-sim older peers: a protocol 4 image is never sent DCDC; a protocol 5 station with a remote image '
+          'sends none, READY steady, RX quality reports as before.')
+
+
 def main():
     test_boot_pairing()
     test_wake_from_sniff()
@@ -2465,6 +2671,14 @@ def main():
     test_service_old_probe_p4()
     test_new_probe_old_station()
     test_link_metrics()
+    test_dcdc_auto()
+    test_dcdc_fault_reset()
+    test_dcdc_station_restart()
+    test_dcdc_sleep_wake()
+    test_dcdc_lossy_downlink()
+    test_dcdc_two_stations()
+    test_dcdc_sweep()
+    test_dcdc_old_peers()
     (ROOT / 'build/tests/link-sim-validation.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 
 

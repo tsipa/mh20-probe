@@ -313,8 +313,62 @@ EXPORT(paramInfo) unsigned paramInfo(unsigned k) {
     case 20: return p.lastSentId; case 21: return link.lastEvent.kind; case 22: return link.lastEvent.state;
     case 23: return link.lastEvent.op; case 24: return link.setupHold(); case 25: return link.paramMatch();
     case 26: return link.desired.block[1]; case 27: return link.idSeeded; case 28: return link.lastEvent.result;
+    case 29: return link.lastEvent.value; case 30: return link.lastEvent.det; case 31: return link.lastEvent.id;
     default: return 0xDEADBEEFu;
   }
+}
+// ---- DC/DC on the probe (protocol 6) -------------------------------------------------------------------
+EXPORT(dcdcCfg) void dcdcCfg(unsigned on) { link.cfg.dcdc = on != 0; }
+EXPORT(dcdcBoot) void dcdcBoot(unsigned n) { link.setDcdcBoot(n); }
+// Indices mirrored in verify_station_link.py (DC).
+EXPORT(dcdcInfo) unsigned dcdcInfo(unsigned k) {
+  const auto &d = link.dcdc;
+  const auto &r = d.rec;
+  const auto &b = link.probe.dcdc;
+  const unsigned v[] = {d.phase, d.id, d.lease, d.keep, d.slept, d.relinkOff, d.leaseOff, d.sessionPushed, d.autoTries,
+                        d.retryTimer, d.restartCheck, d.recInvalid, d.failKind, d.failReason, d.recGeneration, r.probeId, r.id,
+                        r.mode, r.lease, r.outcome, r.reason, r.flags, r.startBoot, r.onS, r.startS, link.probe.dcdcKnown,
+                        b.state, b.wait, b.close, b.refusal, b.attempt, b.flags, b.src, b.left, b.dry, b.on_s, d.autoSlot,
+                        unsigned(link.upUs / 1000000u), link.dcdcFailed(), link.dcdcAuto(), link.dcdcSendable(), d.failSrc,
+                        d.failId, d.failOnS, d.onS, d.wasOnInWindow, d.evidenceKey, d.boot};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
+}
+// The record as the sketch stores it (24 bytes into lineBuf), and restored from it at boot (setDcdcRecord: valid?).
+EXPORT(dcdcBlob) unsigned dcdcBlob() {
+  const uint8_t *p = reinterpret_cast<const uint8_t *>(&link.dcdc.rec);
+  for (unsigned i = 0; i < sizeof(StationLink::DcdcRecord); ++i) lineBuf[i] = p[i];
+  return sizeof(StationLink::DcdcRecord);
+}
+EXPORT(dcdcLoad) unsigned dcdcLoad(unsigned n) {
+  if (n != sizeof(StationLink::DcdcRecord)) return 2;  // station.ino checks getBytesLength() the same way
+  StationLink::DcdcRecord r;
+  uint8_t *p = reinterpret_cast<uint8_t *>(&r);
+  for (unsigned i = 0; i < n; ++i) p[i] = lineBuf[i];
+  return link.setDcdcRecord(r);
+}
+// link_append_dcdc() on the frame in rxBuf; returns the new size.
+EXPORT(appendDcdc) unsigned appendDcdc(unsigned state, unsigned wait, unsigned close, unsigned refusal, unsigned attempt,
+                                       unsigned flags, unsigned src, unsigned left, unsigned dry, unsigned onS) {
+  link_dcdc_t d;
+  d.state = uint8_t(state); d.wait = uint8_t(wait); d.close = uint8_t(close); d.refusal = uint8_t(refusal);
+  d.attempt = uint8_t(attempt); d.flags = uint8_t(flags); d.src = uint8_t(src); d.left = uint8_t(left); d.dry = dry != 0;
+  d.on_s = uint16_t(onS);
+  return unsigned(link_append_dcdc(rxBuf, &d));
+}
+// link_decode() of rxBuf[0..n): k 0 ok | has_tail << 1 | has_rxq << 2 | has_dcdc << 3; 1..10 the DC/DC block (state,
+// wait, close, refusal, attempt, flags, src, left, dry, on_s); 11 the RX quality block's layout, 12 its win.
+static link_msg_t dec6;
+static bool dec6Ok;
+EXPORT(decodeDcdc) unsigned decodeDcdc(unsigned n, unsigned k) {
+  if (k == 0) {
+    dec6Ok = link_decode(rxBuf, n, &dec6);
+    return unsigned(dec6Ok) | unsigned(dec6Ok && dec6.has_tail) << 1 | unsigned(dec6Ok && dec6.has_rxq) << 2 |
+           unsigned(dec6Ok && dec6.has_dcdc) << 3;
+  }
+  const auto &d = dec6.dcdc;
+  const unsigned v[] = {0, d.state, d.wait, d.close, d.refusal, d.attempt, d.flags, d.src, d.left, d.dry, d.on_s, dec6.rxq.layout,
+                        dec6.rxq.win};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
 }
 // The desired set as the sketch stores it (28 bytes into lineBuf), and restored from it at boot.
 EXPORT(desiredBlob) unsigned desiredBlob() {
@@ -331,11 +385,13 @@ EXPORT(desiredLoad) unsigned desiredLoad(unsigned n) {
   return d.valid();
 }
 EXPORT(desiredValue) unsigned desiredValue(unsigned i) { return link.desired.value(i); }
-// op 3 RESET, 4 AWAKE, 5 SIM. k: 0 state, 1 id, 2 tries, 3 result, 4 det, 5 arg, 6 untilUs, 7 issuedUs, 8 stamped.
+// op 3 RESET, 4 AWAKE, 5 SIM, 6 DCDC. k: 0 state, 1 id, 2 tries, 3 result, 4 det, 5 arg, 6 untilUs, 7 issuedUs, 8 stamped,
+// 9 args (LE), 10 nargs.
 EXPORT(slotInfo) unsigned slotInfo(unsigned op, unsigned k) {
-  if (op < LINK_D_RESET || op > LINK_D_SIM) return 0xDEADBEEFu;
+  if (op < LINK_D_RESET || op > LINK_D_DCDC) return 0xDEADBEEFu;
   const auto &s = link.slot[op - LINK_D_RESET];
-  const unsigned v[] = {s.state, s.id, s.tries, s.result, s.det, s.arg, s.untilUs, s.issuedUs, s.stamped};
+  const unsigned v[] = {s.state, s.id, s.tries, s.result, s.det, s.arg, s.untilUs, s.issuedUs, s.stamped,
+                        unsigned(s.args[0] | s.args[1] << 8 | s.args[2] << 16 | unsigned(s.args[3]) << 24), s.nargs};
   return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
 }
 EXPORT(setupReason) unsigned setupReason() { return link.setupReason(); }
@@ -383,7 +439,8 @@ EXPORT(text) unsigned text() { return unsigned(reinterpret_cast<uintptr_t>(textB
 // returns the length. kind: 0 json() (the /status fragment), 1 table() (`probe config`), 2
 // eventLine(), 3 statusLine(), 4 configReply() to the line of the last parse2(9) after
 // Link::apply() returned a (b = saved), 5 directiveReply() to it (result a), 6 configError() of it,
-// 7 the formatter alone: snprintf("[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2, "xyz", -7, 'q').
+// 7 the formatter alone: snprintf("[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2, "xyz", -7, 'q'),
+// 8 dcdcShow() (`probe dcdc`), 9 dcdcReply() to the last parse2(9) (result a, b = saved), 10 dcdcStatusLine().
 EXPORT(paramText) unsigned paramText(unsigned kind, unsigned now, unsigned a, unsigned b, unsigned size) {
   ProbeParamText::Out o(textBuf, size && size <= sizeof textBuf ? size : sizeof textBuf);
   const auto r = StationLink::Result(a);
@@ -397,6 +454,9 @@ EXPORT(paramText) unsigned paramText(unsigned kind, unsigned now, unsigned a, un
     case 6: ProbeParamText::configError(o, parsed2); break;
     case 7: return unsigned(snprintf(textBuf, size ? size : sizeof textBuf, "[%5u|%-4s|%04X|%.*s|%ld|%c%%]", a, "ab", b, 2,
                                      "xyz", -7l, 'q'));
+    case 8: ProbeParamText::dcdcShow(o, link); break;
+    case 9: ProbeParamText::dcdcReply(o, link, parsed2.cmd, parsed2.arg, r, b != 0); break;
+    case 10: ProbeParamText::dcdcStatusLine(o, link); break;
     default: return 0xDEADBEEFu;
   }
   return unsigned(o.len);

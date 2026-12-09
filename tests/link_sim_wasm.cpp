@@ -119,17 +119,23 @@ enum Param {
   P_DOWN_BAD,                       // a station frame reaching the probe: sync found, CRC bad (x / 65536)
   P_PROBE_PROTO4,                   // 1: the probe behaves like a protocol 4 image (no RX quality block)
   P_ST_RXQ_S,                       // the station's RX quality poll period in s (0: a protocol 4 station)
+  // Protocol 6 (station-commanded DC/DC):
+  P_DCDC,                           // 1: the probe image has the remote DC/DC controller (the model below)
+  P_DCDC_AT_S,                      // its earliest switch-on, s of uptime
+  P_DCDC_FAULT,                     // 1: reset (VDDR loss, SRAM kept) P_DCDC_FAULT_MS after on; 2: vdds revert; 3: rf revert
+  P_DCDC_FAULT_MS,
+  P_ST_DCDC_OFF,                    // 1: the station behaves like protocol 5 (Config::dcdc false)
   P_COUNT
 };
 uint32_t param[P_COUNT];
 
 enum Node : uint8_t { PROBE = 0, STATION = 1, INTF = 2, STATION2 = 3 };
 enum EvType : uint8_t { E_PROBE, E_PROBE_CONTACT, E_PROBE_BOOT, E_EDGE, E_SYNC, E_FRAME_END, E_TX_END, E_ST_FEED,
-                        E_ST_POLL, E_INTF, E_ST_LOOP, E_PROBE_CRASH, E_ST2_FEED, E_ST2_TX_END };
+                        E_ST_POLL, E_INTF, E_ST_LOOP, E_PROBE_CRASH, E_ST2_FEED, E_ST2_TX_END, E_DCDC_FAULT };
 enum ProbeEnd : uint32_t { PK_WAKE, PK_TX_END, PK_WIN_END };
 // Log records, layout mirrored in verify_link_sim.py (REC).
 enum RecKind : uint32_t { R_TX = 1, R_RX, R_OUT, R_MODE, R_BOOT, R_REBOOT, R_EDGE, R_OTA, R_PAIR, R_POWER, R_CUT,
-                         R_SVC, R_LED, R_TAIL };
+                         R_SVC, R_LED, R_TAIL, R_DCDC };
 struct Rec { uint64_t t; uint32_t kind, a, b, c; uint8_t d[8]; };
 static_assert(sizeof(Rec) == 32, "Rec layout is mirrored in verify_link_sim.py");
 
@@ -282,6 +288,129 @@ int f_program(void *, uint32_t addr, const uint8_t *d, uint32_t n) {
 uint16_t f_battery(void *) { return 3000; }
 void f_reboot(void *) { P.reboot_req = true; }
 
+// ---- Probe: the remote DC/DC controller (P_DCDC), the hook contract of app/main.c ---------------------------
+// The gate at every boot (default deny: an attempt left open, a reset source other than power-on, pin/watchdog
+// or system reset, a failure record), RAM journal words that survive resets but not a power-on, the DCDC
+// directive (off applied in every state; on taken only armed, from P_DCDC_AT_S, 10 s after a switch, not a trial,
+// with the core idle), the switch at the next quiet reply step (a SLEEP action), the reverts (lease, 5 s without
+// a reply, sniff unless keep) and the faults (P_DCDC_FAULT), the DC/DC block and its reports.
+enum PdState : uint8_t { PD_ARMED, PD_REQ, PD_ON, PD_REFUSED };
+struct ProbeDcdc {
+  uint8_t st, att, req_id, req_keep, close, refusal, src, bflags;  // bflags: OPEN_AT_BOOT | REC of this boot
+  uint16_t lease, req_lease, last_on_s;
+  bool keep, switched;
+  T step_t, boot_t, on_t, lease_t, req_t, switch_t, reply_t, rep_t;
+  uint16_t replies;
+  bool jnl_open, jnl_rec;   // the journal words: an attempt open, a failure record (kept across resets)
+  uint8_t jnl_rec_ref;
+  uint32_t major, minor, gen;
+  uint32_t ons, offs, refusals, crashes, dirs;
+} PD;
+uint64_t pd_at_us() { return (uint64_t)param[P_DCDC_AT_S] * 1000000u; }
+uint8_t pd_wait(T t) {
+  if (t - PD.boot_t < pd_at_us()) return LINK_DCW_UPTIME;
+  if (probe_trial(&P.core)) return LINK_DCW_TRIAL;
+  const probe_mode_t m = probe_mode(&P.core);
+  if (m != PROBE_MODE_ACTIVE && m != PROBE_MODE_OTA) return LINK_DCW_MODE;
+  if (m == PROBE_MODE_OTA) return LINK_DCW_OTA;
+  if (PD.switched && t - PD.switch_t < 10000000u) return LINK_DCW_GAP;
+  return 0u;
+}
+void pd_close(T t, uint8_t why) {
+  const bool fail = why == LINK_DCO_VDDS || why == LINK_DCO_RF;
+  PD.close = why; PD.last_on_s = (uint16_t)((t - PD.on_t) / 1000000u); PD.jnl_open = false;
+  PD.switch_t = t; PD.switched = true; ++PD.offs;
+  if (fail) { PD.st = PD_REFUSED; PD.refusal = why == LINK_DCO_VDDS ? LINK_DCR_VDDS : LINK_DCR_RF; PD.jnl_rec = true; PD.jnl_rec_ref = PD.refusal; }
+  else PD.st = PD_ARMED;
+}
+void pd_on(T t) {
+  PD.st = PD_ON; PD.att = PD.req_id; PD.lease = PD.req_lease; PD.keep = PD.req_keep != 0;
+  PD.on_t = PD.lease_t = PD.switch_t = t; PD.switched = true; PD.jnl_open = true; ++PD.ons;
+  if (param[P_DCDC_FAULT]) push(t + (T)param[P_DCDC_FAULT_MS] * 1000u, E_DCDC_FAULT, ++PD.gen, P.boot_gen);
+}
+uint8_t pd_dcdc(void *, uint8_t id, const uint8_t *a, uint8_t n, uint8_t busy, uint8_t *det) {
+  const T t = PD.step_t;
+  const uint8_t mode = a[0];
+  const uint16_t lease = n >= 3u ? link_get16(a + 1) : 0u;
+  const uint8_t flags = n >= 4u ? a[3] : 0u;
+  ++PD.dirs;
+  *det = 0;
+  if (mode > 1u) return LINK_DR_RANGE;
+  if (mode == 0u) {
+    if (PD.st == PD_ON) pd_close(t, LINK_DCO_STATION);
+    else if (PD.st == PD_REQ) PD.st = PD_ARMED;
+    return LINK_DR_APPLIED;
+  }
+  if (n < LINK_DCDC_ARGS) return LINK_DR_FORMAT;
+  if (lease > LINK_DCDC_LEASE_MAX_S) { *det = 1; return LINK_DR_RANGE; }
+  if (flags & ~LINK_DCDC_F_KEEP) { *det = 3; return LINK_DR_RANGE; }
+  if (PD.st == PD_REFUSED) { *det = PD.refusal; ++PD.refusals; return LINK_DR_REFUSED; }
+  if (busy) { *det = busy; return LINK_DR_BUSY; }
+  if (PD.st == PD_ON) { PD.att = id; PD.lease = lease; PD.keep = flags & 1u; PD.lease_t = t; return LINK_DR_ACCEPTED; }
+  if (PD.st != PD_REQ && (*det = pd_wait(t)) != 0u) return LINK_DR_BUSY;
+  PD.st = PD_REQ; PD.req_id = id; PD.req_lease = lease; PD.req_keep = flags & 1u; PD.req_t = t;
+  return LINK_DR_ACCEPTED;
+}
+void pd_block(void *, link_dcdc_t *d) {
+  const T t = PD.step_t;
+  memset(d, 0, sizeof *d);
+  d->close = PD.close; d->attempt = PD.att; d->flags = PD.bflags; d->on_s = PD.last_on_s;
+  const T at = PD.boot_t + pd_at_us();
+  if (t < at) { const T l = (at - t + 999999u) / 1000000u; d->left = l > 255u ? 255u : (uint8_t)l; }
+  switch (PD.st) {
+    case PD_REFUSED: d->state = LINK_DCS_REFUSED; d->refusal = PD.refusal; d->src = PD.src; break;
+    case PD_ON:
+      d->state = LINK_DCS_ON; d->flags |= (PD.keep ? LINK_DCB_KEEP : 0u) | (PD.lease ? LINK_DCB_LEASE : 0u);
+      d->on_s = (uint16_t)((t - PD.on_t) / 1000000u);
+      break;
+    case PD_REQ: d->state = LINK_DCS_PENDING; d->attempt = PD.req_id; break;
+    default: d->wait = pd_wait(t); d->state = d->wait ? LINK_DCS_WAIT : LINK_DCS_READY; break;
+  }
+}
+// After every core step (main.c dcdc_poll()): replies, the reverts while on, the switch of an accepted on at a
+// quiet reply step (or its lapse after 2 s), the block report (at once for the state class, the close, the
+// refusal and the attempt; at most every 10 s for a WAIT/READY flip).
+void pd_poll(T t, const probe_action_t *a) {
+  if (!param[P_DCDC] || !P.alive) return;
+  const uint16_t ok = probe_rxq(&P.core)->ok;
+  const bool reply = ok != PD.replies;
+  PD.replies = ok;
+  if (reply) PD.reply_t = t;
+  const probe_mode_t m = probe_mode(&P.core);
+  if (PD.st == PD_ON) {
+    T from = PD.reply_t > PD.on_t ? PD.reply_t : PD.on_t;
+    if (m == PROBE_MODE_SNIFF && !PD.keep) pd_close(t, LINK_DCO_SNIFF);
+    else if (m != PROBE_MODE_SNIFF && t - from >= 5000000u) pd_close(t, LINK_DCO_LINK);
+    else if (PD.lease && t - PD.lease_t >= (T)PD.lease * 1000000u) pd_close(t, LINK_DCO_LEASE);
+  } else if (PD.st == PD_REQ) {
+    if (t - PD.req_t >= 2000000u) PD.st = PD_ARMED;
+    else if (reply && a->kind == PROBE_ACT_SLEEP && !pd_wait(t)) pd_on(t);
+  }
+  link_dcdc_t d;
+  PD.step_t = t;
+  pd_block(nullptr, &d);
+  const uint32_t major = (d.state == LINK_DCS_READY ? LINK_DCS_WAIT : d.state) | (uint32_t)d.close << 4 | (uint32_t)d.refusal << 8 |
+                         (uint32_t)d.attempt << 12;
+  const uint32_t minor = d.state | (uint32_t)d.wait << 4;
+  if (major == PD.major && (minor == PD.minor || (PD.rep_t && t - PD.rep_t < 10000000u))) return;
+  PD.major = major; PD.minor = minor; PD.rep_t = t;
+  probe_report(&P.core);
+}
+// The boot gate (main.c dcdc_boot()): power-on 0, pin/watchdog 1 and system reset 6 pass unless an attempt was
+// left open or a failure record is there; anything else refuses (and writes the record).
+void pd_boot(T t, uint8_t reason) {
+  PD.st = PD_ARMED; PD.att = PD.close = PD.refusal = PD.src = PD.bflags = 0; PD.last_on_s = 0; PD.switched = false;
+  PD.boot_t = PD.reply_t = t; PD.replies = 0; PD.major = PD.minor = 0xFFFFFFFFu; PD.rep_t = 0;
+  const bool src_ok = reason == 0u || reason == 1u || reason == 6u;
+  if (!src_ok || PD.jnl_open) {
+    PD.st = PD_REFUSED; PD.refusal = !src_ok ? LINK_DCR_SRC : LINK_DCR_OPEN; PD.src = reason;
+    if (PD.jnl_open) PD.bflags |= LINK_DCB_OPEN_AT_BOOT;
+    PD.jnl_open = false; PD.jnl_rec = true; PD.jnl_rec_ref = PD.refusal;
+  } else if (PD.jnl_rec) {
+    PD.st = PD_REFUSED; PD.refusal = PD.jnl_rec_ref; PD.bflags |= LINK_DCB_REC;
+  }
+}
+
 void probe_log_mode(T t) {
   const uint8_t mode = (uint8_t)probe_mode(&P.core);
   const uint8_t fl = (uint8_t)(probe_linked(&P.core) | probe_trial(&P.core) << 1);
@@ -321,8 +450,10 @@ void probe_event(T t, probe_ev_kind_t kind, bool frame) {
   }
   probe_radio_idle();
   P.busy = 0;
+  PD.step_t = t;  // the DC/DC hooks inside the step
   const probe_action_t *a = probe_step(&P.core, &ev);
   probe_log_mode(t);
+  pd_poll(t, a);
   // P_PROBE_RESET_WITH_CFG: a station set that makes the probe reset a while after it took effect.
   const uint16_t id = probe_cfg_id(&P.core);
   if (param[P_PROBE_RESET_WITH_CFG] && id && id != P.cfg_seen)
@@ -390,7 +521,7 @@ void probe_start(T t0, const probe_action_t *a) {
       if (min_body && f[0] >= tailed) {
         f[0] = (uint8_t)tailed;
         n = f[0] + 1u;
-        f[1 + LINK_HEADER_LEN + min_body + 4] &= (uint8_t)~LINK_P_RXQ;
+        f[1 + LINK_HEADER_LEN + min_body + 4] &= (uint8_t)~(LINK_P_RXQ | LINK_P_DCDC);
       }
       if (f[1] == LINK_T_HELLO && n > 17u) f[17] = 4u;
       const uint16_t crc = link_crc16(f, f[0] - 1u);
@@ -447,6 +578,9 @@ void probe_boot(T t) {
   }
   P.plat.ctx = nullptr; P.plat.flash = flash; P.plat.flash_erase = f_erase; P.plat.flash_program = f_program;
   P.plat.battery_mv = f_battery; P.plat.reboot = f_reboot;
+  P.plat.dcdc = param[P_DCDC] ? pd_dcdc : nullptr;
+  P.plat.dcdc_block = param[P_DCDC] ? pd_block : nullptr;
+  if (param[P_DCDC]) pd_boot(t, P.next_reason);
   probe_init(&P.core, &P.cfg, &P.plat, &P.ident);
   P.alive = true; P.radio_off = true; P.edge_seen = P.edge_at_arm = false; P.last_mode = 0xFF;
   probe_radio_idle();
@@ -467,6 +601,7 @@ void probe_power(T t, bool on) {
   if (P.powered) return;
   P.powered = true;
   P.next_reason = 0;  // RSTSRC_PWR_ON
+  PD.jnl_open = PD.jnl_rec = false;  // a battery pull loses SRAM: a cold journal
   push(t + param[P_BOOT_US], E_PROBE_BOOT, ++P.boot_gen);
 }
 
@@ -521,6 +656,9 @@ struct StationSim {
   StationLink::DesiredConfig nvs_cfg;  // NVS "probe-cfg"/"desired", written on operator changes
   uint32_t saved_cfg;                  // link.cfgGeneration already written
   uint32_t muted;                      // P_ST_MUTE: transmissions lost
+  StationLink::DcdcRecord nvs_dcdc;    // NVS "probe-dcdc"/"last" (written at every change here) and "boots"
+  bool nvs_dcdc_set;
+  uint32_t saved_dcdc, boots;
 } S;
 // Second paired station (P_ST2): only the link logic and a radio that hears the probe.
 struct Station2Sim {
@@ -557,6 +695,10 @@ void station_after(T t) {
   if (S.link.pairGeneration != S.saved_gen) {
     S.saved_gen = S.link.pairGeneration; S.nvs_paired = S.link.paired; S.nvs_id = S.link.pairedId;
     rec(t, R_PAIR, S.nvs_paired, S.nvs_id);
+  }
+  // The DC/DC record: station.ino writes it while READY is low (or at once for a command); here at every change.
+  if (S.link.dcdc.recGeneration != S.saved_dcdc) {
+    S.saved_dcdc = S.link.dcdc.recGeneration; S.nvs_dcdc = S.link.dcdc.rec; S.nvs_dcdc_set = true;
   }
 }
 
@@ -658,10 +800,14 @@ void station_power(T t, bool on) {
   StationLink::Config lc;
   lc.directives = !param[P_ST_OLD];
   lc.rxqPeriodUs = param[P_ST_OLD] ? 0u : param[P_ST_RXQ_S] * 1000000u;  // a protocol 3 station never asks
+  lc.dcdc = !param[P_ST_DCDC_OFF];  // a protocol 5 station: no DC/DC
   S.link.begin(lc);
   S.link.setPairing(S.nvs_paired, S.nvs_id);
   S.link.setDesired(S.nvs_cfg);  // loadLinkSettings(): the desired set from NVS
   S.saved_cfg = S.link.cfgGeneration;
+  S.link.setDcdcBoot(++S.boots);  // ... the boot counter and the DC/DC record
+  if (S.nvs_dcdc_set) S.link.setDcdcRecord(S.nvs_dcdc);
+  S.saved_dcdc = S.link.dcdc.recGeneration;
   if (S.nvs_latency) S.link.setLatency(true, S.nvs_latency);
   if (bundle_ok) S.link.setBundle(bundle_mem, binfo);
   S.saved_gen = S.link.pairGeneration;
@@ -698,6 +844,10 @@ uint32_t transmit(uint8_t from, T start, const uint8_t *f, uint32_t n) {
   const uint32_t min_body = f[1] == LINK_T_HELLO ? LINK_BODY_HELLO : f[1] == LINK_T_HEARTBEAT ? LINK_BODY_HEARTBEAT : 0u;
   if (from == PROBE && min_body && x.len >= 1u + LINK_HEADER_LEN + min_body + LINK_TAIL_LEN + LINK_CRC_LEN)
     rec(start, R_TAIL, id, 0, 0, x.f + 1 + LINK_HEADER_LEN + min_body);
+  // ... and its DC/DC block (protocol 6, the last 8 body bytes of a frame whose tail carries LINK_P_DCDC).
+  if (from == PROBE && min_body && x.len >= 1u + LINK_HEADER_LEN + min_body + LINK_TAIL_LEN + LINK_DCDC_BLOCK_LEN + LINK_CRC_LEN &&
+      (x.f[1 + LINK_HEADER_LEN + min_body + 4] & LINK_P_DCDC))
+    rec(start, R_DCDC, id, 0, 0, x.f + x.len - LINK_CRC_LEN - LINK_DCDC_BLOCK_LEN);
   return id;
 }
 
@@ -877,6 +1027,20 @@ void handle(const Event &e) {
     case E_ST2_TX_END:
       if (S2.tx == (int64_t)e.a) { S2.tx = -1; S2.transmitting = false; S2.link.txDone(slocal(t)); }
       return;
+    case E_DCDC_FAULT:  // P_DCDC_FAULT while on: 1 the converter collapses VDDR (a reset, reason 4, SRAM kept)
+      if (e.a != PD.gen || e.b != P.boot_gen || !P.alive || PD.st != PD_ON) return;
+      if (param[P_DCDC_FAULT] == 1u) {
+        if (P.tx >= 0) { Tx &x = tx_of((uint32_t)P.tx); if (x.cut > t) { x.cut = t; rec(t, R_CUT, (uint32_t)P.tx); } }
+        P.alive = false; P.tx = -1; ++P.gen; ++PD.crashes;
+        P.next_reason = 4;  // RSTSRC_VDDR_LOSS
+        probe_radio_idle();
+        rec(t, R_REBOOT, 4);
+        probe_led(t, false);
+        push(t + param[P_BOOT_US], E_PROBE_BOOT, ++P.boot_gen);
+      } else {
+        pd_close(t, param[P_DCDC_FAULT] == 2u ? LINK_DCO_VDDS : LINK_DCO_RF);
+      }
+      return;
     case E_INTF: {
       if (!param[P_INTF_PERIOD]) return;
       uint8_t f[LINK_FRAME_MAX];
@@ -904,6 +1068,7 @@ void reset() {
   param[P_ST_CAL_LINKED] = (uint32_t)Cc1101::CAL_LINKED_US; param[P_ST_CAL_DEFER] = Cc1101::CAL_DEFER_US;
   param[P_ST_LOOP] = 1000;  // loop(): a pass plus delay(1)
   param[P_ST_RXQ_S] = 10;   // Config::rxqPeriodUs: the station asks a protocol 5 probe every 10 s
+  param[P_DCDC_AT_S] = 20;  // the remote DC/DC model's earliest switch-on (shortened from 180 s)
   memset(&P, 0, sizeof P);
   P.tx = P.rx_lock = -1;
   hello_default_us = 0;
@@ -914,6 +1079,8 @@ void reset() {
   S.svc = StationService::Policy(); S.svc_log = ~0u; S.requests = 0;
   S.link.begin();
   S.nvs_cfg = StationLink::DesiredConfig(); S.saved_cfg = 0; S.muted = 0;
+  S.nvs_dcdc = StationLink::DcdcRecord(); S.nvs_dcdc_set = false; S.saved_dcdc = S.boots = 0;
+  memset(&PD, 0, sizeof PD);
   S2.link.begin(); S2.tx = S2.rx_lock = -1; S2.transmitting = S2.rx_bad = false;
   memset(flash, 0xFF, sizeof flash);
   bundle_ok = false;
@@ -1126,5 +1293,25 @@ unsigned station_stat(unsigned k) {
     case 103: return S.link.lastRelink.restarted;
     default: return 0xDEADBEEFu;
   }
+}
+// Protocol 6. The probe's DC/DC model (indices mirrored in verify_link_sim.py PDC): 0 state (PD_*), 1 attempt, 2 close,
+// 3 refusal, 4 src, 5 switch-ons (all boots), 6 closes, 7 refusals answered, 8 fault resets, 9 DCDC directives
+// taken, 10 journal open, 11 failure record, 12 block flags of the boot.
+EXPORT(probe_dcdc) unsigned probe_dcdc(unsigned k) {
+  const unsigned v[] = {PD.st, PD.att, PD.close, PD.refusal, PD.src, PD.ons, PD.offs, PD.refusals, PD.crashes, PD.dirs,
+                        PD.jnl_open, PD.jnl_rec, PD.bflags};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
+}
+// The station's DC/DC (SDC): 0 phase, 1 id, 2 failed, 3 auto, 4 the record's outcome, 5 its id, 6 the mark's kind,
+// 7 the DCDC slot's state, 8 its arg (mode), 9 sessionPushed, 10 autoTries, 11 the block known, 12 its state,
+// 13 the record in NVS: valid (set), 14 its outcome, 15 the boots counted, 16 second station: DCDC slot state,
+// 17 second station: failed, 18 the probe's block close as the station saw it, 19 restartCheck.
+EXPORT(station_dcdc) unsigned station_dcdc(unsigned k) {
+  const auto &d = S.link.dcdc;
+  const unsigned v[] = {d.phase, d.id, S.link.dcdcFailed(), S.link.dcdcAuto(), d.rec.outcome, d.rec.id, (unsigned)(d.rec.reason >> 4),
+                        S.link.slot[StationLink::SLOT_DCDC].state, S.link.slot[StationLink::SLOT_DCDC].arg, d.sessionPushed,
+                        d.autoTries, S.link.probe.dcdcKnown, S.link.probe.dcdc.state, S.nvs_dcdc_set, S.nvs_dcdc.outcome, S.boots,
+                        S2.link.slot[StationLink::SLOT_DCDC].state, S2.link.dcdcFailed(), S.link.probe.dcdc.close, d.restartCheck};
+  return k < sizeof v / sizeof v[0] ? v[k] : 0xDEADBEEFu;
 }
 }

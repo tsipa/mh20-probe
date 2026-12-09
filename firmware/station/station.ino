@@ -151,6 +151,10 @@ constexpr uint32_t TOUCH_SAVE_MS = 600000;  // automatic writes at most every 10
 // millis() of the last try (a failed write is retried by loop() while READY is low anyway).
 uint32_t savedCfgGeneration = 0, cfgSavedAtMs = 0, seenEventGeneration = 0;
 constexpr uint32_t CFG_RETRY_MS = 10000;
+// The probe's DC/DC record in NVS (Link::dcdc.rec, one 24-byte blob "probe-dcdc"/"last"): generation last
+// written, millis() of the last try. Operator commands write at once; attempts, outcomes and failure marks are
+// written by loop() while READY is low anyway, at most every CFG_RETRY_MS.
+uint32_t savedDcdcGeneration = 0, dcdcSavedAtMs = 0;
 bool serviceShown = false;  // service mode reported to the probe (LINK_R_SERVICE)
 uint16_t framesPerSecond = 0;
 // Link metrics (LinkStatsText.h): loop() closes a window every LINK_WINDOW_MS (the link's and the
@@ -330,7 +334,51 @@ void loadLinkSettings() {
   }
   probeLink.setDesired(desired);
   savedCfgGeneration = probeLink.cfgGeneration;
+  // The probe's DC/DC record (StationLink::DcdcRecord) and the station's boot counter: counted once per boot,
+  // here in setup() while the outputs are still LOW.
+  StationLink::DcdcRecord rec;
+  bool recStored = false, recPresent = false;
+  uint32_t boots = 0;
+  if (prefs.begin("probe-dcdc", true)) {
+    boots = prefs.getUInt("boots", 0);
+    recPresent = prefs.getBytesLength("last") != 0;
+    recStored = prefs.getBytesLength("last") == sizeof(rec) && prefs.getBytes("last", &rec, sizeof(rec)) == sizeof(rec);
+    prefs.end();
+  }
+  ++boots;
+  beginFlashWrite();
+  if (prefs.begin("probe-dcdc", false)) {
+    prefs.putUInt("boots", boots);
+    prefs.end();
+  }
+  endFlashWrite();
+  probeLink.setDcdcBoot(boots);
+  // setDcdcRecord() takes an invalid blob as a fresh record (auto off, no mark).
+  if (!(recStored && probeLink.setDcdcRecord(rec)) && recPresent)
+    Serial.println("Saved probe DC/DC record invalid or from another version: DC/DC auto off, no failure mark.");
+  savedDcdcGeneration = probeLink.dcdc.recGeneration;
   seenEventGeneration = probeLink.eventGeneration;
+}
+
+// Writes the probe's DC/DC record (one fixed-size blob, rewritten in place) with the outputs held LOW
+// (beginFlashWrite). Callers: `probe dcdc on|off|rearm|auto`, and loop() while READY is low anyway.
+bool storeDcdc() {
+  StationLink::DcdcRecord r;
+  uint32_t generation;
+  portENTER_CRITICAL(&linkLock);
+  r = probeLink.dcdc.rec; generation = probeLink.dcdc.recGeneration;
+  portEXIT_CRITICAL(&linkLock);
+  dcdcSavedAtMs = millis();
+  beginFlashWrite();
+  Preferences prefs;
+  bool ok = prefs.begin("probe-dcdc", false);
+  if (ok) {
+    ok = prefs.putBytes("last", &r, sizeof(r)) == sizeof(r);
+    prefs.end();
+  }
+  endFlashWrite();
+  if (ok) savedDcdcGeneration = generation;
+  return ok;
 }
 
 // Writes the touch statistics (one fixed-size blob, rewritten in place) with the outputs held
@@ -524,8 +572,8 @@ String statusJson() {
   bool radioAlive;
   snapshot(st, now, radioAlive);
   const bool result = st.otaState >= StationLink::OTA_DONE && st.otaStatus != StationLink::OTA_ST_NONE;
-  // Remote parameters and directives (setup, params, directives, checkins, oneWay).
-  static char params[2048];
+  // Remote parameters and directives (setup, params, directives, checkins, oneWay, dcdc).
+  static char params[2560];
   ProbeParamText::Out p(params, sizeof(params));
   ProbeParamText::json(p, st, now);
   // Link metrics of the last minute, totals, the probe's last RX quality report, the last loss.
@@ -623,6 +671,9 @@ void printProbeStatus() {
   ProbeParamText::Out o(line, sizeof(line));
   ProbeParamText::statusLine(o, st, now);
   Serial.println(line);
+  ProbeParamText::Out d(line, sizeof(line));  // the probe's DC/DC (protocol 6)
+  ProbeParamText::dcdcStatusLine(d, st);
+  Serial.println(line);
   // Link metrics (LinkStatsText.h): the last minute, totals, the probe's last report, loss, relink.
   static char metrics[1536];
   ProbeParamText::Out m(metrics, sizeof(metrics));
@@ -671,10 +722,30 @@ bool probeExtraCommand(const char *line, String &out) {
       ProbeParamText::directiveReply(o, st, p.cmd, p.arg, r);
       break;
     }
+    case StationLink::CMD_DCDC_SHOW:
+      snapshot(st, now, radioAlive);
+      ProbeParamText::dcdcShow(o, st);
+      break;
+    case StationLink::CMD_DCDC_ON: case StationLink::CMD_DCDC_OFF: case StationLink::CMD_DCDC_REARM:
+    case StationLink::CMD_DCDC_AUTO: {
+      StationLink::Result r;
+      uint32_t generation;
+      portENTER_CRITICAL(&linkLock);
+      r = probeLink.apply(p.cmd, p.arg);
+      generation = probeLink.dcdc.recGeneration;
+      portEXIT_CRITICAL(&linkLock);
+      kickRadio();
+      // An operator change of the record (auto, the mark) is written at once (READY dips for the write).
+      const bool saved = generation == savedDcdcGeneration || storeDcdc();
+      snapshot(st, now, radioAlive);
+      ProbeParamText::dcdcReply(o, st, p.cmd, p.arg, r, saved);
+      break;
+    }
     case StationLink::CMD_INVALID:
       if (!strncmp(line, "probe awake", 11)) o.add("probe awake <1-1800 s> (rounded up to 10 s) | probe awake off");
       else if (!strncmp(line, "probe sim", 9)) o.add("probe sim <0-253> | probe sim on | probe sim off");
       else if (!strncmp(line, "probe config", 12)) o.add("probe config | probe config set <name> <value> | probe config default [<name>] | probe config retry");
+      else if (!strncmp(line, "probe dcdc", 10)) o.add("%s", ProbeParamText::dcdcUsage());
       else return false;
       break;
     default:
@@ -697,6 +768,7 @@ bool probeCommand(const char *line) {
     Serial.println("probe stats save | probe stats reset | probe rxq");
     Serial.println("probe config | probe config set <name> <value> | probe config default [<name>] | probe config retry");
     Serial.println("probe reset | probe awake <1-1800 s>|off | probe sim <n>|on|off");
+    Serial.println(ProbeParamText::dcdcUsage());
     return true;
   }
   if (c == StationLink::CMD_STATUS) { printProbeStatus(); return true; }
@@ -897,6 +969,10 @@ void loop() {
   // while READY is low anyway and at most every CFG_RETRY_MS.
   if (st.cfgGeneration != savedCfgGeneration && !st.ready(now) && millis() - cfgSavedAtMs >= CFG_RETRY_MS && !storeDesired())
     Serial.println("Could not save the probe parameters; the new value applies until the station restarts.");
+  // The probe's DC/DC record (attempt starts, outcomes, failure marks): on its own only while READY is low anyway,
+  // at most every CFG_RETRY_MS; a mark that comes with READY high is held in RAM until then (no push meanwhile).
+  if (st.dcdc.recGeneration != savedDcdcGeneration && !st.ready(now) && millis() - dcdcSavedAtMs >= CFG_RETRY_MS && !storeDcdc())
+    Serial.println("Could not save the probe DC/DC record.");
   // Parameter and directive events (StationLink::Link::lastEvent; several in one pass: the last one).
   if (st.eventGeneration != seenEventGeneration) {
     seenEventGeneration = st.eventGeneration;

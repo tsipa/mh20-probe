@@ -137,7 +137,10 @@ HOST_EXPORT(rxq_preload) void h_rxq_preload(uint32_t n, int32_t dbm, uint32_t ga
 /* DC/DC controller (BOARD_DCDC_RUNTIME): 0 state (DCDC_ST_*), 1 the boot's refusal (DCDC_REF_*; 0x10 | the
    record's reason when refused by the failure record), 2 the close reason in dcdc[0], 3 time on in this boot (ms,
    the running attempt included), 4 the journal's dcdc[0], 5 dcdc[1], 6 dcdc_fp(), 7 the reset source the gate
-   used, 8 station replies (the core's count). 0xFFFFFFFF without the controller. */
+   used, 8 station replies (the core's count); station-commanded (BOARD_DCDC_REMOTE, else 0xFFFFFFFF): 9 the
+   attempt's id, 10 the effective lease (s), 11 keep, 12 attempts in this boot, 13 the last close reason, 14 the
+   block's wait reason now, 15 an accepted on pending (REQ), 16 a failure in this boot. 0xFFFFFFFF without the
+   controller. */
 HOST_EXPORT(dcdc_state) uint32_t h_dcdc_state(uint32_t i) {
 #if BOARD_DCDC_RUNTIME
   switch (i) {
@@ -150,6 +153,16 @@ HOST_EXPORT(dcdc_state) uint32_t h_dcdc_state(uint32_t i) {
     case 6: return dcdc_fp();
     case 7: return dcdc_src;
     case 8: return probe_rxq(&core)->ok;
+#if BOARD_DCDC_REMOTE
+    case 9: return dcdc_att_id;
+    case 10: return (uint32_t)(dcdc_lease_us() / 1000000u);
+    case 11: return dcdc_keep_now();
+    case 12: return dcdc_attempts;
+    case 13: return dcdc_close_last;
+    case 14: { uint32_t c; return dcdc_st == DCDC_ST_ARMED ? dcdc_remote_wait(dcdc_mv_last, &c) : 0u; }
+    case 15: return dcdc_st == DCDC_ST_REQ;
+    case 16: return dcdc_failed;
+#endif
     default: break;
   }
 #else

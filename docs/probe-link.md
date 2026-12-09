@@ -25,7 +25,7 @@ If this text and the headers disagree, the headers win and this text must be fix
 | Off | SLEEP command, or no station reply for 30 s (3 s right after a wake or boot; after a boot with the boot HELLO phase on, its end, 130 s by default), puts it back to sleep; on its own only after one check-in. Every sleep entry restores the compiled parameters. | `probe sleep` drops READY at once and sends SLEEP in the next reply window. Machine power off simply stops the station. |
 | Check-in | Before it sleeps on its own (link timeout, first-link timeout or, after a boot with the boot HELLO phase on, the end of that phase, end of a stay-awake) it sends its normal frame with a reply window and its status ("anything for me?") and obeys the answer: ACK stays, SLEEP sleeps, a directive or OTA_OFFER is done. No answer: sleep as before. After every boot or wake the HELLO is the check-in. | Answers it like any reply window; pending directives first. |
 | Remote parameters | Runs the station's parameter set from RAM (never flash) after one CONFIG frame; any reset or sleep entry returns to the compiled defaults. A set that breaks the link is dropped within 30 s. | Keeps the operator's desired set in NVS (`probe config ...`) and sends it in one frame when the probe reports another set. READY is low until the probe reports it. |
-| Directives | `probe reset` (reboots when the contact is open), `probe awake <s>` (no sleep, no standby, up to 30 minutes), `probe sim` (rig images). Each result goes back in the probe's next status. | One-shot commands, resent at most 6 times, dropped after 2 minutes. |
+| Directives | `probe reset` (reboots when the contact is open), `probe awake <s>` (no sleep, no standby, up to 30 minutes), `probe sim` (rig images), `probe dcdc on\|off` (DC/DC converter, remote images; the probe boots on the LDO and switches only on the station's command). Each result goes back in the probe's next status. | One-shot commands, resent at most 6 times, dropped after 2 minutes (a DC/DC on waits up to 10 minutes for the probe to report ready). |
 | Service mode | Contact held closed for 60 s (a long trip for the machine). From the next ACK on it blinks fast (100 ms on, 100 ms off) for 2 minutes, then flashes as usual again; everything else is unchanged. | Turns its Wi-Fi service mode on and sets LINK_R_SERVICE in its ACKs. READY, outputs and waking as usual. Wi-Fi off again after 10 minutes without a web request. |
 
 The probe LED flashes once per second while the probe is active, about five times per second
@@ -137,10 +137,10 @@ heartbeats without a reply window.
 | t0 | layout | `LINK_CFG_LAYOUT` the image accepts (1); 0 = no remote parameters |
 | t1-t2 | cfg_id (u16 LE) | ID of the station set in force; 0 = the compiled defaults run |
 | t3 | cfg_state | bits 0-1 source (0 defaults, 1 probation, 2 confirmed), bits 2-4 last revert reason (0 none, 1 link lost, 2 link timeout, 3 sleep, 4 defaults) |
-| t4 | pflags | CHECKIN 0x01 (last frame before a sniff the probe starts itself), BOOT 0x02 (no station reply since reset), AWAKE 0x04 (a stay-awake runs), SIM 0x08 (the image has the contact simulator), RXQ 0x10 (protocol 5: the image sends the RX quality block on request; in every tail) |
+| t4 | pflags | CHECKIN 0x01 (last frame before a sniff the probe starts itself), BOOT 0x02 (no station reply since reset), AWAKE 0x04 (a stay-awake runs), SIM 0x08 (the image has the contact simulator), RXQ 0x10 (protocol 5: the image sends the RX quality block on request; in every tail), DCDC 0x20 (protocol 6: the image has the remote DC/DC controller, takes the DCDC directive and ends every frame with the tail with the DC/DC block; in every tail) |
 | t5 | dir_id | last directive handled since boot (0 = none) |
-| t6 | dir_res | op << 4 \| result (1 applied, 2 accepted, 3 busy, 4 range, 5 format, 6 unsupported) |
-| t7 | dir_det | range: the field index (0 for AWAKE / SIM); unsupported: 0 unknown op, 1 other parameter layout, 2 not in this image |
+| t6 | dir_res | op << 4 \| result (1 applied, 2 accepted, 3 busy, 4 range, 5 format, 6 unsupported, 7 refused: protocol 6, DCDC only, for the rest of the probe's boot) |
+| t7 | dir_det | range: the field index (0 for AWAKE / SIM, the argument byte for DCDC); unsupported: 0 unknown op, 1 other parameter layout, 2 not in this image; DCDC busy: the wait reason, refused: the refusal reason (the DC/DC block's numbers) |
 
 The revert reason is written at every switch from a station set back to the defaults, cleared
 when a set is applied, kept across sniff and lost at a reset. HELLO grows from 4.48 ms to
@@ -173,6 +173,33 @@ bytes, and the station's sync hold (10.26 ms) covers it.
 | q21 | snf | sniff windows of the last sniff period up to the WAKE (saturating, 0 after boot) |
 | q22 | snf_bad | ... of them with a rejected entry (a WAKE heard but corrupted) |
 
+**DC/DC block** (protocol 6, `link_dcdc_t`, `LINK_DCDC_BLOCK_LEN` 8): the last 8 bytes of every frame
+with the status tail of an image whose tail carries LINK_P_DCDC (`BOARD_DCDC_REMOTE`, see the probe
+README "Station-commanded"), after the RX quality block when that rides along; never without the tail,
+so never on TRIGGERED, RELEASED, OTA or CONTACT frames. It is found from the end: its last byte is its
+length, 8 .. 22, always shorter than the RX quality block, so a protocol 5 station, whose test for that
+block is `body >= tail end + 23` and `q0 >= 1`, never takes it for one, and decodes an RX quality block in
+front of it at its fixed offset as before (the extra bytes are ignored). A receiver decodes the block
+only with LINK_P_DCDC in the tail and a length byte in range; later versions append fields before the
+length byte and raise it. The block reports the state; a change of it is reported at the next reply
+window (a tailed heartbeat), at once for the state class (refused, armed, pending, on), the close, the
+refusal, the attempt and the flags, at most every 10 s for a WAIT / READY flip or another wait reason.
+
+| Byte | Field | Meaning |
+|---|---|---|
+| d0 | state, dry, wait | bits 0-2 state (1 REFUSED: LDO until a power-on or a reflash, 2 WAIT: an on now would be BUSY, 3 READY: an on now would be accepted, 4 PENDING: an on was accepted, the switch is due at the next quiet reply step, 5 ON), bit 3 a dry-run image (virtually on), bits 4-7 the wait reason in state WAIT (1 uptime, 2 trial, 3 vdds, 4 mode, 5 reboot, 6 ota, 7 gap), else 0 |
+| d1 | close, refusal | bits 0-3 close reason of this boot's last attempt (0 none yet, 1 lease, 2 link, 3 sniff, 4 vdds, 5 rf, 6 ota, 7 flash, 8 reboot, 9 trial, 10 readback, 11 unexpected, 12 lost, 13 stuck, 14 station), bits 4-7 the refusal in state REFUSED (1 reset source, 2 journal lost, 3 open attempt at boot, 4 DC/DC bits set at start, then a failure record or a failure in this boot: 5 vdds, 6 rf, 7 readback, 8 unexpected, 9 stuck), else 0 |
+| d2 | attempt | dir_id of the DCDC directive of the running (or pending) attempt, else of this boot's last one; 0 = none |
+| d3 | flags, src | bits 0-3 flags: 0x1 OPEN_AT_BOOT (the gate found an attempt left open: the previous boot ended while on), 0x2 REC (refused by a failure record of an earlier boot), 0x4 KEEP (the running attempt stays on through sniff), 0x8 LEASE (the running attempt has a lease); bits 4-7 the reset source of a refusal |
+| d4-5 | on_s | seconds on of the running attempt, else of this boot's last one (u16 LE, saturating) |
+| d6 | left | seconds until the probe's earliest switch-on time, saturating at 255 (0 = reached) |
+| d7 | length | 8 in protocol 6 |
+
+Air times with the block (8 bytes, 1.28 ms more): HELLO with the tail L 35, 7.04 ms (5.76 ms without);
+with the RX quality block as well L 58, 10.72 ms (9.44 ms), within the station's sync hold (it covers
+`LINK_MAX_LEN`) and the CC1101 FIFO (61 of 64 bytes); a tailed heartbeat L 29, 6.08 ms (4.80 ms), with the
+RX quality block L 52, 9.76 ms (8.48 ms). Trip-path frames do not change.
+
 **Single-bit locator** (`link_crc_fix`, `link_crc_locate`; diagnostics at print time only, on
 the probe's "rx bad:" dump lines and the station's BADFRAME lines as `fix=<byte>.<bit>`, `fix=none`
 or `fix=ok`; byte 0 is the length byte, bit 0 the LSB). For equal lengths CRC(d ^ e) = CRC(d) ^
@@ -199,19 +226,25 @@ status tail.
 | RESET 3 | none: reboot once the contact is open and the RELEASED / OTA_RESULT repeats are out | 2 | 3.04 ms |
 | AWAKE 4 | u8, units of 10 s: 0 = end now, 1..180 (30 minutes) | 3 | 3.20 ms |
 | SIM 5 | u8: scenario 0..253, 0xFE resume, 0xFF stop (contact released) | 3 | 3.20 ms |
+| DCDC 6 | protocol 6: a0 mode (0 off, 1 on; 2 = recharge on the DC/DC, reserved: RANGE), a1-a2 lease s u16 LE (0 = until a revert, at most 2000), a3 flags (0x01 keep_in_sniff; other bits RANGE). Off needs 1 byte, on 4; the station always sends 4 | 6 | 3.68 ms |
 
 Longer arguments are accepted and the extra bytes ignored; shorter ones give FORMAT. dir_id 0 is
-ignored, but the frame still counts as a station reply. Every one-shot frame is at most 3.20 ms,
-the length of the 3-byte ACK; only CONFIG is longer, and the station sends it only with READY
-low.
+ignored, but the frame still counts as a station reply. Every one-shot frame up to protocol 5 is at
+most 3.20 ms, the length of the 3-byte ACK; CONFIG is longer, and the station sends it only with READY
+low. DCDC (3.68 ms) is sent with READY high: its 0.48 ms more still end the station's transmission
+before the probe's second TRIGGERED starts (25 us + 260 us lead + 3.52 ms + 260 us = 4.07 ms after an
+edge at the start of the reply), so at most the first TRIGGERED is lost, as with the 3-byte ACK, and the
+trip stays within the ACK bound (the co-simulation sweeps closures across it: at most 7735 us, bound
+7745 us).
 
 ### Protocol versions
 
-The protocol is 5 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
+The protocol is 6 (`LINK_PROTO_VERSION`; 2 added the tolerant decoding and the ACK reply flags,
 3 the `age_us` field of RELEASED, the 5-frame TRIGGERED burst and `age_us` 0xFFFF for a contact
 found closed at arming, 4 the status tail on HELLO / HEARTBEAT, the DIRECTIVE frame,
 LINK_R_QUERY and the check-in before sniff, 5 the RX quality block on request: LINK_R_RXQ,
-LINK_P_RXQ); HELLO carries the probe's value. A station must keep
+LINK_P_RXQ, 6 the station-commanded DC/DC: the DCDC directive, the DC/DC block, LINK_P_DCDC and the
+result REFUSED); HELLO carries the probe's value. A station must keep
 talking to, and updating, probe images older than itself, and a probe image must keep working
 with a newer station:
 
@@ -252,6 +285,19 @@ with a newer station:
   | 5, moved from a station 5 to a station 4 | - | Its check-ins and the first HELLO after its own sniff still carry the block; the tolerant decoding ignores the extra bytes. |
 
   `Config::rxqPeriodUs = 0` makes a protocol 5 station behave like a protocol 4 one.
+- Protocol 6: the station sends DCDC only to a probe whose tail carries LINK_P_DCDC, and only an image
+  built with `BOARD_DCDC_REMOTE=1` sets it; every other version 18 image says protocol 6 in its HELLO
+  and changes nothing else on the air:
+
+  | Probe \ station | Station protocol 6 | Station protocol 5 |
+  |---|---|---|
+  | 6, remote controller | Everything below ("Station-commanded DC/DC"). | Ignores LINK_P_DCDC and the block (shorter than an RX quality block; after it when both ride along), never sends DCDC: the probe stays on the LDO, READY and RX quality as before. |
+  | 6, no controller (the default build) | No LINK_P_DCDC: DC/DC "not supported (no remote DC/DC controller)", never a DCDC frame; a manual on is refused at the station. | As before. |
+  | 5 or older | No LINK_P_DCDC (or no tail): "not supported", never a DCDC frame. | As before. |
+
+  `Config::dcdc = false` makes a protocol 6 station behave like a protocol 5 one. Should a DCDC frame
+  reach an image without the controller, it answers UNSUPPORTED (BUILD from version 18, unknown op
+  before); the station never sends one to it.
 - **Parameter layouts.** A change of the parameter set, its order or a unit gets a new layout
   number (never reused). A changed default needs none (an all-ones field means "the probe's own
   default"), nor does a changed range (the probe validates against its own table and answers
@@ -851,6 +897,7 @@ The logic is in `StationLink.h` (portable, host-tested). The CC1101 packet drive
   | `probe reset` | Restart the probe in its next reply window once its contact is open (READY low until it is back). |
   | `probe awake <1-1800> \| off` | Keep the probe out of sniff and standby that long (rounded up to 10 s), e.g. to attach a debugger without RST; ends on its own, with `probe awake off` or `probe sleep`. Under `probe sleep` the station wakes the probe for it and lets it sleep again afterwards (sleep mode stays; READY stays low); `probe awake off` never wakes a sleeping probe. |
   | `probe sim <0-253> \| on \| off` | Contact simulator of a rig image: select a scenario, resume, stop. Other images answer unsupported. |
+  | `probe dcdc [on [<1-2000 s>] \| off \| rearm \| auto on\|off]` | The probe's DC/DC converter, protocol 6 images with the remote controller only: show the state, switch on once (when the probe reports ready), off ("no", also sets auto off), clear the failure mark, auto. See [Station-commanded DC/DC](#station-commanded-dcdc). |
 
   The service page shows the same status, accepts probe update bundles and has a parameter
   table with Set / Default buttons, All defaults, Retry, Reset probe and Stay awake.
@@ -1203,6 +1250,7 @@ compiled sniff timing.
 | RESET | not in OTA | - | reboot once the contact is open and the RELEASED / OTA_RESULT repeats are out (the existing reboot rule) | accepted |
 | AWAKE | not in OTA, no reboot pending | length, at most 180 units | 0 ends it, else stay awake that long | applied |
 | SIM | idle | length, the image has the simulator | the simulator's answer | applied / range / unsupported |
+| DCDC | off: never; on: idle and the image's own conditions (busy reasons uptime, trial, vdds, mode, reboot, ota, gap) | length, mode, lease, flags, the image has the remote controller (and allows keep_in_sniff when asked) | off: back to the LDO now (applied in every state); on: a request switched at the next quiet reply step (see "Station-commanded DC/DC") | applied (off) / accepted / busy / refused / range / format / unsupported |
 | other | - | - | - | unsupported |
 
 Idle: contact open (the release debounce included), no RELEASED or OTA_RESULT repeats, not in
@@ -1234,6 +1282,11 @@ select or a reset; select and resume start touches after the usual 3 s pause.
    probation, at most 1800 s under AWAKE); then one check-in, then sniff with the defaults:
    point 1.
 4. Any reset gives the defaults and a HELLO: point 2.
+
+The DC/DC (protocol 6) changes none of these points: the probe keeps its state in RAM only, every boot
+starts on the LDO, the converter goes back to the LDO by itself at every link loss (5 s without a station
+reply), before sniff (unless keep_in_sniff), at the lease end and on any trigger, and an off from the
+station is applied in every state.
 
 ### Failure analysis
 
@@ -1268,6 +1321,13 @@ select or a reset; select and resume start touches after the usual 3 s pause.
 | F27 | Machine power cycle during the probation | The probe reverts with LINK_LOST, but the new station boot has no watch: it ignores it and pushes again. |
 | F28 | SLEEP or `probe sleep` during the probation | Revert with reason SLEEP: no failure. |
 | F29 | Debugger halts the CPU during a stay-awake | The link drops; after the resume the AWAKE end still bounds the time; the watchdog behaves as in the boot window (stall mode). |
+| F30 | A DC/DC fault resets the probe (no inductor, a bad converter) | The boot comes back on the LDO (CCFG DC/DC off, the PWRCTL clear); the gate refuses for the reset source (VDD or VDDR loss) or the attempt left open in the journal and writes the failure record; the station marks FAILED (F1: a restart during its attempt, or F4: the probe's evidence) and pushes no more, across its own restarts (NVS), until `probe dcdc rearm`. |
+| F31 | Link lost while on | The probe reverts after 5 s without a station reply (close link); a station that still hears it marks F3 (the close), one that lost READY marks F2 and sends off at the relink if the probe still reports ON. |
+| F32 | Station restart while on | The probe reverts after 5 s (link). The restarted station finds its NVS record open: INTERRUPTED, judged by the probe's block at the relink (link or sniff: explained by the outage; a failure close: F3); auto pushes once more in that session. |
+| F33 | Station NVS lost, or a second station | The probe's evidence (a refusal for an open attempt, DC/DC bits, a failure record, a VDD / VDDR reset source) marks F4 at any station that hears it, once per probe boot. A second station that did not start an attempt says off (auto off) or adopts it (auto on); with two stations the parameter CONFLICT stops every push: no ping-pong. |
+| F34 | A battery pull or power-on loses the probe's evidence | The journal and the record are SRAM: a cold boot allows again. The station's NVS mark still stops pushes; after a rearm the exposure is one more attempt, bounded by the same reverts and the same gate. |
+| F35 | Off lost | Resent like every one-shot (same id, up to 6 sends, F16); a station that finds the probe still ON after a link loss sends off again at the relink; the probe's own reverts (link 5 s, sniff, lease) do not depend on it; the station's lease watchdog sends off 10 s after the lease. |
+| F36 | Noise passing the CRC as a DCDC | It needs our id, the type, op 6 and valid arguments; even then the probe's gate and run-time conditions apply, and the reverts and the station's tracking end it. |
 
 ### What is acknowledged, and how
 
@@ -1277,6 +1337,75 @@ select or a reset; select and resume start touches after the usual 3 s pause.
 - OTA_OFFER: through OTA_REQ / OTA_RESULT, as before.
 - WAKE: through the HELLO.
 - LINK_R_QUERY: through the tail.
+- DCDC: its result in the tail like every DIRECTIVE; whether the probe really switched, in the DC/DC
+  block (ON with the attempt's id).
+
+### Station-commanded DC/DC
+
+Protocol 6, probe images built with `BOARD_DCDC_REMOTE=1` (version 18, see the probe README
+"Station-commanded"). The probe never switches its DC/DC converter on by itself: it boots on the LDO,
+reports READY in its DC/DC block once its own conditions hold, and switches only on the station's DCDC
+on; it goes back to the LDO by itself on every revert. The station decides when, and says "no" (off)
+whenever something looks wrong. Everything at the probe is RAM; the station keeps one small NVS record.
+
+**The DCDC slot.** A one-shot slot like RESET, AWAKE and SIM (a new command replaces the old one). An on
+goes out only to a probe whose last block says READY, not with CONFLICT, in sleep mode or with the
+failure mark; a manual on waits up to 600 s for READY (then EXPIRED), once sent the usual 120 s and 6
+sends apply. An off goes out in the next reply window. Results: ACCEPTED starts the attempt (STARTING),
+RUNNING once a block shows ON with its id; a block that shows READY or WAIT instead, or no ON within 5 s,
+is a lapse (sent again within the slot's budget); REFUSED rejects it; BUSY is retried.
+
+**Failure marks.** Sticky, stored, shown as FAILED; they stop every push (an on not yet running is
+cancelled, `probe dcdc on` is refused) until `probe dcdc rearm`:
+
+| Mark | When |
+|---|---|
+| F1 reboot | The probe restarted (HELLO with BOOT) while our on was sent, accepted or running, and this station did not plan it (its RESET, an update). |
+| F2 link | READY dropped during our attempt and this station did not cause it (its SLEEP, an update, its RESET); an off follows at the relink if the probe still reports ON. |
+| F3 revert | Our attempt closed with link, vdds, rf, readback, unexpected, lost, stuck, or sniff without a SLEEP of ours. Lease, station, ota, flash, reboot, trial and sniff after our SLEEP are benign. |
+| F4 probe | The block reports DC/DC failure evidence, also without an attempt of ours: refused for an attempt open at boot, DC/DC bits set at start, a failure record, a VDD or VDDR loss reset. Judged once per probe boot. Other refusals (a VDDS or clock loss reset, a lost journal) are reported once and not counted. |
+| F5 quality | 30 or more uplink frames lost in a station minute during which our attempt was on; the station sends off. |
+
+The lease watchdog sends off when an attempt with a lease is still ON 10 s after the lease. An
+attempt ON or PENDING that this station session did not start (another station, a station restart)
+is adopted when auto would start one now (auto on, no mark, no CONFLICT), else ended with an off.
+
+**Auto** (`probe dcdc auto on`; off by default, stored): one on per probe session (a boot, a relink
+after READY dropped, a wake) when the probe reports READY; at most 3 slots that end without ON, 30 s
+apart; never with the mark, in sleep mode, during an update, a RESET, a CONFLICT or a closure. The
+record belongs to the paired probe: a newly paired probe starts with auto off and no mark.
+
+**NVS.** One 24-byte blob, namespace "probe-dcdc", key "last" (magic, probe id, the last attempt's id,
+mode, lease, outcome and reason, the flags failed / auto / keep, the station boot number and uptime at
+its start, its seconds on), and the station boot counter ("boots"). An attempt found open at a station
+start becomes INTERRUPTED and is judged by the probe's block at the relink: a close explained by the
+outage (link, sniff) or benign stays INTERRUPTED, a failure close is F3. An invalid blob gives auto off and
+no mark, with a message. Operator commands write at once (outputs held low for the write, as for every
+station NVS write); everything else is written while READY is low anyway, at most every 10 s (a mark
+takes effect in RAM at once).
+
+**Commands.**
+
+| Command | Effect |
+|---|---|
+| `probe dcdc` | The probe's side (remote image real or dry run, state, wait reason, attempt, seconds on, lease, keep_in_sniff, last close; the refusal), the station's (auto, the failure mark, the last attempt and its outcome), the usage. |
+| `probe dcdc on [1-2000 s]` | One attempt, sent once the probe reports READY (at most 600 s from now); auto unchanged. Refused with the mark (rearm first) and for a probe without the controller. |
+| `probe dcdc off` | "No": auto off, and an off to the probe if it may be on (block unknown, ON or PENDING, or an attempt of ours). |
+| `probe dcdc rearm` | Clears the failure mark; on again only by `probe dcdc on` or auto. |
+| `probe dcdc auto on\|off` | Auto. |
+
+**Status.** `probe status` adds `DC/DC probe=<state>[/<wait>] id=<n> on_s=<s> lease=yes|none close=<reason>
+refused=<reason> | auto=0|1 failed=0|1 slot=<state> last=<id>/<outcome>`; the status JSON an object
+`"dcdc"`: `support` ("remote", "none", null), `dry`, `state`, `wait`, `left`, `attempt`, `onS`, `keep`,
+`lease`, `close`, `refused`, `src`, `openAtBoot`, `auto`, `failed`, `fail` ("reboot", "link", "revert
+<close>", "probe <refusal>", "quality" or null) and `last` (`id`, `mode`, `lease`, `outcome`, `reason`,
+`boot`, `startS`, `onS`, or null). Slot changes, marks, auto pushes, adoptions and closes print an event
+line.
+
+**READY.** The DC/DC does not change READY and has no setup hold: the DCDC frame stays within the
+3-byte ACK's trip bound (see the DIRECTIVE table), the switch runs in the probe's sleep step (no
+trip-path event), and after a failure the probe is back on the tested LDO state. READY dips only for
+the NVS write of an operator command, like every station NVS write.
 
 ## OTA
 
@@ -1435,6 +1564,17 @@ The host tests (`scripts/test.py`) cover the following:
   protocol 4 station never polled, the trip path with the poll on). Scenarios of earlier versions that
   aim closures at frame boundaries computed for plain heartbeats, or check exact ACK lengths, run with
   a protocol 4 station (`ST_RXQ_S` 0).
+- version 18 / protocol 6 (station-commanded DC/DC): the block codec (found from the end, after the RX
+  quality block, never taken for one by the protocol 5 rule, malformed lengths ignored); the probe core
+  (the DCDC directive through the platform hook, its busy reasons, the block on every tailed frame,
+  the report rule); the platform on the host model (`app/main.c` remote builds, dry and real: the gate's
+  refusals, every busy reason, the REQ switch at the quiet reply step and its lapse, the off in every
+  state, re-arm after a benign close, refusal for the boot after a failure close, the journal bit and
+  close reason 14, the log lines and stats, the version 11 digests unchanged); the station (the slot,
+  attempt tracking, F1-F5, the lease watchdog, auto and its budget, reconcile, the NVS record across a
+  restart, the commands and texts word for word, the JSON, a protocol 5 station); the co-simulation
+  (auto, a converter fault that resets the probe, a station restart while on, sleep and wake, a lossy
+  downlink, two stations without ping-pong, older peers, closures swept across the DCDC reply).
 
 READY drops after 350 ms without a valid frame, which is 3 lost heartbeats in a row. At 10 %
 random frame loss the co-simulation shows such a dropout about once per 100 s. The real
@@ -1466,3 +1606,5 @@ These still need checking on hardware:
   on the CC1310 with `bUseCrc` 0; the station's noise floor readings against a known channel; the
   RSSI settle of the CC1310 sniff window (2 readings); the version 14 fault reproduced (a station
   offset, `FSCTRL0`) showing as `down_lost` with `warn=downlink` and `fix=1.x` on both sides.
+- protocol 6: the CC1101 receiving the L 58 frames with both blocks (61 bytes in the FIFO); the remote DC/DC on the bench
+  (dry run, then real, the plan's steps D7a-D7e), the station sketch compiled with arduino-cli.

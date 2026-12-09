@@ -240,7 +240,7 @@ def test_boot_first_link(base):
     assert hello.bits & B_IRQ and hello.bits & B_ABORT and not hello.led
     m = hello.m
     assert m['id'] == ID and m['flags'] == pl.F_RFLAGS | pl.F_ACKWIN and m['trig'] == 0 and m['battery'] == 3000
-    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 5
+    assert m['fw'] == V1 and m['reset'] == 3 and m['rssi'] == pl.RSSI_NONE and m['proto'] == 6
     assert m['has_tail'] and hello.tx[0] == 6 + 19 + 2 and pl.airtime(hello.tx) == HELLO_AIR  # 19-byte body: 5.76 ms
     # No station frame yet: every heartbeat slot repeats the HELLO with a reply window; the slot
     # at the first-link timeout (3 s) is the check-in: the 31st HELLO, with CHECKIN in its tail.
@@ -1973,7 +1973,7 @@ def test_tail_hello():
     s.run(50 * MS)
     h = s.tx(pl.HELLO)[0]
     t = tail_of(h)
-    assert h.tx[0] == 27 and h.m['proto'] == 5 and t and pl.airtime(h.tx) == HELLO_AIR
+    assert h.tx[0] == 27 and h.m['proto'] == 6 and t and pl.airtime(h.tx) == HELLO_AIR
     assert (t['layout'], t['cfg_id'], t['cfg_state'], t['pflags'], t['dir_id'], t['dir_res'], t['dir_det']) == \
         (1, 0, 0, pl.P_BOOT | pl.P_RXQ, 0, 0, 0)
     s = new_sim()
@@ -2877,6 +2877,149 @@ def test_trial_directive():
     assert dir_state(s) == (3, pl.D_AWAKE, pl.DR_APPLIED, 0)
 
 
+# ---- Protocol 6: the DCDC directive, the DC/DC block, probe_report() ------------------------------------
+BLK6 = pl.dcdc_block(pl.DCS_WAIT, wait=pl.DCW_UPTIME, close=pl.DCO['station'], attempt=17, on_s=1234, left=99)
+
+
+def dcdc_sim(result=pl.DR_ACCEPTED, det=0, block=BLK6, **kw):
+    """A probe whose platform has the remote DC/DC hooks (they answer result / det and fill block); linked."""
+    s = new_sim(**kw)
+    s.call('dcdc_mode', 1, result, det)
+    sc = bytearray(256)
+    sc[192:200] = block
+    s.scratch(sc)
+    s.call('dcdc_block_set')
+    s.boot()
+    s.run(2050 * MS, acker())
+    assert s.u('linked')
+    return s
+
+
+def dcdc_last(s):
+    """The last hook call: busy, dir_id, n, the argument bytes (up to 8)."""
+    v = [s.u('dcdc_last', k) for k in range(11)]
+    return v[0], v[1], v[2], bytes(v[3:3 + min(v[2], 8)])
+
+
+def test_dcdc_core():
+    # No hook (protocol 6, no controller): UNSUPPORTED / BUILD, n = 0 FORMAT; no LINK_P_DCDC, no block; HELLO proto 6.
+    s = linked_sim()
+    h = s.tx(pl.HELLO)[0]
+    assert h.m['proto'] == pl.PROTO == 6 and h.tx[0] == 27 and not h.m['has_dcdc'] and not tail_of(h)['pflags'] & pl.P_DCDC
+    w = send(s, dirf(pl.D_DCDC, pl.dcdc_args(1, 600), 4))
+    assert dir_state(s) == (4, pl.D_DCDC, pl.DR_UNSUPPORTED, pl.DU_BUILD) and s.u('dcdc_calls') == 0
+    send(s, dirf(pl.D_DCDC, b'', 5))
+    assert dir_state(s) == (5, pl.D_DCDC, pl.DR_FORMAT, 0)
+    rep = send(s, pl.ack(ID))
+    assert tail_of(rep) and not rep.m['has_dcdc'] and rep.tx[0] == 21  # a tailed heartbeat, no block
+    # With the hooks: LINK_P_DCDC in every tail, the block the last 8 bytes (HELLO L 35, tailed heartbeat L 29).
+    s = dcdc_sim()
+    h = s.tx(pl.HELLO)[0]
+    assert h.tx[0] == 35 and pl.airtime(h.tx) == 7040 and h.m['has_dcdc'] and h.tx[-10:-2] == BLK6, h.tx.hex()
+    assert tail_of(h)['pflags'] == pl.P_BOOT | pl.P_RXQ | pl.P_DCDC and h.m['dcdc'] == pl.decode_dcdc(BLK6)
+    assert all(a.m['has_dcdc'] == bool(a.m['has_tail']) for a in s.tx(pl.HELLO, pl.HEARTBEAT))
+    # op 6, n = 0: FORMAT without calling the hook; with arguments the hook decides (id, all bytes, busy 0).
+    send(s, dirf(pl.D_DCDC, b'', 6))
+    assert dir_state(s) == (6, pl.D_DCDC, pl.DR_FORMAT, 0) and s.u('dcdc_calls') == 0
+    w = send(s, dirf(pl.D_DCDC, pl.dcdc_args(1, 600, 1) + b'\x55\x66', 7))
+    assert s.u('dcdc_calls') == 1 and dcdc_last(s) == (0, 7, 6, pl.dcdc_args(1, 600, 1) + b'\x55\x66')
+    assert dir_state(s) == (7, pl.D_DCDC, pl.DR_ACCEPTED, 0)
+    s.run(w.te + 150 * MS)  # the forced window 100 ms later carries the result and the block
+    nxt = s.tx(pl.HEARTBEAT, since=w.te)[0]
+    t = tail_of(nxt)
+    assert nxt.win == 3000 and nxt.t == w.t + 100 * MS and nxt.tx[0] == 29 and pl.airtime(nxt.tx) == 6080
+    assert (t['dir_id'], t['op'], t['res'], t['dir_det']) == (7, pl.D_DCDC, pl.DR_ACCEPTED, 0) and nxt.m['has_dcdc']
+    for res, det in ((pl.DR_REFUSED, pl.DCR['open']), (pl.DR_BUSY, pl.DCW_GAP), (pl.DR_RANGE, 1), (pl.DR_APPLIED, 0)):
+        s.call('dcdc_mode', 1, res, det)
+        send(s, dirf(pl.D_DCDC, pl.dcdc_args(1 if res != pl.DR_APPLIED else 0), 9))
+        w = send(s, None)
+        assert dir_state(s) == (9, pl.D_DCDC, res, det) and tail_of(w)['dir_res'] == pl.D_DCDC << 4 | res, (res, w)
+    # The RX quality block before the DC/DC block: heartbeat L 52 (9.76 ms), HELLO L 58 (10.72 ms, the longest frame).
+    send(s, pl.ack(ID, rflags=pl.R_RXQ))
+    b = send(s, None)
+    assert b.tx[0] == 52 and pl.airtime(b.tx) == 9760 and b.m['has_rxq'] and b.m['has_dcdc'] and b.tx[-10:-2] == BLK6
+    assert b.tx[7 + 5 + 8] == pl.RXQ_LAYOUT  # the RX quality block at its fixed offset after the tail
+    last = [a for a in s.acts if a.ev == EV_RX_FRAME][-1].te
+    slot = -(-(last + 30 * S) // (100 * MS)) * 100 * MS
+    s.run(slot + 1 * S)  # the check-in carries tail + RX quality + DC/DC block
+    sniff_t = [a for a in s.all() if a.mode == M_SNIFF][0].t
+    s.cycle(sniff_t + 59 * S, sniff_t + 61 * S, 6380, pl.wake(ID))
+    s.run(sniff_t + 62 * S)
+    h = s.tx(pl.HELLO, since=sniff_t)[0]
+    assert h.tx[0] == 58 and pl.airtime(h.tx) == 10720 and h.m['has_rxq'] and h.m['has_dcdc'], h.tx[0]
+    # Never on TRIGGERED, RELEASED or CONTACT heartbeats; the hook is still asked for off with the contact closed.
+    s = dcdc_sim()
+    s.call('core_report')
+    T = s.now() + 1000
+    s.edge(T, T + 1200 * MS)
+    s.run(T + 2 * S, acker())
+    for a in s.tx(since=T):
+        assert not a.m['has_dcdc'] or (a.type == pl.HEARTBEAT and not a.flags & pl.F_CONTACT), a
+    assert s.tx(pl.TRIGGERED, since=T) and s.tx(pl.RELEASED, since=T)
+    # OTA_REQ / OTA_RESULT: no block.
+    s = run_ota(OtaStation(new_image()), setup=lambda q: q.call('dcdc_mode', 1, pl.DR_ACCEPTED, 0), until=20 * S)
+    assert s.tx(pl.OTA_REQ) and all(not a.m['has_dcdc'] for a in s.tx(pl.OTA_REQ, pl.OTA_RESULT))
+    print('PASS: DCDC directive in the core: no hook = UNSUPPORTED/BUILD (no LINK_P_DCDC, no block), n = 0 FORMAT; with '
+          'the hooks LINK_P_DCDC in every tail and the DC/DC block the last 8 bytes (HELLO L 35, tailed heartbeat L 29 '
+          '6.08 ms, with the RX quality block L 52 / HELLO L 58 10.72 ms), the hook gets id, every argument byte and '
+          'busy 0, its result (ACCEPTED, REFUSED 7, BUSY, RANGE, APPLIED) and det in the tail (op nibble 6) of the '
+          'forced window; never on TRIGGERED, RELEASED, CONTACT, OTA frames; HELLO protocol 6.')
+
+
+def test_dcdc_busy():
+    # The core's busy reason for a switch-on: contact closed / release debounce / RELEASED repeats MODE, OTA, a
+    # pending reboot, a trial image; the hook is called (off is applied whatever busy says).
+    s = dcdc_sim()
+    contact_window(s, s.now() + 1000)
+    for k, mode in enumerate((1, 0)):
+        send(s, dirf(pl.D_DCDC, pl.dcdc_args(mode), 20 + k))
+        assert dcdc_last(s)[:2] == (pl.DCW_MODE, 20 + k), dcdc_last(s)
+    send(s, dirf(pl.D_RESET, b'', 22))  # with the contact closed: ACCEPTED, the reboot waits: reboot pending
+    send(s, dirf(pl.D_DCDC, pl.dcdc_args(1), 23))
+    assert dcdc_last(s)[:2] == (pl.DCW_MODE, 23)  # the closure first
+    st = OtaStation(new_image(), after=lambda sim, a, n: dirf(pl.D_DCDC, pl.dcdc_args(n % 2), 30 + n) if n in (3, 4) else None)
+    s = run_ota(st, setup=lambda q: q.call('dcdc_mode', 1, pl.DR_BUSY, pl.DCW_OTA), until=1 * S)
+    assert s.u('dcdc_calls') == 2 and dcdc_last(s)[:2] == (pl.DCW_OTA, 34) and s.u('mode') == M_OTA
+    s = new_sim(image=trial_image())  # a deferred trial (T = 300 s): linked, still a trial
+    trial_cfg(s)
+    s.call('dcdc_mode', 1, pl.DR_BUSY, pl.DCW_TRIAL)
+    s.boot()
+    s.run(2050 * MS, acker())
+    assert s.u('trial')
+    send(s, dirf(pl.D_DCDC, pl.dcdc_args(1), 40))
+    assert dcdc_last(s)[:2] == (pl.DCW_TRIAL, 40) and dir_state(s) == (40, pl.D_DCDC, pl.DR_BUSY, pl.DCW_TRIAL)
+    s = dcdc_sim()
+    send(s, dirf(pl.D_DCDC, pl.dcdc_args(1), 41))
+    assert dcdc_last(s)[0] == 0
+    print('PASS: DCDC busy reasons passed to the hook: contact closed and its debounce (MODE, a RESET accepted meanwhile '
+          'too), OTA, a trial image, idle 0; the hook is called for on and off in each.')
+
+
+def test_dcdc_report():
+    # probe_report(): a tailed heartbeat (with the block) at the next window with the contact open; cleared by a
+    # reply after it; repeated while unanswered.
+    s = dcdc_sim()
+    plain = send(s, pl.ack(ID))
+    assert not plain.m['has_tail']
+    s.call('core_report')
+    r1 = send(s, None)  # unanswered: repeated at the next window
+    r2 = send(s, pl.ack(ID))
+    r3 = send(s, pl.ack(ID))
+    assert r1.m['has_dcdc'] and r2.m['has_dcdc'] and not r3.m['has_tail'] and r1.win == r2.win == 3000
+    assert r2.t - r1.t == 500 * MS  # the regular cadence (no forced window)
+    # With the contact closed: no tail; the first window after the release carries it.
+    s.call('core_report')
+    T = s.now() + 1000
+    s.edge(T, T + 1200 * MS)
+    s.run(T + 1100 * MS)
+    assert all(not a.m['has_tail'] for a in s.tx(since=T))
+    s.run(T + 3 * S, acker())
+    first = [a for a in s.tx(pl.HEARTBEAT, since=T + 1200 * MS) if a.win][0]
+    assert first.m['has_dcdc'] and first.tx[-10:-2] == BLK6
+    print('PASS: probe_report(): the next window\'s heartbeat with the contact open carries tail + DC/DC block, repeated '
+          'until a reply follows it, never with the contact closed (the first window after the release).')
+
+
 def main():
     test_default_config()
     for base in BASES:
@@ -2992,6 +3135,9 @@ def main():
     test_directive_duplicate()
     test_trial_directive()
     test_reboot_cause()
+    test_dcdc_core()
+    test_dcdc_busy()
+    test_dcdc_report()
     print('PASS: directives: AWAKE (no sniff, HELLO every slot while unlinked, check-in at its end, AWAKE 0, range, '
           'format, SLEEP, reset, re-sent), RESET (at once with the contact open, after the release and its repeats, '
           'BUSY in OTA, one reboot), SIM (unsupported without the hook, its result otherwise), duplicates harmless, '

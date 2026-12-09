@@ -117,6 +117,7 @@ uint8_t probe_reboot_cause(const probe_core_t *c) { return c->reboot_cause; }
 bool probe_boot_hello(const probe_core_t *c) { return c->hello_slow; }
 const probe_rxq_t *probe_rxq(const probe_core_t *c) { return &c->rxq; }
 int8_t probe_last_rssi(const probe_core_t *c) { return c->last_rssi; }
+void probe_report(probe_core_t *c) { c->report = true; }
 
 /* ---- RX quality (protocol 5) --------------------------------------------------------------
    Every reply window that ends (HELLO, heartbeat with ACKWIN, OTA_REQ; not one a contact edge
@@ -426,12 +427,23 @@ static void ota_data(probe_core_t *c, const link_msg_t *m) {
 }
 
 /* ---- Directives (protocol 4) ------------------------------------------------------------- */
+/* Why a DC/DC switch-on cannot be taken now (the platform's hook, DCDC directive): a closure, its
+   release debounce or repeats, OTA_RESULT repeats, OTA, a pending reboot, a trial image; 0 = idle. */
+static uint8_t dcdc_busy(const probe_core_t *c) {
+  if (c->contact || c->released_left || c->result_left) return LINK_DCW_MODE;
+  if (c->ota_active) return LINK_DCW_OTA;
+  if (c->reboot_pending) return LINK_DCW_REBOOT;
+  if (c->trial) return LINK_DCW_TRIAL;
+  return 0u;
+}
+
 /* Every op is idempotent or harmless when repeated (the active set again changes nothing,
    DEFAULTS on defaults neither, RESET sets a flag, AWAKE moves its end by at most a retry
-   delay, SIM restarts a scenario), so there is no duplicate filter. The result goes into the
-   status tail of the next frames; force_win opens a reply window at the next heartbeat for
-   it. The trip path is untouched: contact_update() ran before this in the same step, and a
-   closure makes everything but RESET and AWAKE BUSY. */
+   delay, SIM restarts a scenario, DCDC on restarts its lease from now and DCDC off is applied in
+   every state), so there is no duplicate filter. The result goes into the status tail of the
+   next frames; force_win opens a reply window at the next heartbeat for it. The trip path is
+   untouched: contact_update() ran before this in the same step, and a closure makes everything
+   but RESET, AWAKE and DCDC off BUSY. */
 static void directive(probe_core_t *c, const link_msg_t *m, uint32_t now) {
   const uint8_t id = m->u.directive.dir_id, op = m->u.directive.op, n = m->u.directive.len;
   const uint8_t *a = m->u.directive.data;
@@ -468,6 +480,11 @@ static void directive(probe_core_t *c, const link_msg_t *m, uint32_t now) {
       else if (n < 1u) res = LINK_DR_FORMAT;
       else if (!c->plat.sim) { res = LINK_DR_UNSUPPORTED; det = LINK_DU_BUILD; }
       else res = c->plat.sim(c->plat.ctx, a[0]);
+      break;
+    case LINK_D_DCDC:  /* the platform decides (gate, run-time conditions); off is always applied */
+      if (n < 1u) res = LINK_DR_FORMAT;
+      else if (!c->plat.dcdc) { res = LINK_DR_UNSUPPORTED; det = LINK_DU_BUILD; }
+      else res = c->plat.dcdc(c->plat.ctx, id, a, n, dcdc_busy(c), &det);
       break;
     default: res = LINK_DR_UNSUPPORTED; det = LINK_DU_OP; break;
   }
@@ -693,7 +710,7 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
     const link_tail_t t = {
       (uint8_t)LINK_CFG_LAYOUT, c->cfg_id, probe_cfg_state(c),
       (uint8_t)((c->checkin ? LINK_P_CHECKIN : 0u) | (c->booted ? LINK_P_BOOT : 0u) | (c->awake ? LINK_P_AWAKE : 0u) |
-                (c->plat.sim ? LINK_P_SIM : 0u) | LINK_P_RXQ),
+                (c->plat.sim ? LINK_P_SIM : 0u) | LINK_P_RXQ | (c->plat.dcdc ? LINK_P_DCDC : 0u)),
       c->dir_id, c->dir_res, c->dir_det};
     n = link_append_tail(c->act.tx, &t);
   }
@@ -701,6 +718,13 @@ static const probe_action_t *tx_heartbeat(probe_core_t *c, uint32_t now, bool co
     link_rxq_t q;
     rxq_block(c, now, &q);
     n = link_append_rxq(c->act.tx, &q);
+  }
+  /* Protocol 6: the DC/DC block ends every frame with the tail of an image with the remote controller
+     (never a TRIGGERED, RELEASED, OTA or CONTACT heartbeat: they carry no tail). */
+  if (tail && c->plat.dcdc_block) {
+    link_dcdc_t d;
+    c->plat.dcdc_block(c->plat.ctx, &d);
+    n = link_append_dcdc(c->act.tx, &d);
   }
   /* A contact edge aborts a heartbeat so that a new closure is reported at once. While a
      closure is unsettled (it has opened since without 20 ms of quiet: bounce, chatter) an

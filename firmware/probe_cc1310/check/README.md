@@ -91,8 +91,17 @@ Outputs go to `build/probe_cc1310/check/`, which Git ignores.
      end (125 s, power mode 2, no boot HELLO phase, so only that check can fire), the boot HELLO
      phase end (135 s with 130 s), a deferred trial's confirmation (300 s with T = 300 s) or later
      than 10 s before a never-confirm trial's end (595 s with E = 600 s);
+   - the station-commanded controller (version 18, `BOARD_DCDC_REMOTE=1`): with `BOARD_DCDC_RUNTIME=1`
+     and `=2` compiled to objects, also with `BOARD_BRINGUP=0`, `BOARD_RX_DIAG=0`,
+     `BOARD_DCDC_KEEP_IN_SNIFF=1` with a lease cap and (dry run) the test variant; `=2` with
+     `BOARD_DEBUG_UART=1`, the bench option sets power mode 0 and 1 with the boot HELLO phase of 130 s
+     and power mode 2 with 120 s, and the earliest time 30 s in power mode 0 without the HELLO phase.
+     These must fail: `BOARD_DCDC_REMOTE=1` without the controller, `BOARD_DCDC_REMOTE=2`, an earliest
+     time within 10 s of the window end (125 s, power mode 2) or of the boot HELLO phase end (135 s
+     with 130 s, in power modes 2 and 0), `BOARD_DCDC_AT_S=29` and `BOARD_FAULT_HALT=1` with the real
+     controller;
    - the stores to PWRCTL of the compiled code, for `BOARD_DCDC_RUNTIME` 0, 1 (also without the log
-     and with the test variant) and 2: see "PWRCTL stores" below;
+     and with the test variant) and 2, and the remote builds: see "PWRCTL stores" below;
    - `BOARD_TX_POWER_DBM=14` and `=0`;
    - `BOARD_RF_FRONTEND_MODE=1 BOARD_RF_BIAS_MODE=0`: `app/smartrf_settings.c` is compiled
      to an object, and `mkimage.py dump --rf-frontend 1 --rf-bias 0` must find the setup
@@ -203,15 +212,17 @@ converter on. Every build keeps one store to AON_SYSCTL PWRCTL on purpose: F2b's
   `MEM[...]` of the constant address 0x40090000. Each store is classified: it clears when its
   value has bits 0 and 2 zero by construction (a constant without them, an AND with such a
   constant or such a value, a cast, a copy or a PHI of values that clear). With `--clear-only`
-  (RUNTIME 0, 1, 1 without the log, 1 with the test variant) every store must clear; with
-  `--set-in=dcdc_hw_set` (RUNTIME 2) a store that does not clear may only be in `dcdc_hw_set`,
+  (RUNTIME 0, 1, 1 without the log, 1 with the test variant, and the remote dry runs: plain, without
+  the log, with the test variant) every store must clear; with `--set-in=dcdc_hw_set` (RUNTIME 2, and
+  the remote real builds: plain, without the log, with keep_in_sniff and a lease cap) a store that
+  does not clear may only be in `dcdc_hw_set`,
   and there must be one (the positive control: the check finds a real set). It also fails on a
   partial or offset store to PWRCTL, on any other use of its address (an address taken into a
   pointer could be stored through unseen) or of its bit-band alias (0x43200000..0x4320007F),
   and when it finds no clearing store at all (the dump format changed: the check would prove
   nothing).
-- `nm`: the RUNTIME=1 object has no `dcdc_hw_set` symbol, the RUNTIME=2 object has one (a naming
-  convention, kept as the cheap second line).
+- `nm`: the RUNTIME=1 objects (F8 and remote) have no `dcdc_hw_set` symbol, the RUNTIME=2 objects
+  have one (a naming convention, kept as the cheap second line).
 
 Both run on the `make check` compile (CC13x2 headers); the release build uses the same source and
 the same `HWREG` definition. The host model adds the run-time view: in every RUNTIME=1 test run
@@ -373,6 +384,16 @@ The tests prove the platform logic against this model:
   with SRAM kept, every reset a power-on with SRAM lost). Every run of the real controller also
   checks that each PWRCTL change came with an AON sync, none while a radio command ran, and bit 0
   was never set;
+- the station-commanded controller of version 18 (`BOARD_DCDC_REMOTE=1`, section 12), driven by DCDC
+  directives in the station's replies: never on without one; the DC/DC block in every tailed frame and
+  its report rule; the gate's refusals answered REFUSED with the reason; every busy reason (uptime,
+  trial also after a confirmation, VDDS, mode, OTA, the 10 s gap); the request switched in the
+  directive's own quiet reply step, a lapse after 2 s, the off in every state (its deferral past a
+  closure frame is not exercised); repeated ons (the lease restarts, the attempt moves); the reverts
+  (link, sniff, keep_in_sniff, RESET, OTA) re-arming, and refusal for the boot after a failure close
+  (record, stats, the next boot refused by the record); argument errors (range, format, keep_in_sniff
+  not allowed); the cap on the station's lease; the log lines, the stats line with its id line, the
+  journal bit 3 and close reason 14; dry and real builds, power mode 2 and the field build;
 - the fault handler (reset, or the `BOARD_FAULT_HALT` loop that keeps a running watchdog
   fed);
 - the bootloader's trial boot and shutdown calls;

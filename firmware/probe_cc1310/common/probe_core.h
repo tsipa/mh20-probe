@@ -49,6 +49,14 @@ typedef struct {
      LINK_DR_APPLIED, LINK_DR_RANGE (no such scenario) or LINK_DR_UNSUPPORTED. NULL: no
      simulator in this image (the probe answers UNSUPPORTED). */
   uint8_t (*sim)(void *ctx, uint8_t arg);
+  /* Remote DC/DC control (protocol 6, DCDC directive; app/main.c "DC/DC on the fly", BOARD_DCDC_REMOTE):
+     called in the DIRECTIVE's step with its id, the argument bytes (n >= 1, longer accepted) and the
+     core's busy reason for a switch-on (0 = idle, else LINK_DCW_MODE / _OTA / _REBOOT / _TRIAL; off is
+     applied whatever it says). Returns LINK_DR_* and sets *det. NULL: no remote controller (the probe
+     answers UNSUPPORTED, LINK_DU_BUILD; no LINK_P_DCDC, no DC/DC block). */
+  uint8_t (*dcdc)(void *ctx, uint8_t dir_id, const uint8_t *args, uint8_t n, uint8_t busy, uint8_t *det);
+  /* Fills the DC/DC block of a frame with the status tail (built at TX time); set together with dcdc. */
+  void (*dcdc_block)(void *ctx, link_dcdc_t *out);
 } probe_platform_t;
 
 /* ---- Identity of the running image, filled by the platform at boot ----------------- */
@@ -319,6 +327,10 @@ const probe_rxq_t *probe_rxq(const probe_core_t *c);
 void probe_rxq_interval(probe_core_t *c, uint32_t now, probe_rxq_ivl_t *out);
 /* RSSI of the last station frame addressed to us (LINK_RSSI_NONE before any). */
 int8_t probe_last_rssi(const probe_core_t *c);
+/* The platform's own status in the tail changed (the DC/DC block, protocol 6): a status tail is due,
+   repeated in every heartbeat with a reply window and the contact open until a station reply follows
+   a frame that carried it. */
+void probe_report(probe_core_t *c);
 
 #ifdef __cplusplus
 }

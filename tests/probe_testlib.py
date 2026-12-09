@@ -70,16 +70,16 @@ def abort(target, seq=0, reason=0):
 
 
 # ---- Protocol 4: status tail, DIRECTIVE, remote parameters (docs/probe-link.md) ---------------
-PROTO = 5
+PROTO = 6
 DIRECTIVE = 0x87
 R_QUERY = 0x02  # ACK reply flag: "send your status tail"
 R_RXQ = 0x04    # ACK reply flag (protocol 5): "send your RX quality block"
-D_CONFIG, D_DEFAULTS, D_RESET, D_AWAKE, D_SIM = 1, 2, 3, 4, 5
-DR_NONE, DR_APPLIED, DR_ACCEPTED, DR_BUSY, DR_RANGE, DR_FORMAT, DR_UNSUPPORTED = range(7)
+D_CONFIG, D_DEFAULTS, D_RESET, D_AWAKE, D_SIM, D_DCDC = 1, 2, 3, 4, 5, 6
+DR_NONE, DR_APPLIED, DR_ACCEPTED, DR_BUSY, DR_RANGE, DR_FORMAT, DR_UNSUPPORTED, DR_REFUSED = range(8)
 DU_OP, DU_LAYOUT, DU_BUILD = 0, 1, 2
 SRC_DEFAULTS, SRC_PROBATION, SRC_CONFIRMED = 0, 1, 2
 RV_NONE, RV_LINK_LOST, RV_LINK_TIMEOUT, RV_SLEEP, RV_DEFAULTS = range(5)
-P_CHECKIN, P_BOOT, P_AWAKE, P_SIM, P_RXQ = 1, 2, 4, 8, 16  # P_RXQ: protocol 5, in every tail
+P_CHECKIN, P_BOOT, P_AWAKE, P_SIM, P_RXQ, P_DCDC = 1, 2, 4, 8, 16, 32  # P_RXQ: protocol 5, in every tail; P_DCDC: 6
 SIM_RESUME, SIM_STOP = 0xFE, 0xFF
 CFG_LAYOUT, CFG_DEFAULT, PROBATION_US = 1, 0xFFFF, 10_000_000
 AWAKE_UNIT_S, AWAKE_MAX_UNITS = 10, 180
@@ -143,6 +143,36 @@ def decode_rxq(b):
     return dict(zip(RXQ_NAMES, struct.unpack(RXQ_FMT, bytes(b[:RXQ_LEN]))))
 
 
+# ---- Protocol 6: the DC/DC block (docs/probe-link.md), the last bytes of a frame with the tail and P_DCDC ----
+DCDC_LEN, DCDC_LEASE_MAX = 8, 2000
+DCS_REFUSED, DCS_WAIT, DCS_READY, DCS_PENDING, DCS_ON = 1, 2, 3, 4, 5
+DCW_UPTIME, DCW_TRIAL, DCW_VDDS, DCW_MODE, DCW_REBOOT, DCW_OTA, DCW_GAP = range(1, 8)
+DCO = {n: i + 1 for i, n in enumerate('lease link sniff vdds rf ota flash reboot trial readback unexpected lost stuck '
+                                      'station'.split())}
+DCR = {n: i + 1 for i, n in enumerate('src lost open pwrctl vdds rf readback unexpected stuck'.split())}
+DCB_OPEN_AT_BOOT, DCB_REC, DCB_KEEP, DCB_LEASE = 1, 2, 4, 8
+
+
+def dcdc_block(state=DCS_WAIT, wait=0, close=0, refusal=0, attempt=0, flags=0, src=0, on_s=0, left=0, dry=False, length=DCDC_LEN):
+    """The block's bytes (wait only in WAIT, refusal only in REFUSED, as the encoder writes them); length > 8: a
+    later version's longer block (extra bytes 0xEE before the length byte)."""
+    b = bytes([(state & 7) | (8 if dry else 0) | ((wait & 15) << 4 if state == DCS_WAIT else 0),
+               (close & 15) | ((refusal & 15) << 4 if state == DCS_REFUSED else 0), attempt & 0xFF,
+               (flags & 15) | (src & 15) << 4]) + struct.pack('<H', on_s) + bytes([left & 0xFF])
+    return b + b'\xee' * (length - DCDC_LEN) + bytes([length])
+
+
+def decode_dcdc(b):
+    b = bytes(b)
+    return dict(state=b[0] & 7, dry=bool(b[0] & 8), wait=b[0] >> 4, close=b[1] & 15, refusal=b[1] >> 4, attempt=b[2],
+                flags=b[3] & 15, src=b[3] >> 4, on_s=struct.unpack_from('<H', b, 4)[0], left=b[6], length=b[-1])
+
+
+def dcdc_args(mode=1, lease=0, flags=0):
+    """DCDC directive arguments: mode, lease_s u16 LE, flags."""
+    return bytes([mode]) + struct.pack('<H', lease) + bytes([flags])
+
+
 def crc_fix_reference(f):
     """The single flipped bit that makes the entry f valid, found by brute force (every bit of every
     byte flipped in turn, the length byte included): byte << 3 | bit, 'ok', or None (no single bit,
@@ -194,12 +224,14 @@ _TAIL_NAMES = ('layout', 'cfg_id', 'cfg_state', 'pflags', 'dir_id', 'dir_res', '
 def decode(f):
     """Decodes a probe -> station frame; asserts length, CRC and body size (HELLO and HEARTBEAT
     exactly the minimum, the minimum plus the 8-byte status tail (has_tail, tail fields), or that
-    plus the 23-byte RX quality block (has_rxq, rxq fields))."""
+    plus the 23-byte RX quality block (has_rxq, rxq fields)); with P_DCDC in the tail the DC/DC
+    block must end the body (has_dcdc, dcdc fields, its length byte checked)."""
     f = bytes(f)
     n = f[0]
     assert 8 <= n <= 60 and len(f) == n + 1, f.hex()
     assert crc16(f[:n - 1]) == (f[n - 1] << 8 | f[n]), 'bad CRC ' + f.hex()
-    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'has_tail': False, 'has_rxq': False}
+    m = {'type': f[1], 'id': struct.unpack_from('<I', f, 2)[0], 'seq': f[6], 'has_tail': False, 'has_rxq': False,
+         'has_dcdc': False}
     body = f[7:n - 1]
     if f[1] == OTA_REQ:
         assert len(body) == 9
@@ -208,6 +240,11 @@ def decode(f):
     else:
         fmt, names = _PROBE_BODY[f[1]]
         size = struct.calcsize(fmt)
+        if f[1] in (HELLO, HEARTBEAT) and len(body) >= size + TAIL_LEN and body[size + 4] & P_DCDC:
+            k = body[-1]
+            assert DCDC_LEN <= k < RXQ_LEN and len(body) - k >= size + TAIL_LEN, body.hex()
+            m.update(has_dcdc=True, dcdc=decode_dcdc(body[-k:]))
+            body = body[:-k]
         if f[1] in (HELLO, HEARTBEAT) and len(body) == size + TAIL_LEN + RXQ_LEN:
             m.update(has_rxq=True, rxq=decode_rxq(body[size + TAIL_LEN:]))
             assert m['rxq']['layout'] == RXQ_LAYOUT, m

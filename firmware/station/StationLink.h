@@ -85,6 +85,9 @@ struct Config {
   // on its own in fixed-latency mode (see Link::rxqWanted). 0 = never: behave like a protocol 4
   // station.
   uint32_t rxqPeriodUs = 10000000u;
+  // Protocol 6: the probe's DC/DC block, the DCDC directive and the DC/DC memory (DcdcSync, DcdcRecord;
+  // needs directives). false = behave like a protocol 5 station (the tests model an older station with it).
+  bool dcdc = true;
 };
 
 constexpr uint32_t LATENCY_MIN_US = 1000, LATENCY_MAX_US = 60000;
@@ -98,6 +101,13 @@ constexpr uint32_t RESTART_WINDOW_US = 600000000u;  // restarts this soon after 
 constexpr uint8_t RESTART_STRIKES = 2;
 constexpr uint32_t OVERRIDE_WINDOW_US = 600000000u; // set changes by someone else this close together
 constexpr uint8_t OVERRIDE_STRIKES = 2;             // ... give CONFLICT (two stations paired to one probe)
+// DC/DC on the probe (protocol 6, docs/probe-link.md "Station-commanded DC/DC").
+constexpr uint32_t DCDC_PENDING_MAX_US = 600000000u;  // a DCDC slot waits this long for the probe's READY (a manual on)
+constexpr uint32_t DCDC_ON_WAIT_US = 5000000u;        // an accepted on must show ON in the block within this
+constexpr uint32_t DCDC_LEASE_GRACE_US = 10000000u;   // still ON this long after its lease: the station sends off
+constexpr uint32_t DCDC_RETRY_US = 30000000u;         // auto: after a lapse, BUSY or no answer, the next try this later
+constexpr uint8_t DCDC_AUTO_TRIES = 3;                // auto: tries per probe session
+constexpr uint32_t DCDC_SEQ_LOST_MAX = 30;            // uplink frames lost in a station minute while on: a failure
 
 enum : uint8_t { RECEIVE = 0, TRANSMIT = 1 };
 struct Action {
@@ -290,19 +300,25 @@ enum ParamState : uint8_t {
   PS_DISABLED, PS_UNKNOWN, PS_OLD_PROTO, PS_OLD_LAYOUT, PS_DEFAULTS, PS_PENDING, PS_SENT, PS_PROBATION, PS_IN_SYNC,
   PS_FAILED_NO_ANSWER, PS_FAILED_LINK, PS_FAILED_RESTART, PS_REJECTED, PS_LAYOUT, PS_CONFLICT, PS_UNKNOWN_SET
 };
-// One-shot directive slots (RESET, AWAKE, SIM), one each; a new command replaces the old one.
-enum SlotIndex : uint8_t { SLOT_RESET = 0, SLOT_AWAKE = 1, SLOT_SIM = 2, SLOTS = 3 };
+// One-shot directive slots (RESET, AWAKE, SIM, DCDC), one each; a new command replaces the old one. The
+// slot index is the op's offset from LINK_D_RESET (DCDC: op 6).
+enum SlotIndex : uint8_t { SLOT_RESET = 0, SLOT_AWAKE = 1, SLOT_SIM = 2, SLOT_DCDC = 3, SLOTS = 4 };
 enum SlotState : uint8_t {
   SL_NONE, SL_PENDING, SL_SENT, SL_ACCEPTED, SL_RUNNING,                       // not final
   SL_DONE, SL_ENDED, SL_FAILED, SL_REJECTED, SL_UNSUPPORTED, SL_EXPIRED, SL_CANCELLED  // final
 };
 enum SetupReason : uint8_t { SU_NONE, SU_READING, SU_SENDING, SU_CONFLICT, SU_RESET, SU_UNKNOWN_SET };
-enum EventKind : uint8_t { EV_NONE, EV_PARAM, EV_SLOT };
+enum EventKind : uint8_t { EV_NONE, EV_PARAM, EV_SLOT, EV_DCDC };
+// EV_DCDC events (LastEvent::state).
+enum DcdcEvent : uint8_t { DE_NONE, DE_FAILED, DE_BENIGN, DE_AUTO, DE_ADOPTED, DE_RECONCILE_OFF, DE_ENDED, DE_REARM };
 
 struct Slot {
   uint8_t state = SL_NONE, id = 0, tries = 0, result = 0, det = 0;
-  uint8_t arg = 0;               // AWAKE: units of LINK_AWAKE_UNIT_S; SIM: scenario / LINK_SIM_*
-  bool stamped = false;          // issuedUs set by the next feed() / poll() (apply() has no clock)
+  uint8_t arg = 0;               // AWAKE: units of LINK_AWAKE_UNIT_S; SIM: scenario / LINK_SIM_*; DCDC: the mode
+  uint8_t args[4] = {};          // the DIRECTIVE's argument bytes (RESET none, AWAKE / SIM arg, DCDC mode, lease LE, flags)
+  uint8_t nargs = 0;
+  bool stamped = false;          // issuedUs set by the next feed() / poll() (apply() has no clock); DCDC: again at
+                                 // the first send (its PENDING waits up to DCDC_PENDING_MAX_US for the probe)
   uint32_t issuedUs = 0, untilUs = 0;  // untilUs: the estimated end of a RUNNING AWAKE
 };
 struct ParamSync {
@@ -321,7 +337,65 @@ struct Inflight {  // at most one directive on the air
   uint8_t id = 0, op = 0;
   uint16_t cfgId = 0;   // CONFIG: the ID the probe must report
 };
-struct LastEvent { uint8_t kind = EV_NONE, op = 0, id = 0, state = 0, result = 0, det = 0; };
+struct LastEvent { uint8_t kind = EV_NONE, op = 0, id = 0, state = 0, result = 0, det = 0; uint16_t value = 0; };
+
+// ---- DC/DC on the probe (protocol 6) ------------------------------------------------------------
+// The station's memory of the paired probe's DC/DC, one fixed-size versioned NVS blob (namespace
+// "probe-dcdc", key "last"): the last attempt, its outcome, the sticky failure mark and the operator's
+// auto flag. A failure mark stops every push until `probe dcdc rearm`.
+enum DcdcOutcome : uint8_t { DO_NONE, DO_OPEN, DO_OK, DO_INTERRUPTED, DO_NOT_RUN, DO_FAILED, DO_COUNT };
+// Failure kinds (DcdcRecord::reason >> 4 while the mark is set): F1 the probe restarted during an attempt,
+// F2 the link was lost, F3 the probe closed it with a failure reason, F4 the probe reports DC/DC failure
+// evidence, F5 too many uplink losses while on.
+enum DcdcFail : uint8_t { DF_NONE, DF_REBOOT, DF_LINK, DF_REVERT, DF_PROBE, DF_QUALITY };
+constexpr uint8_t DRF_FAILED = 1, DRF_AUTO = 2, DRF_KEEP = 4;
+struct DcdcRecord {
+  static constexpr uint32_t MAGIC = 0x31444344u;  // "DCD1": layout of this NVS blob
+  uint32_t magic = MAGIC;
+  uint32_t probeId = 0;         // the paired probe this record belongs to
+  uint8_t id = 0;               // dir_id of the last attempt (0 = none)
+  uint8_t mode = 0;             // 1 = on
+  uint16_t lease = 0;           // s, 0 = until a revert
+  uint8_t outcome = DO_NONE;    // DcdcOutcome
+  uint8_t reason = 0;           // DO_OK: the close reason; the mark set: kind (DF_*) << 4 | the probe's reason
+  uint8_t flags = 0;            // DRF_FAILED, DRF_AUTO, DRF_KEEP (the last attempt's keep_in_sniff)
+  uint8_t reserved = 0;
+  uint16_t startBoot = 0;       // station boot number at the start
+  uint16_t onS = 0;             // seconds on, as last reported (saturating)
+  uint32_t startS = 0;          // station uptime s at the start
+  bool valid() const {
+    return magic == MAGIC && reserved == 0 && outcome < DO_COUNT && mode <= 1 && lease <= LINK_DCDC_LEASE_MAX_S && flags <= 7;
+  }
+};
+static_assert(sizeof(DcdcRecord) == 24, "DcdcRecord is stored as an NVS blob: change MAGIC with the layout");
+enum DcdcPhase : uint8_t { DP_NONE, DP_STARTING, DP_ON };
+// The station's view of the probe's DC/DC (RAM; rec is the NVS part).
+struct DcdcSync {
+  uint8_t phase = DP_NONE;       // our attempt: accepted (STARTING, until the block shows ON) or on
+  uint8_t id = 0;                // its dir_id
+  uint16_t lease = 0;            // s, 0 = none
+  bool keep = false;
+  bool slept = false;            // a SLEEP of ours went out during the attempt (its SNIFF close is benign)
+  bool relinkOff = false;        // F2: send off at the relink if the probe still reports ON
+  bool leaseOff = false;         // the lease watchdog has sent its off
+  bool wasOnInWindow = false;    // phase was ON at some point in the running station window (F5)
+  uint32_t onSinceUs = 0;        // the attempt's switch-on, from the block's on_s
+  uint32_t acceptedUs = 0;       // ACCEPTED: it must show ON within DCDC_ON_WAIT_US
+  uint16_t onS = 0;              // on_s of our attempt, as last reported
+  bool autoSlot = false;         // the DCDC slot was created by auto
+  bool sessionPushed = false;    // auto: an attempt of this probe session reached ON
+  uint8_t autoTries = 0;         // auto: slots of this session that ended without ON
+  bool retryTimer = false;       // auto: no new try before retryAtUs
+  uint32_t retryAtUs = 0;
+  bool restartCheck = false;     // the station restarted with an attempt open: judged at the first block
+  bool recInvalid = false;       // setDcdcRecord() got an invalid blob (the sketch prints its message)
+  uint16_t evidenceKey = 0;      // the refusal already judged in this probe boot (F4, dcdcEvidence(); 0 = none)
+  uint8_t failKind = DF_NONE, failReason = 0, failSrc = 0, failId = 0;  // the mark, for the texts
+  uint16_t failOnS = 0;
+  uint16_t boot = 0;             // station boot number (setDcdcBoot)
+  DcdcRecord rec;
+  uint32_t recGeneration = 0;    // changes of rec (the sketch writes it to NVS)
+};
 
 // How long the contact stayed closed (closed_ms of the RELEASED frames: from the closing
 // edge to the release that stayed open), to spot electrical noise on the machine: noise shows
@@ -368,6 +442,10 @@ struct ProbeInfo {
   bool tailKnown = false, oldKnown = false;
   link_tail_t tail = {};
   uint8_t queries = 0;                // ACKs with LINK_R_QUERY since the last HELLO
+  // Protocol 6: the last DC/DC block (a probe whose tail carries LINK_P_DCDC), and when it came.
+  bool dcdcKnown = false;
+  link_dcdc_t dcdc = {};
+  uint32_t dcdcAtUs = 0;
 };
 
 enum Command : uint8_t {
@@ -384,9 +462,14 @@ enum Command : uint8_t {
   CMD_RESET,           // RESET directive
   CMD_AWAKE,           // arg = units of LINK_AWAKE_UNIT_S (0 = end now)
   CMD_SIM,             // arg = scenario 0..253, LINK_SIM_RESUME or LINK_SIM_STOP
-  CMD_RXQ              // `probe rxq`: ask for the probe's RX quality block once (also in fixed-latency mode)
+  CMD_RXQ,             // `probe rxq`: ask for the probe's RX quality block once (also in fixed-latency mode)
+  CMD_DCDC_SHOW,       // `probe dcdc`
+  CMD_DCDC_ON,         // arg = lease s (0 = until a revert, at most LINK_DCDC_LEASE_MAX_S)
+  CMD_DCDC_OFF,        // also sets auto off
+  CMD_DCDC_REARM,      // clears the failure mark
+  CMD_DCDC_AUTO        // arg = 1 on, 0 off
 };
-enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID, RES_UNCHANGED };
+enum Result : uint8_t { RES_OK, RES_INFO, RES_NO_BUNDLE, RES_INVALID, RES_UNCHANGED, RES_BLOCKED };
 // Errors of `probe config set|default` (ParsedCommand::error).
 enum ConfigError : uint8_t { CE_NONE, CE_UNKNOWN_NAME, CE_NOT_A_NUMBER, CE_OUT_OF_RANGE, CE_MISSING_VALUE };
 
@@ -460,7 +543,8 @@ inline ParsedCommand parse(const char *line) {
     {"help", CMD_HELP}, {"status", CMD_STATUS}, {"sleep", CMD_SLEEP}, {"wake", CMD_WAKE}, {"hold", CMD_HOLD},
     {"pair", CMD_PAIR}, {"update", CMD_UPDATE}, {"update off", CMD_UPDATE_OFF}, {"latency off", CMD_LATENCY_OFF},
     {"stats save", CMD_STATS_SAVE}, {"stats reset", CMD_STATS_RESET}, {"reset", CMD_RESET},
-    {"config", CMD_CONFIG_SHOW}, {"config retry", CMD_CONFIG_RETRY}, {"rxq", CMD_RXQ}};
+    {"config", CMD_CONFIG_SHOW}, {"config retry", CMD_CONFIG_RETRY}, {"rxq", CMD_RXQ}, {"dcdc", CMD_DCDC_SHOW},
+    {"dcdc on", CMD_DCDC_ON}, {"dcdc off", CMD_DCDC_OFF}, {"dcdc rearm", CMD_DCDC_REARM}};
   for (const auto &w : words) if (sameText(line, w.text)) { r.cmd = w.cmd; return r; }
   r.cmd = CMD_INVALID;
   const char *a;
@@ -486,6 +570,12 @@ inline ParsedCommand parse(const char *line) {
     else if (!parseDecimal(a, 3, v) && v < LINK_SIM_RESUME) { r.cmd = CMD_SIM; r.arg = v; }
   } else if ((a = afterWord(line, "latency ")) != nullptr) {
     if (!parseDecimal(a, 6, v) && v >= LATENCY_MIN_US && v <= LATENCY_MAX_US) { r.cmd = CMD_LATENCY; r.arg = v; }
+  } else if ((a = afterWord(line, "dcdc on ")) != nullptr) {
+    if (!parseDecimal(a, 4, v) && v <= LINK_DCDC_LEASE_MAX_S) { r.cmd = CMD_DCDC_ON; r.arg = v; }
+  } else if (sameText(line, "dcdc auto on")) {
+    r.cmd = CMD_DCDC_AUTO; r.arg = 1;
+  } else if (sameText(line, "dcdc auto off")) {
+    r.cmd = CMD_DCDC_AUTO; r.arg = 0;
   }
   return r;
 }
@@ -564,10 +654,40 @@ class Link {
   RelinkRecord lastRelink;
   bool rxqWant = false;          // ask in every ACK until a block arrives (set at a relink)
   bool rxqAsk = false;           // ... asked for by the operator (`probe rxq`), also in fixed-latency mode
+  // DC/DC on the probe (protocol 6): our attempts, the failure rules, auto, the NVS record. The record belongs
+  // to the paired probe (rec.probeId): unpairing keeps it, another probe's first frame starts a fresh one.
+  DcdcSync dcdc;
+  uint64_t upUs = 0;             // station uptime (the clock of feed() / poll(), forward only)
 
   void begin(const Config &c = Config()) {
     *this = Link();
     cfg = c;
+  }
+  // Boot counter of the station (NVS "probe-dcdc"/"boots", incremented once per boot by the sketch).
+  void setDcdcBoot(uint32_t n) { dcdc.boot = uint16_t(n); }
+  // The DC/DC record restored from NVS at boot (does not change recGeneration). Invalid data (another blob
+  // version, an interrupted write, a value out of range) gives a fresh record: auto off, no failure mark
+  // (returns false, dcdc.recInvalid). An attempt the record shows open was cut by the station's restart
+  // (normally a machine power-off): INTERRUPTED, then judged by the probe's block at the relink.
+  bool setDcdcRecord(const DcdcRecord &r) {
+    const bool ok = r.valid();
+    dcdc.rec = ok ? r : DcdcRecord();
+    dcdc.recInvalid = !ok;
+    dcdc.restartCheck = ok && r.outcome == DO_OPEN;
+    if (dcdc.restartCheck) dcdc.rec.outcome = DO_INTERRUPTED;
+    return ok;
+  }
+  bool dcdcFailed() const { return (dcdc.rec.flags & DRF_FAILED) != 0; }
+  bool dcdcAuto() const { return (dcdc.rec.flags & DRF_AUTO) != 0; }
+  // The probe has the remote controller (its tail carries LINK_P_DCDC); known to lack it.
+  bool dcdcSupported() const { return probe.tailKnown && (probe.tail.pflags & LINK_P_DCDC); }
+  bool dcdcLacking() const { return probe.oldKnown || (probe.tailKnown && !(probe.tail.pflags & LINK_P_DCDC)); }
+  // The DCDC slot holds an on (else an off, or nothing).
+  bool dcdcSlotOn() const { const Slot &s = slot[SLOT_DCDC]; return s.nargs && s.args[0] == LINK_DCDC_MODE_ACTIVE; }
+  // A pending DCDC on goes out only to a probe whose block says READY (else the window serves the rest).
+  bool dcdcSendable() const {
+    return probe.dcdcKnown && probe.dcdc.state == LINK_DCS_READY && dcdcSupported() && ps.mark != PM_CONFLICT && !sleepMode &&
+           !dcdcFailed();
   }
   // Desired set restored from NVS at boot (does not change cfgGeneration): invalid data (another
   // blob version, an interrupted write, a value out of range) gives the probe's defaults.
@@ -742,6 +862,7 @@ class Link {
   const Action &feed(const uint8_t *f, size_t n, uint32_t endUs, int8_t rssi, uint8_t lqi = LQI_NONE) {
     act.kind = RECEIVE; act.len = 0;
     rxHold = false;
+    tick(endUs);
     link_msg_t m;
     if (!f || !n) { ++stats.framesBad; ++stats.discarded; ++cur.discarded; lastFeed = FEED_DISCARDED; return act; }
     if (!link_decode(f, n, &m)) {
@@ -754,6 +875,12 @@ class Link {
     if (!accept(m)) { ++stats.foreign; ++cur.foreign; return act; }
     lastFeed = FEED_OK;
     ++stats.framesOk;
+    if (cfg.dcdc && dcdc.rec.probeId != pairedId) {  // another probe: its own record (auto off, no mark)
+      dcdc.rec = DcdcRecord();
+      dcdc.rec.probeId = pairedId;
+      dcdc.restartCheck = false;
+      ++dcdc.recGeneration;
+    }
     // After READY dropped (no frame for readyTimeoutUs) trig_count is not compared with
     // the old value: the probe may have restarted from 0 with its HELLO lost in a WAKE
     // collision, and a closure missed while unlinked is stale anyway (READY was low).
@@ -864,6 +991,7 @@ class Link {
 
   const Action &poll(uint32_t now) {
     act.kind = RECEIVE; act.len = 0;
+    tick(now);
     // Expire timestamp-based state first, so nothing compares against a stale time.
     if (tripPending && reached(now, tripAt)) tripPending = false;
     if (holding && reached(now, holdUntil)) holding = false;
@@ -873,7 +1001,7 @@ class Link {
     directiveTimers(now);
     metricTimers(now);
     const bool isLinked = linked(now);
-    if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; noteLoss(now); }
+    if (wasLinked && !isLinked) { ++stats.losses; holdRun = false; noteLoss(now); dcdcLoss(); }
     wasLinked = isLinked;
     if (hasRx && reached(now, lastRxUs + cfg.rewakeUs)) hasRx = false;
     if (txPending) {
@@ -908,9 +1036,12 @@ class Link {
     for (uint8_t i = 0; i < SLOTS; ++i) {
       const Slot &s = slot[i];
       if (!s.stamped) continue;
-      if (expires(i)) at(s.issuedUs + EXPIRE_US);
-      else if (s.state == SL_RUNNING) at(s.untilUs);
+      if (expires(i)) at(s.issuedUs + expiryUs(i));
+      else if (s.state == SL_RUNNING && i == SLOT_AWAKE) at(s.untilUs);
     }
+    if (dcdc.phase == DP_STARTING) at(dcdc.acceptedUs + DCDC_ON_WAIT_US);
+    if (dcdc.phase == DP_ON && dcdc.lease && !dcdc.leaseOff) at(dcdcLeaseEnd());
+    if (dcdc.retryTimer) at(dcdc.retryAtUs);
     return best;
   }
 
@@ -952,6 +1083,38 @@ class Link {
       case CMD_RXQ:  // RES_INFO: the probe has not shown LINK_P_RXQ (yet); asked once it does
         rxqAsk = true;
         return probe.tailKnown && (probe.tail.pflags & LINK_P_RXQ) ? RES_OK : RES_INFO;
+      case CMD_DCDC_SHOW: return RES_INFO;
+      case CMD_DCDC_ON:  // one attempt, sent once the probe reports READY; auto unchanged
+        dcdcBind();
+        if (!cfg.directives || !cfg.dcdc || dcdcLacking()) return RES_INVALID;
+        if (dcdcFailed()) return RES_BLOCKED;
+        dcdcCommand(LINK_DCDC_MODE_ACTIVE, uint16_t(arg > LINK_DCDC_LEASE_MAX_S ? LINK_DCDC_LEASE_MAX_S : arg), false, false);
+        return RES_OK;
+      case CMD_DCDC_OFF: {  // "no": auto off, and an off to the probe if it may be on
+        dcdcBind();
+        if (dcdcAuto()) { dcdc.rec.flags = uint8_t(dcdc.rec.flags & ~DRF_AUTO); ++dcdc.recGeneration; }
+        const bool mayBeOn = !probe.dcdcKnown || probe.dcdc.state == LINK_DCS_ON || probe.dcdc.state == LINK_DCS_PENDING ||
+                             dcdc.phase != DP_NONE;
+        if (mayBeOn) dcdcOff();
+        else if (dcdcSlotOn() && slotOpen(SLOT_DCDC)) setSlot(SLOT_DCDC, SL_CANCELLED);
+        return RES_OK;
+      }
+      case CMD_DCDC_REARM:
+        dcdcBind();
+        if (!dcdcFailed()) return RES_UNCHANGED;
+        dcdc.rec.flags = uint8_t(dcdc.rec.flags & ~DRF_FAILED);
+        dcdc.failKind = DF_NONE;
+        dcdcSessionReset();
+        ++dcdc.recGeneration;
+        dcdcEvent(DE_REARM);
+        return RES_OK;
+      case CMD_DCDC_AUTO:
+        dcdcBind();
+        if (bool(arg) == dcdcAuto()) return RES_UNCHANGED;
+        dcdc.rec.flags = uint8_t(arg ? dcdc.rec.flags | DRF_AUTO : dcdc.rec.flags & ~DRF_AUTO);
+        if (arg) dcdcSessionReset();
+        ++dcdc.recGeneration;
+        return RES_OK;
       default: return RES_INVALID;
     }
   }
@@ -984,6 +1147,7 @@ class Link {
   // ---- Link metrics ---------------------------------------------------------------------------
   // Ends the running window at now: last = cur (with its start and length), cur starts again.
   void closeWindow(uint32_t now) {
+    dcdcQuality();
     last = cur;
     last.startUs = windowStartUs;
     last.durUs = now - windowStartUs;
@@ -1037,6 +1201,18 @@ class Link {
   bool everLinked = false;                 // a frame of the paired probe since start (or pairing)
   bool lastCheckin = false;                // the last frame carried a tail with LINK_P_CHECKIN
   bool lastReplySleep = false;             // the last reply built was SLEEP
+  bool upSet = false;                      // upUs: upLastUs holds the last clock reading
+  uint32_t upLastUs = 0;
+  uint32_t nowUs = 0;                      // the time of the feed() / poll() being handled
+
+  // The clock of every feed() and poll(): the uptime moves forward only (a frame stamped slightly before the
+  // last poll changes nothing).
+  void tick(uint32_t now) {
+    nowUs = now;
+    if (!upSet) { upSet = true; upLastUs = now; return; }
+    const int32_t d = since(now, upLastUs);
+    if (d > 0) { upUs += uint32_t(d); upLastUs = now; }
+  }
 
   // ---- Link metrics -------------------------------------------------------------------------
   // Every accepted frame of the paired probe, before lastRxUs moves: the window's frame, RSSI
@@ -1151,6 +1327,13 @@ class Link {
     ps = ParamSync();
     idSeeded = false; nextId = 1;
     bootRun = false;
+    // DC/DC: the session state goes; the record (bound to a probe id) stays.
+    DcdcSync d;
+    d.rec = dcdc.rec; d.recGeneration = dcdc.recGeneration; d.boot = dcdc.boot; d.recInvalid = dcdc.recInvalid;
+    d.restartCheck = dcdc.restartCheck;
+    d.failKind = dcdc.failKind; d.failReason = dcdc.failReason; d.failSrc = dcdc.failSrc; d.failId = dcdc.failId;
+    d.failOnS = dcdc.failOnS;
+    dcdc = d;
   }
 
   // ---- Remote parameters and directives (protocol 4) ------------------------------------------
@@ -1221,7 +1404,12 @@ class Link {
     if (hello) probe.queries = 0;
     retarget();
     if (tail) bookkeeping(m, now, fresh, reboot);
+    if (dcdcActive()) {  // before judge(): whether this station planned a reboot (its RESET in flight)
+      if (reboot) dcdcReboot(m);
+      if (hello && (fresh || reboot)) dcdcSessionReset();  // a new probe session: auto may push once more
+    }
     judge(m, flags, now, boot, reboot);
+    if (dcdcActive() && tail) dcdcFrame(m, now);
     retarget();
     noteParamState();
     return boot;
@@ -1356,9 +1544,12 @@ class Link {
         if (i == SLOT_AWAKE && s.arg) { s.untilUs = now + uint32_t(s.arg) * LINK_AWAKE_UNIT_S * 1000000u; setSlot(i, SL_RUNNING); }
         else setSlot(i, i == SLOT_AWAKE ? SL_ENDED : SL_DONE);
         break;
-      case LINK_DR_ACCEPTED: setSlot(i, SL_ACCEPTED); break;
+      case LINK_DR_ACCEPTED:
+        setSlot(i, SL_ACCEPTED);
+        if (i == SLOT_DCDC) dcdcAccepted(now);  // the block of this frame (dcdcFrame()) may already show it on
+        break;
       case LINK_DR_BUSY: retry(i, LINK_DR_BUSY, now); break;
-      case LINK_DR_RANGE: case LINK_DR_FORMAT: setSlot(i, SL_REJECTED); break;
+      case LINK_DR_RANGE: case LINK_DR_FORMAT: case LINK_DR_REFUSED: setSlot(i, SL_REJECTED); break;
       case LINK_DR_UNSUPPORTED: setSlot(i, SL_UNSUPPORTED); break;
       default: retry(i, LINK_DR_NONE, now); break;
     }
@@ -1377,6 +1568,12 @@ class Link {
     if (s.state == state) return;
     s.state = state;
     if (inflight.on && inflight.op == LINK_D_RESET + i && state >= SL_DONE) inflight.on = false;
+    // Auto: a slot of its own that ended without the probe switching on counts as a try (30 s to the next).
+    if (i == SLOT_DCDC && dcdc.autoSlot && state >= SL_DONE && state != SL_ENDED) {
+      dcdc.autoSlot = false;
+      if (dcdc.autoTries < 0xFF) ++dcdc.autoTries;
+      dcdc.retryTimer = true; dcdc.retryAtUs = nowUs + DCDC_RETRY_US;
+    }
     if (state < SL_ACCEPTED) return;  // sending is no news
     lastEvent = LastEvent();
     lastEvent.kind = EV_SLOT; lastEvent.op = uint8_t(LINK_D_RESET + i); lastEvent.id = s.id; lastEvent.state = state;
@@ -1390,6 +1587,7 @@ class Link {
     if (inflight.on && inflight.op == LINK_D_RESET + i) inflight.on = false;
     slot[i] = Slot();
     slot[i].state = SL_PENDING; slot[i].arg = uint8_t(arg);
+    slot[i].args[0] = uint8_t(arg); slot[i].nargs = i == SLOT_RESET ? 0 : 1;  // RESET: none; AWAKE, SIM: arg
     return RES_OK;
   }
   // Time stamps for commands given since the last feed() / poll(), then expiry: nothing runs
@@ -1410,11 +1608,15 @@ class Link {
     stamp(now);
     for (uint8_t i = 0; i < SLOTS; ++i) {
       const Slot &s = slot[i];
-      if (expires(i) && reached(now, s.issuedUs + EXPIRE_US)) setSlot(i, SL_EXPIRED);
-      else if (s.state == SL_RUNNING && reached(now, s.untilUs)) setSlot(i, SL_ENDED);
+      if (expires(i) && reached(now, s.issuedUs + expiryUs(i))) setSlot(i, SL_EXPIRED);
+      else if (i == SLOT_AWAKE && s.state == SL_RUNNING && reached(now, s.untilUs)) setSlot(i, SL_ENDED);
     }
     if (ps.suspect && reached(now, ps.suspectUntil)) { ps.suspect = false; ps.restartStrikes = 0; }
     if (ps.overrideTimer && reached(now, ps.overrideUntil)) { ps.overrideTimer = false; ps.overrideStrikes = 0; }
+    // DC/DC: an accepted on that never shows ON lapses; the lease watchdog; the auto backoff.
+    if (dcdc.phase == DP_STARTING && reached(now, dcdc.acceptedUs + DCDC_ON_WAIT_US)) dcdcLapse(now, false);
+    if (dcdc.phase == DP_ON && dcdc.lease && !dcdc.leaseOff && reached(now, dcdcLeaseEnd())) { dcdc.leaseOff = true; dcdcOff(); }
+    if (dcdc.retryTimer && reached(now, dcdc.retryAtUs)) dcdc.retryTimer = false;
   }
   // An event line for the operator when the parameter state settles or fails.
   void noteParamState() {
@@ -1442,13 +1644,13 @@ class Link {
            otaState != OTA_TRANSFER && otaState != OTA_VERIFY && !inflight.on;
   }
   bool pushWanted() const { return target() != PT_NONE && !paramMatch() && ps.sends < SENDS_MAX; }
-  void sendSlot(uint8_t i) {
+  void sendSlot(uint8_t i, uint32_t now) {
     Slot &s = slot[i];
     if (!s.id) s.id = takeId();
+    if (i == SLOT_DCDC && !s.tries) { s.issuedUs = now; s.stamped = true; }  // its SENT / ACCEPTED expiry from here
     ++s.tries;
     const uint8_t op = uint8_t(LINK_D_RESET + i);
-    const uint8_t arg[1] = {s.arg};
-    act.len = uint8_t(link_encode_directive(act.frame, pairedId, seq++, s.id, op, arg, i == SLOT_RESET ? 0 : 1));
+    act.len = uint8_t(link_encode_directive(act.frame, pairedId, seq++, s.id, op, s.args, s.nargs));
     inflight.on = true; inflight.id = s.id; inflight.op = op; inflight.cfgId = 0;
     setSlot(i, SL_SENT);
     ++stats.directives;
@@ -1466,6 +1668,262 @@ class Link {
     }
     inflight.on = true; inflight.id = id;
     ++ps.sends; ++stats.directives; ++stats.configs;
+  }
+
+  // ---- DC/DC on the probe (protocol 6, docs/probe-link.md "Station-commanded DC/DC") ------------------------
+  // The probe decides nothing on its own: the station sends every on (an operator's `probe dcdc on`, or auto
+  // once per probe session when the probe's block says READY) and says "no" (off) whenever something looks
+  // wrong. Our attempt is tracked through the probe's DC/DC block (phase); failures set a sticky mark (F1-F5)
+  // that stops every push until `probe dcdc rearm`. Every timer is below 2^31 us.
+  bool dcdcActive() const { return cfg.directives && cfg.dcdc; }
+  bool slotOpen(uint8_t i) const {
+    const uint8_t s = slot[i].state;
+    return s == SL_PENDING || s == SL_SENT || s == SL_ACCEPTED || s == SL_RUNNING;
+  }
+  uint32_t expiryUs(uint8_t i) const { return i == SLOT_DCDC && slot[i].state == SL_PENDING ? DCDC_PENDING_MAX_US : EXPIRE_US; }
+  uint32_t dcdcLeaseEnd() const { return dcdc.onSinceUs + uint32_t(dcdc.lease) * 1000000u + DCDC_LEASE_GRACE_US; }
+  // The record belongs to the paired probe: another probe's starts fresh (auto off, no mark).
+  void dcdcBind() {
+    if (!paired || dcdc.rec.probeId == pairedId) return;
+    dcdc.rec = DcdcRecord();
+    dcdc.rec.probeId = pairedId;
+    dcdc.restartCheck = false;
+    ++dcdc.recGeneration;
+  }
+  void dcdcEvent(uint8_t e, uint8_t id = 0, uint8_t result = 0, uint8_t det = 0, uint16_t value = 0) {
+    lastEvent = LastEvent();
+    lastEvent.kind = EV_DCDC; lastEvent.op = LINK_D_DCDC; lastEvent.state = e; lastEvent.id = id;
+    lastEvent.result = result; lastEvent.det = det; lastEvent.value = value;
+    ++eventGeneration;
+  }
+  void dcdcSessionReset() { dcdc.sessionPushed = false; dcdc.autoTries = 0; dcdc.retryTimer = false; }
+  // The DCDC slot gets a new directive (replaces any older one, like command()).
+  void dcdcCommand(uint8_t mode, uint16_t lease, bool keep, bool automatic) {
+    if (inflight.on && inflight.op == LINK_D_DCDC) inflight.on = false;
+    Slot &s = slot[SLOT_DCDC];
+    s = Slot();
+    s.state = SL_PENDING; s.arg = mode;
+    s.args[0] = mode; s.args[1] = uint8_t(lease); s.args[2] = uint8_t(lease >> 8); s.args[3] = keep ? uint8_t(LINK_DCDC_F_KEEP) : 0u;
+    s.nargs = uint8_t(LINK_DCDC_ARGS);
+    dcdc.autoSlot = automatic;
+  }
+  // "No": an off for the probe (always applied there), unless one is already on its way.
+  void dcdcOff() {
+    if (!dcdcActive() || dcdcLacking()) return;
+    const Slot &s = slot[SLOT_DCDC];
+    if (s.nargs && !dcdcSlotOn() && (s.state == SL_PENDING || s.state == SL_SENT)) return;
+    dcdcCommand(LINK_DCDC_MODE_LDO, 0, false, false);
+  }
+  // A failure mark (sticky): no further push, an on not yet running is cancelled. attempt: it concerns an
+  // attempt of ours (its outcome becomes FAILED).
+  void dcdcMark(uint8_t kind, uint8_t reason, uint8_t src, uint8_t id, uint16_t onS, bool attempt = true) {
+    if (dcdcFailed()) return;
+    DcdcRecord &r = dcdc.rec;
+    r.flags = uint8_t(r.flags | DRF_FAILED);
+    r.reason = uint8_t(kind << 4 | (reason > 15 ? 15 : reason));
+    if (attempt) { r.outcome = DO_FAILED; r.onS = onS; }
+    dcdc.failKind = kind; dcdc.failReason = reason; dcdc.failSrc = src; dcdc.failId = id; dcdc.failOnS = onS;
+    ++dcdc.recGeneration;
+    const uint8_t st = slot[SLOT_DCDC].state;
+    if (dcdcSlotOn() && (st == SL_PENDING || st == SL_SENT || st == SL_ACCEPTED)) setSlot(SLOT_DCDC, SL_CANCELLED);
+    dcdcEvent(DE_FAILED, id, kind, reason, onS);
+  }
+  // judge(): our on was ACCEPTED: the attempt starts (the record shows it open).
+  void dcdcAccepted(uint32_t now) {
+    if (!dcdcSlotOn()) return;
+    const Slot &s = slot[SLOT_DCDC];
+    dcdc.phase = DP_STARTING; dcdc.id = s.id; dcdc.lease = link_get16(s.args + 1);
+    dcdc.keep = (s.args[3] & LINK_DCDC_F_KEEP) != 0;
+    dcdc.acceptedUs = now; dcdc.onS = 0;
+    dcdc.slept = dcdc.relinkOff = dcdc.leaseOff = false;
+    DcdcRecord &r = dcdc.rec;
+    r.probeId = pairedId; r.id = s.id; r.mode = 1; r.lease = dcdc.lease; r.outcome = DO_OPEN;
+    if (!dcdcFailed()) r.reason = 0;
+    r.flags = uint8_t((r.flags & ~DRF_KEEP) | (dcdc.keep ? DRF_KEEP : 0));
+    r.startBoot = dcdc.boot; r.startS = uint32_t(upUs / 1000000u); r.onS = 0;
+    ++dcdc.recGeneration;
+  }
+  // The block shows our attempt on.
+  void dcdcRunning(const link_dcdc_t &b, uint32_t now) {
+    dcdc.phase = DP_ON;
+    dcdc.onSinceUs = now - uint32_t(b.on_s) * 1000000u;
+    dcdc.onS = b.on_s;
+    dcdc.wasOnInWindow = true;
+    if (dcdc.autoSlot) dcdc.sessionPushed = true;
+    Slot &s = slot[SLOT_DCDC];
+    if (dcdcSlotOn() && s.id == dcdc.id && (s.state == SL_SENT || s.state == SL_ACCEPTED)) setSlot(SLOT_DCDC, SL_RUNNING);
+  }
+  // An accepted on that did not switch (the block says READY / WAIT, or nothing within DCDC_ON_WAIT_US): sent
+  // again within the slot's budget; refused for the probe's boot: rejected.
+  void dcdcLapse(uint32_t now, bool refused) {
+    dcdc.phase = DP_NONE;
+    if (!dcdcFailed() && dcdc.rec.outcome == DO_OPEN) { dcdc.rec.outcome = DO_NOT_RUN; ++dcdc.recGeneration; }
+    Slot &s = slot[SLOT_DCDC];
+    if (!(dcdcSlotOn() && s.id == dcdc.id && s.state == SL_ACCEPTED)) return;
+    if (refused) { s.result = LINK_DR_REFUSED; s.det = probe.dcdc.refusal; setSlot(SLOT_DCDC, SL_REJECTED); }
+    else retry(SLOT_DCDC, LINK_DR_NONE, now);
+  }
+  // F3: our attempt ended at the probe with this close reason. Benign: lease, station, sniff after our SLEEP,
+  // OTA, flash, a planned reboot, trial; a failure otherwise (link, vdds, rf, readback, unexpected, lost, stuck,
+  // sniff without our SLEEP).
+  void dcdcClosed(uint8_t close, uint16_t onS) {
+    const uint8_t id = dcdc.id;
+    dcdc.phase = DP_NONE;
+    Slot &s = slot[SLOT_DCDC];
+    if (dcdcSlotOn() && s.id == id && s.state == SL_RUNNING) { s.result = close; setSlot(SLOT_DCDC, SL_ENDED); }
+    const bool fail = close == LINK_DCO_LINK || close == LINK_DCO_VDDS || close == LINK_DCO_RF || close == LINK_DCO_READBACK ||
+                      close == LINK_DCO_UNEXPECTED || close == LINK_DCO_LOST || close == LINK_DCO_STUCK ||
+                      (close == LINK_DCO_SNIFF && !dcdc.slept);
+    dcdc.rec.onS = onS;
+    if (!dcdcFailed()) { dcdc.rec.outcome = DO_OK; dcdc.rec.reason = close; }
+    ++dcdc.recGeneration;
+    dcdcEvent(DE_ENDED, id, close, 0, onS);
+    if (fail) dcdcMark(DF_REVERT, close, 0, id, onS);
+  }
+  // F1: the probe restarted (a HELLO with BOOT and a new reset) while our on was sent, accepted or running,
+  // and this station did not plan it (its RESET in flight, or an update): a failure, reason the reset source.
+  void dcdcReboot(const link_msg_t &m) {
+    const Slot &d = slot[SLOT_DCDC];
+    const bool trying = dcdc.phase != DP_NONE || (dcdcSlotOn() && d.state == SL_SENT);
+    dcdc.relinkOff = false;  // the restart came back on the LDO
+    dcdc.evidenceKey = 0;
+    if (!trying) return;
+    const uint8_t rs = slot[SLOT_RESET].state;
+    const bool ota = otaAtFrame == OTA_OFFERED || otaAtFrame == OTA_TRANSFER || otaAtFrame == OTA_VERIFY;
+    const uint8_t id = dcdc.phase != DP_NONE ? dcdc.id : d.id;
+    const bool attempt = dcdc.phase != DP_NONE;
+    dcdc.phase = DP_NONE;
+    if (dcdcSlotOn() && (d.state == SL_RUNNING || d.state == SL_ACCEPTED)) setSlot(SLOT_DCDC, SL_ENDED);
+    if (rs == SL_SENT || rs == SL_ACCEPTED || ota) {
+      if (attempt && !dcdcFailed()) {
+        dcdc.rec.outcome = DO_OK; dcdc.rec.reason = ota ? LINK_DCO_OTA : LINK_DCO_REBOOT; dcdc.rec.onS = dcdc.onS;
+        ++dcdc.recGeneration;
+      }
+    } else {
+      dcdcMark(DF_REBOOT, m.u.hello.reset_reason, 0, id, dcdc.onS);
+    }
+  }
+  // F2 (poll()): READY dropped during our attempt, not caused by this station (its SLEEP, an update, its RESET):
+  // a failure; if the probe still reports ON at the relink, the station sends off.
+  void dcdcLoss() {
+    if (!dcdcActive() || dcdc.phase == DP_NONE || sleepMode || lastReplySleep || updating() || resetPending()) return;
+    dcdcMark(DF_LINK, 0, 0, dcdc.id, dcdc.onS);
+    dcdc.relinkOff = true;
+  }
+  // F5 (closeWindow()): too many uplink losses in a station minute during which our attempt was on.
+  void dcdcQuality() {
+    if (dcdcActive() && dcdc.wasOnInWindow && cur.seqLost >= DCDC_SEQ_LOST_MAX && !dcdcFailed()) {
+      dcdcMark(DF_QUALITY, uint8_t(cur.seqLost > 255u ? 255u : cur.seqLost), 0, dcdc.id, dcdc.onS);
+      dcdcOff();
+    }
+    dcdc.wasOnInWindow = dcdc.phase == DP_ON;
+  }
+  // Every frame with the status tail (after judge()): the block, our attempt, the probe's evidence, an attempt
+  // nobody here started, a relink off, auto.
+  void dcdcFrame(const link_msg_t &m, uint32_t now) {
+    if (!(m.tail.pflags & LINK_P_DCDC)) {  // no controller in this image: a DCDC slot can never go out
+      probe.dcdcKnown = false;
+      const uint8_t st = slot[SLOT_DCDC].state;
+      if (st == SL_PENDING || st == SL_SENT || st == SL_ACCEPTED) {
+        slot[SLOT_DCDC].result = LINK_DR_UNSUPPORTED;
+        slot[SLOT_DCDC].det = probe.proto >= 6 ? LINK_DU_BUILD : LINK_DU_OP;
+        setSlot(SLOT_DCDC, SL_UNSUPPORTED);
+      }
+      dcdc.phase = DP_NONE;
+      return;
+    }
+    if (!m.has_dcdc) return;
+    const link_dcdc_t &b = m.dcdc;
+    probe.dcdcKnown = true; probe.dcdc = b; probe.dcdcAtUs = now;
+    if (dcdc.restartCheck) dcdcRestartCheck(b);
+    dcdcTrack(b, now);
+    dcdcEvidence(b);
+    dcdcReconcile(b, now);
+    if (dcdc.relinkOff) {
+      if (b.state == LINK_DCS_ON || b.state == LINK_DCS_PENDING) dcdcOff();
+      dcdc.relinkOff = false;
+    }
+    dcdcAutoPush(now);
+  }
+  void dcdcTrack(const link_dcdc_t &b, uint32_t now) {
+    if (dcdc.phase == DP_STARTING) {
+      if (b.state == LINK_DCS_ON && b.attempt == dcdc.id) dcdcRunning(b, now);
+      else if (b.state == LINK_DCS_REFUSED) dcdcLapse(now, true);
+      else if (b.state == LINK_DCS_WAIT || b.state == LINK_DCS_READY) dcdcLapse(now, false);
+    } else if (dcdc.phase == DP_ON) {
+      if (b.state == LINK_DCS_ON) {
+        dcdc.id = b.attempt;  // another on (ours or another station's) moved the attempt: still the same switch-on
+        dcdc.onS = b.on_s;
+        dcdc.wasOnInWindow = true;
+      } else if (b.state != LINK_DCS_PENDING) {
+        dcdcClosed(b.close, b.on_s);
+      }
+    }
+  }
+  // F4: the probe reports DC/DC failure evidence, also without an attempt of ours (another station, one before
+  // a station restart): refused for an open attempt at boot, DC/DC bits found set, a failure record of a DC/DC
+  // reason, or a reset source that a converter fault gives (VDD or VDDR loss). Refused for another reason (a
+  // VDDS loss, a clock loss, a lost journal without an open attempt): reported once, not counted.
+  // Each refusal is judged once per probe boot (evidenceKey, cleared by its reboot), so a rearm is not undone by
+  // evidence the station has already counted; a later boot that still refuses (its failure record) counts again.
+  void dcdcEvidence(const link_dcdc_t &b) {
+    if (b.state != LINK_DCS_REFUSED) return;
+    const uint8_t r = b.refusal;
+    const uint16_t key = uint16_t(0x100u | r | b.src << 4 | (b.flags & (LINK_DCB_OPEN_AT_BOOT | LINK_DCB_REC)) << 9);
+    if (key == dcdc.evidenceKey) return;
+    dcdc.evidenceKey = key;
+    const bool failure = r == LINK_DCR_OPEN || r == LINK_DCR_PWRCTL || r == LINK_DCR_VDDS || r == LINK_DCR_RF ||
+                         r == LINK_DCR_READBACK || r == LINK_DCR_UNEXPECTED || r == LINK_DCR_STUCK ||
+                         (b.flags & LINK_DCB_OPEN_AT_BOOT) || (r == LINK_DCR_SRC && (b.src == 3 || b.src == 4));
+    if (failure) dcdcMark(DF_PROBE, r ? r : uint8_t(LINK_DCR_OPEN), b.src, b.attempt, b.on_s, false);
+    else if (!dcdcFailed()) dcdcEvent(DE_BENIGN, b.attempt, r, b.src);
+  }
+  // The station restarted with an attempt open (INTERRUPTED): the probe's block decides at the relink. A close
+  // explained by the outage (link, sniff) or benign stays interrupted; any other failure close is F3.
+  void dcdcRestartCheck(const link_dcdc_t &b) {
+    dcdc.restartCheck = false;
+    if (b.attempt != dcdc.rec.id || b.state == LINK_DCS_ON || b.state == LINK_DCS_PENDING) return;
+    const uint8_t c = b.close;
+    if (c == LINK_DCO_VDDS || c == LINK_DCO_RF || c == LINK_DCO_READBACK || c == LINK_DCO_UNEXPECTED || c == LINK_DCO_LOST ||
+        c == LINK_DCO_STUCK)
+      dcdcMark(DF_REVERT, c, 0, b.attempt, b.on_s);
+  }
+  // An attempt ON or PENDING that this station session did not start: adopted if the station would start one
+  // now (auto on, no mark, no CONFLICT), else "no" (off). A manual one cut by a station restart thus ends.
+  void dcdcReconcile(const link_dcdc_t &b, uint32_t now) {
+    if (dcdc.phase != DP_NONE || (b.state != LINK_DCS_ON && b.state != LINK_DCS_PENDING)) return;
+    const Slot &s = slot[SLOT_DCDC];
+    if (s.nargs && (s.state == SL_PENDING || s.state == SL_SENT) && (!dcdcSlotOn() || s.state == SL_SENT)) return;  // ours on its way
+    if (dcdcAuto() && !dcdcFailed() && ps.mark != PM_CONFLICT && dcdc.rec.probeId == pairedId) {
+      dcdc.phase = b.state == LINK_DCS_ON ? DP_ON : DP_STARTING;
+      dcdc.id = b.attempt; dcdc.lease = 0; dcdc.keep = (b.flags & LINK_DCB_KEEP) != 0;
+      dcdc.acceptedUs = now; dcdc.onS = b.on_s; dcdc.onSinceUs = now - uint32_t(b.on_s) * 1000000u;
+      dcdc.slept = dcdc.relinkOff = dcdc.leaseOff = false;
+      dcdc.sessionPushed = true;
+      if (dcdc.phase == DP_ON) dcdc.wasOnInWindow = true;
+      DcdcRecord &r = dcdc.rec;
+      r.id = b.attempt; r.mode = 1; r.lease = 0; r.outcome = DO_OPEN; r.reason = 0;
+      r.startBoot = dcdc.boot; r.startS = uint32_t(upUs / 1000000u); r.onS = b.on_s;
+      ++dcdc.recGeneration;
+      dcdcEvent(DE_ADOPTED, b.attempt, b.state, 0, b.on_s);
+    } else {
+      dcdcOff();
+      dcdcEvent(DE_RECONCILE_OFF, b.attempt, b.state, 0, b.on_s);
+    }
+  }
+  // Auto ("desired DC/DC on"): one on per probe session when the probe reports READY, at most DCDC_AUTO_TRIES
+  // slots, DCDC_RETRY_US apart; never with the mark, for another probe, in sleep, during an update, a RESET, a
+  // CONFLICT or a closure.
+  void dcdcAutoPush(uint32_t now) {
+    (void)now;
+    if (!dcdcAuto() || dcdcFailed() || dcdc.rec.probeId != pairedId || !dcdcSupported() || !probe.dcdcKnown ||
+        probe.dcdc.state != LINK_DCS_READY || dcdc.phase != DP_NONE || slotOpen(SLOT_DCDC))
+      return;
+    if (sleepMode || updating() || resetPending() || ps.mark == PM_CONFLICT || contactState || (probe.flags & LINK_F_CONTACT))
+      return;
+    if (dcdc.sessionPushed || dcdc.autoTries >= DCDC_AUTO_TRIES || dcdc.retryTimer) return;
+    dcdcCommand(LINK_DCDC_MODE_ACTIVE, 0, false, true);
+    dcdcEvent(DE_AUTO);
   }
 
   // Paired probe only; unpaired, the first HELLO of a supported protocol pairs (also a newer
@@ -1567,8 +2025,8 @@ class Link {
   }
 
   // ---- Replies and OTA ------------------------------------------------------------------
-  // Priority: an operator's one-shot (RESET > AWAKE > SIM: an AWAKE or SIM sent before a RESET
-  // would be lost by it), SLEEP (not while awakeOverride()), OTA_OFFER, the parameter push
+  // Priority: an operator's one-shot (RESET > DCDC off > AWAKE > SIM > DCDC on: an AWAKE or SIM sent before a
+  // RESET would be lost by it, "no" to the DC/DC goes first), SLEEP (not while awakeOverride()), OTA_OFFER, the parameter push
   // (pointless before sniff or an update's reboot, which both restore the defaults), ACK. One
   // DIRECTIVE per window and one in flight; never to a closure, OTA or trial frame (a new image
   // is confirmed by a plain ACK, not by a directive that exercises new code in the same step).
@@ -1581,15 +2039,24 @@ class Link {
   void reply(uint8_t type, uint8_t ackSeq, int8_t rssi, uint32_t now, bool boot) {
     const bool eligible = directiveEligible(type);
     const bool resetWaits = eligible && boot && slot[SLOT_RESET].state == SL_PENDING;
+    // One-shots: RESET, DCDC off, AWAKE, SIM, DCDC on (only while the probe's block says READY; else skipped,
+    // so the rest of this window's priorities still run).
+    static const uint8_t order[] = {SLOT_RESET, SLOT_DCDC, SLOT_AWAKE, SLOT_SIM, SLOT_DCDC};
     int pending = -1;
-    for (uint8_t i = 0; eligible && !resetWaits && pending < 0 && i < SLOTS; ++i) if (slot[i].state == SL_PENDING) pending = i;
+    for (uint8_t k = 0; eligible && !resetWaits && pending < 0 && k < sizeof order; ++k) {
+      const uint8_t i = order[k];
+      if (slot[i].state != SL_PENDING) continue;
+      if (i == SLOT_DCDC && (dcdcSlotOn() ? k == 1 || !dcdcSendable() : k != 1)) continue;
+      pending = i;
+    }
     lastReplySleep = false;
     if (pending >= 0) {
-      sendSlot(uint8_t(pending));
+      sendSlot(uint8_t(pending), now);
     } else if (sleepMode && !resetWaits && !awakeOverride()) {
       act.len = uint8_t(link_encode_sleep(act.frame, pairedId, seq++, LINK_SLEEP_COMMAND));
       ++stats.sleeps;
       lastReplySleep = true;
+      if (dcdc.phase != DP_NONE) dcdc.slept = true;  // its SNIFF close is ours, not a failure
     } else if (!resetWaits && offerWanted()) {
       offer();
     } else if (eligible && !resetWaits && pushWanted()) {
